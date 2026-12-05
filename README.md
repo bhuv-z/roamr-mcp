@@ -17,7 +17,7 @@ Its main use is open-web search. It drives a **dedicated** Brave browser that th
 > Everything in this section is **planned and not implemented yet**.
 
 - **Browser:** the server starts `brave-browser` itself, using its own persistent profile under `~/.local/share/py-brave-mcp/<mode>/`.
-- **Modes:** visible by default. Set `BRAVE_MCP_HEADLESS=1` for headless mode.
+- **Modes:** visible by default. Set `BRAVE_MCP_HEADLESS=1` for headless mode, which uses Xvfb as described under [Requirements](#requirements).
 - **Daemon:** each mode has one shared background daemon. It exits shortly after the last agent session disconnects.
 - **Tools** (same names as the original):
   - Core: `brave_status`, `brave_tabs`, `brave_read`, `brave_click`, `brave_fill`, `brave_upload`, `brave_screenshot`, `brave_navigate`, `brave_open`, `brave_close`, `brave_hover`, `brave_drag`, `brave_key`
@@ -56,10 +56,19 @@ Rules (the settings module implements these; the tools that apply them are plann
 
 ## Requirements
 
-- Python 3.13 or newer
-- [uv](https://docs.astral.sh/uv/)
-- Brave browser installed on Linux or WSL2, with `brave-browser` on your `PATH`
-- A POSIX system (Linux or WSL2). Windows is not supported directly.
+### System packages (install once)
+
+- **Brave browser for Linux**, with the command `brave-browser` on your `PATH`. Needed for everything. Follow Brave's official instructions at https://brave.com/linux/
+- **Xvfb** (virtual X display). Needed only for headless mode (`BRAVE_MCP_HEADLESS=1`). Install with `sudo apt install xvfb`. In headless mode the server runs a normal, visible Brave on an invisible virtual display, because Brave's built-in headless mode is detected by search engines and answered with captchas.
+- **[uv](https://docs.astral.sh/uv/)**. It installs the right Python (3.13 or newer) automatically.
+- **A POSIX system**: Linux or WSL2. On WSL2, visible mode shows the Brave window through WSLg. Windows is not supported directly.
+
+### Python dependencies
+
+uv installs these automatically from the lockfile: `uv sync` for development, or `uv tool install ...` for use (see [Installation](#installation) and [Development](#development)).
+
+- `mcp`: the official MCP Python SDK.
+- `playwright`: used only to drive the installed Brave. `playwright install` is **not** needed, because no bundled browser is used.
 
 ## Installation
 
