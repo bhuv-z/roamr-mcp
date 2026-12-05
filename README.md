@@ -121,4 +121,6 @@ Dependabot proposes weekly updates for uv dependencies and GitHub Actions. Minor
 
 Licensed under the [MIT License](LICENSE).
 
+See [SECURITY.md](SECURITY.md) for the security model and [CONTRIBUTING.md](CONTRIBUTING.md) for development rules.
+
 This project is a port of brave-session-mcp, originally written by Steven Noack and also released under the MIT License. The original copyright notice is kept in [LICENSE](LICENSE).
