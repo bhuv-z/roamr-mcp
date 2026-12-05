@@ -4,7 +4,7 @@ A local MCP server that gives AI agents token-efficient access to a dedicated Br
 
 ## Status
 
-**Early development.** Only the project scaffold exists. Nothing is functional yet: running `py-brave-mcp` prints `py-brave-mcp: not implemented yet.` and exits. The features described under [Planned design](#planned-design) are not implemented.
+**Early development.** Only the project scaffold exists. Nothing is functional yet: running `py-brave-mcp` prints `py-brave-mcp: not implemented yet.` and exits. The features described under [Planned design](#planned-design) are not implemented. The settings module (blocklist and debug switch) is implemented and tested, but no command uses it yet.
 
 ## What it is
 
@@ -27,6 +27,32 @@ Its main use is open-web search. It drives a **dedicated** Brave browser that th
   - Agents can close only the tabs they opened.
   - A blocklist restricts sites.
   - Page content is treated as untrusted data, not as instructions.
+
+## Settings
+
+> The settings file is implemented. The terminal commands to change it are planned and not available yet.
+
+The settings file is JSON. It is read from `~/.config/py-brave-mcp/settings.json`, or from the path in the environment variable `BRAVE_MCP_SETTINGS` if that is set.
+
+It has exactly two keys:
+
+- `blocked`: a list of domains. A domain also blocks its subdomains, so `google.com` blocks `mail.google.com`. Entries are normalised, so `https://www.Bank.de/login` is stored as `bank.de`.
+- `debug`: `true` or `false`. The default is `false`.
+
+Example:
+
+```json
+{
+  "blocked": ["bank.de", "example.com"],
+  "debug": false
+}
+```
+
+Rules (the settings module implements these; the tools that apply them are planned):
+
+- Settings will be re-read on every action, so a change takes effect without restarting.
+- An invalid file (bad JSON, an unknown key, a wrong type, or an entry that is not a domain) is rejected with an error. It never falls back to allowing everything, so every tool will fail until it is fixed.
+- Agents will only ever see http(s) pages. Other URLs (such as `about:`, `blob:`, `data:` and `brave://`) stay hidden, because the blocklist cannot cover them.
 
 ## Requirements
 
@@ -70,6 +96,17 @@ The pre-commit hooks are the local enforcement for code quality and security. Th
 - `semgrep` (Python and secrets rulesets)
 - `mypy` (strict mode)
 - `pytest`
+
+## CI and releases
+
+Every push and pull request runs these checks:
+
+- `ruff` (lint and format check), `mypy` and `pytest`, on Python 3.13 and 3.14
+- `semgrep`, `bandit`, `pip-audit`, a license allowlist and `gitleaks`, on Python 3.13
+
+Pushing a tag `vX.Y.Z` runs the same checks. If the tag does not match the version in `pyproject.toml`, the release stops. Otherwise the workflow builds the wheel and sdist and publishes a GitHub Release with an SBOM (`sbom.cdx.json`) and `SHA256SUMS`.
+
+Dependabot proposes weekly updates for uv dependencies and GitHub Actions. Minor and patch updates are grouped.
 
 ## License and credits
 
