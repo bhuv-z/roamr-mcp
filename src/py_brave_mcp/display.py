@@ -33,7 +33,7 @@ class VirtualDisplay:
         first: int = 99,
         attempts: int = 50,
         proc_net_unix: Path = Path("/proc/net/unix"),
-        tmp_dir: Path = Path("/tmp"),  # noqa: S108 - the X server socket directory is fixed
+        tmp_dir: Path = Path("/tmp"),  # noqa: S108 - the X server socket directory is fixed  # nosec B108
         ready_timeout: float = 5.0,
     ) -> None:
         self.width = width
