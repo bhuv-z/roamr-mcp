@@ -113,7 +113,12 @@ class Brave:
         args = ["--no-first-run", "--no-default-browser-check"]
         if self.headless:
             self.display = VirtualDisplay()
-            env = cast(dict[str, str | float | bool], {**os.environ, "DISPLAY": await self.display.start()})
+            display_name = await self.display.start()
+            xauthority = cast(str, self.display.xauthority)
+            env = cast(
+                dict[str, str | float | bool],
+                {**os.environ, "DISPLAY": display_name, "XAUTHORITY": xauthority},
+            )
             args.append("--window-size=1920,1080")
         self.playwright = await async_playwright().start()
         context = await self.playwright.chromium.launch_persistent_context(

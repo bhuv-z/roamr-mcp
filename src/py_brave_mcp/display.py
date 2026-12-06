@@ -6,10 +6,16 @@ read-only, so Xvfb cannot create its socket file there; it still works through
 the Linux abstract socket "@/tmp/.X11-unix/X<N>". Xvfb's -displayfd option
 hangs in that situation, so the display number is picked here instead, and
 readiness is detected by looking for the abstract socket in /proc/net/unix.
+Each display is started with ``-auth`` pointing at a private Xauthority file
+holding a random MIT-MAGIC-COOKIE-1, so only the owner can connect.
 """
 
 import asyncio
+import os
+import secrets
 import shutil
+import struct
+import tempfile
 import time
 from pathlib import Path
 
@@ -45,11 +51,17 @@ class VirtualDisplay:
         self.ready_timeout = ready_timeout
         self._process: asyncio.subprocess.Process | None = None
         self._display: str | None = None
+        self._xauthority: str | None = None
 
     @property
     def display(self) -> str | None:
         """The display name while running ("N" prefixed with a colon), else None."""
         return self._display
+
+    @property
+    def xauthority(self) -> str | None:
+        """Path of the private Xauthority file while running, else None."""
+        return self._xauthority
 
     async def start(self) -> str:
         """Start Xvfb on the first free display number; return ":N"."""
@@ -64,21 +76,31 @@ class VirtualDisplay:
         for number in range(self.first, self.first + self.attempts):
             if self._is_taken(number):
                 continue
-            process = await asyncio.create_subprocess_exec(
-                binary,
-                f":{number}",
-                "-screen",
-                "0",
-                f"{self.width}x{self.height}x24",
-                "-nolisten",
-                "tcp",
-                stdin=asyncio.subprocess.DEVNULL,
-                stdout=asyncio.subprocess.DEVNULL,
-                stderr=asyncio.subprocess.DEVNULL,
-                start_new_session=True,
-            )
+            xauthority = self._create_xauthority(number)
+            self._xauthority = xauthority
+            try:
+                process = await asyncio.create_subprocess_exec(
+                    binary,
+                    f":{number}",
+                    "-auth",
+                    xauthority,
+                    "-screen",
+                    "0",
+                    f"{self.width}x{self.height}x24",
+                    "-nolisten",
+                    "tcp",
+                    stdin=asyncio.subprocess.DEVNULL,
+                    stdout=asyncio.subprocess.DEVNULL,
+                    stderr=asyncio.subprocess.DEVNULL,
+                    start_new_session=True,
+                )
+                ready = await self._wait_ready(number, process)
+            except Exception:
+                self._delete_xauthority()
+                raise
             # Another server grabbed the display: try the next one.
-            if not await self._wait_ready(number, process):
+            if not ready:
+                self._delete_xauthority()
                 continue
             self._process = process
             self._display = f":{number}"
@@ -89,6 +111,7 @@ class VirtualDisplay:
         """Stop Xvfb; idempotent and safe if start() was never called."""
         process, self._process = self._process, None
         self._display = None
+        self._delete_xauthority()
         if process is not None:
             await _terminate(process, _STOP_TIMEOUT)
 
@@ -98,6 +121,35 @@ class VirtualDisplay:
 
     async def __aexit__(self, *exc: object) -> None:
         await self.stop()
+
+    @staticmethod
+    def _create_xauthority(number: int) -> str:
+        """Create a private Xauthority file with a random MIT-MAGIC-COOKIE-1; return its path."""
+        fd, path = tempfile.mkstemp(prefix="py-brave-mcp-xauth-")
+        number_bytes = str(number).encode()
+        name = b"MIT-MAGIC-COOKIE-1"
+        data = secrets.token_bytes(16)
+        entry = (
+            struct.pack(">H", 0xFFFF)
+            + struct.pack(">H", 0)
+            + struct.pack(">H", len(number_bytes))
+            + number_bytes
+            + struct.pack(">H", len(name))
+            + name
+            + struct.pack(">H", len(data))
+            + data
+        )
+        try:
+            os.write(fd, entry)
+        finally:
+            os.close(fd)
+        return path
+
+    def _delete_xauthority(self) -> None:
+        """Delete the private Xauthority file (if any) and forget it."""
+        if self._xauthority is not None:
+            Path(self._xauthority).unlink(missing_ok=True)
+        self._xauthority = None
 
     def _is_taken(self, number: int) -> bool:
         if (self.tmp_dir / f".X{number}-lock").exists():

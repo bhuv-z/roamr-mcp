@@ -8,6 +8,10 @@ X server is needed. One integration test runs a real Xvfb when it is installed.
 import asyncio
 import re
 import shutil
+import socket
+import stat
+import struct
+import tempfile
 from collections.abc import Sequence
 from pathlib import Path
 
@@ -212,6 +216,118 @@ async def test_timeout_terminates_and_raises(
     assert display.display is None
 
 
+# --- Xauthority -------------------------------------------------------------
+
+
+def _parse_xauthority(data: bytes) -> tuple[int, bytes, bytes, bytes, bytes]:
+    """Parse a single-entry Xauthority file into (family, address, number, name, data)."""
+    offset = 0
+    (family,) = struct.unpack(">H", data[offset : offset + 2])
+    offset += 2
+
+    def field(buf: bytes, pos: int) -> tuple[bytes, int]:
+        (length,) = struct.unpack(">H", buf[pos : pos + 2])
+        pos += 2
+        return buf[pos : pos + length], pos + length
+
+    address, offset = field(data, offset)
+    number, offset = field(data, offset)
+    name, offset = field(data, offset)
+    cookie, offset = field(data, offset)
+    return family, address, number, name, cookie
+
+
+def _file_mode(path: str) -> int:
+    return Path(path).stat().st_mode
+
+
+def _read_xauthority(path: str) -> tuple[int, bytes, bytes, bytes, bytes]:
+    return _parse_xauthority(Path(path).read_bytes())
+
+
+def _path_exists(path: str) -> bool:
+    return Path(path).exists()
+
+
+def _xauth_files() -> list[Path]:
+    return list(Path(tempfile.gettempdir()).glob("py-brave-mcp-xauth-*"))
+
+
+async def test_xauthority_file_mode_0600(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, proc_net_unix: Path) -> None:
+    _fake_xvfb(monkeypatch, proc_net_unix)
+    display = VirtualDisplay(tmp_dir=tmp_path, proc_net_unix=proc_net_unix)
+    await display.start()
+    xauthority = display.xauthority
+    assert xauthority is not None
+    assert stat.S_IMODE(_file_mode(xauthority)) == 0o600
+    await display.stop()
+
+
+async def test_xauthority_exact_byte_layout(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, proc_net_unix: Path
+) -> None:
+    _fake_xvfb(monkeypatch, proc_net_unix)
+    display = VirtualDisplay(tmp_dir=tmp_path, proc_net_unix=proc_net_unix)
+    assert await display.start() == ":99"
+    xauthority = display.xauthority
+    assert xauthority is not None
+    family, address, number, name, cookie = _read_xauthority(xauthority)
+    assert family == 0xFFFF
+    assert address == b""
+    assert number == b"99"
+    assert name == b"MIT-MAGIC-COOKIE-1"
+    assert len(cookie) == 16
+    await display.stop()
+
+
+async def test_xvfb_argv_contains_auth(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, proc_net_unix: Path) -> None:
+    full_argv: list[tuple[str, ...]] = []
+
+    async def fake_exec(*args: str, **kwargs: object) -> FakeProcess:
+        full_argv.append(args)
+        number = args[1][1:]
+        with proc_net_unix.open("a", encoding="utf-8") as handle:
+            handle.write(f"0000000000000000: 00000002 00000000 00010000 0001 01 1 @/tmp/.X11-unix/X{number}\n")
+        return FakeProcess()
+
+    monkeypatch.setattr(shutil, "which", lambda name: "/usr/bin/Xvfb")
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec)
+    display = VirtualDisplay(tmp_dir=tmp_path, proc_net_unix=proc_net_unix)
+    assert await display.start() == ":99"
+    assert len(full_argv) == 1
+    argv = full_argv[0]
+    assert argv[1] == ":99"
+    assert "-auth" in argv
+    xauthority = display.xauthority
+    assert xauthority is not None
+    assert argv[argv.index("-auth") + 1] == xauthority
+    await display.stop()
+
+
+async def test_xauthority_removed_on_stop(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, proc_net_unix: Path) -> None:
+    _fake_xvfb(monkeypatch, proc_net_unix)
+    display = VirtualDisplay(tmp_dir=tmp_path, proc_net_unix=proc_net_unix)
+    await display.start()
+    xauthority = display.xauthority
+    assert xauthority is not None
+    assert _path_exists(xauthority)
+    await display.stop()
+    assert not _path_exists(xauthority)
+    assert display.xauthority is None
+
+
+async def test_xauthority_removed_on_timeout(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, proc_net_unix: Path
+) -> None:
+    _fake_xvfb(monkeypatch, proc_net_unix, announce=False)
+    before = set(_xauth_files())
+    display = VirtualDisplay(tmp_dir=tmp_path, proc_net_unix=proc_net_unix, ready_timeout=0.1)
+    with pytest.raises(XvfbError):
+        await display.start()
+    assert display.xauthority is None
+    assert set(_xauth_files()) == before
+
+
 # --- Lifecycle --------------------------------------------------------------
 
 
@@ -297,3 +413,37 @@ async def test_real_xvfb_starts_on_private_display_and_stops() -> None:
     for pid in pids:
         assert not _pid_alive(pid)
     assert _xvfb_pids(name) == []
+
+
+def _setup_request(name: bytes, data: bytes) -> bytes:
+    """Build the X11 connection setup request (client prefix) for the given auth name/data."""
+    header = struct.pack("<BBHHHHH", 0x6C, 0, 11, 0, len(name), len(data), 0)  # 0x6C = 'l'
+
+    def _pad(b: bytes) -> bytes:
+        return b + b"\x00" * ((-len(b)) % 4)
+
+    return header + _pad(name) + _pad(data)
+
+
+@pytest.mark.skipif(shutil.which("Xvfb") is None, reason="Xvfb is not installed")
+async def test_real_xvfb_rejects_connection_without_cookie() -> None:
+    virtual = VirtualDisplay(first=160)
+    name = await virtual.start()
+    try:
+        xauthority = virtual.xauthority
+        assert xauthority is not None
+        _, _, _, _, cookie = _read_xauthority(xauthority)
+        assert len(cookie) == 16
+        sock_path = "\0/tmp/.X11-unix/X" + name[1:]
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+            s.connect(sock_path)
+            s.sendall(_setup_request(b"", b""))
+            reply = s.recv(1)
+            assert reply[0] == 0
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+            s.connect(sock_path)
+            s.sendall(_setup_request(b"MIT-MAGIC-COOKIE-1", cookie))
+            reply = s.recv(1)
+            assert reply[0] == 1
+    finally:
+        await virtual.stop()
