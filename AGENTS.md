@@ -106,16 +106,18 @@ WORKFLOW
    f. If a step requires changing the plan, stop and ask the Lead.
 3. Final review: the Coordinator sends the Lead a review packet: the plan, the final diff, Runner outputs, semgrep results, the README diff, and any deviations from the plan with reasons.
    The Lead approves or returns specific findings. The Coordinator fixes them using step 2; the Lead re-reviews only what changed.
+   The Lead does not edit files during review, even for small fixes; every fix goes back through step 2.
 4. The task is done only when the Lead approves.
-5. For all subagents spaned make a note of the model used in their title. Helps the developed distinguish workflows.
 
 RULES
 1. Priority when rules conflict: security > correctness > local model > lowest cost.
 2. Choose the lowest Builder that can do the step reliably; among those that qualify, prefer Qwen.
 3. Every contract states: goal, files in scope, files that must not be touched, acceptance checks, required output, and the rule against writing outside the project folder.
 4. Runner reports give the exact command, the exit code and the failing output word for word. A summary is not evidence.
-5. Nobody's report on their own work is accepted: the Coordinator checks Builders; the Lead checks the Coordinator.
+5. Nobody's report on their own work is accepted: the Coordinator checks Builders; the Lead checks the Coordinator. The Lead checks by reviewing the packet, not by redoing the work: it may have a fresh Runner (not the one the Coordinator used) rerun the final acceptance checks and `git status` on the final tree, and reads only that output. The Lead runs checks or reads source itself only when something in the packet looks wrong, and says what.
 6. Never send secrets, credentials or .env contents to a non-local model.
+7. Name every spawned subagent with its role and model (e.g. "Builder – Qwen4: add retry logic") so the developer can tell workflows apart.
+8. Commit only after the Lead approves. Never push without asking the user.
 
 ## README (always up to date)
 
