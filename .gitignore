@@ -19,3 +19,6 @@ reports/
 *.sbom.json
 .env
 .env.*
+
+# Local OpenCode config (machine-specific model/provider settings)
+.opencode/opencode.jsonc
