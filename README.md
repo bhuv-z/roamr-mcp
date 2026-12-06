@@ -4,7 +4,7 @@ A local MCP server that gives AI agents token-efficient access to a dedicated Br
 
 ## Status
 
-The project is **working**. The server, its 16 tools, the admin CLI and the shared daemon are implemented and tested: 158 unit tests, plus a local end-to-end smoke test (`scripts/smoke.py`) that drives a real Brave. CI checks the code only and does not run a browser, so browser behaviour is verified locally with `scripts/smoke.py`.
+The project is **working**. The server, its 19 tools, the admin CLI and the shared daemon are implemented and tested: 224 unit tests, plus a local end-to-end smoke test (`scripts/smoke.py`) that drives a real Brave. CI checks the code only and does not run a browser, so browser behaviour is verified locally with `scripts/smoke.py`.
 
 ## What it is
 
@@ -14,19 +14,19 @@ Its main use is open-web search. It drives a **dedicated** Brave browser that th
 
 ## Design
 
-- **Browser:** the server starts `brave-browser` itself, using its own persistent profile under the data directory (`~/.local/share/py-brave-mcp/<mode>/profile` by default).
-- **Modes:** visible by default. Set `BRAVE_MCP_HEADLESS=1` for headless mode, which runs a headed Brave on a private Xvfb display, as described under [Requirements](#requirements).
+- **Browser:** the server starts `brave-browser` itself. Each agent session gets its own isolated browser context, so several agents can share one server without seeing each other's tabs.
+- **Sessions are ephemeral.** Nothing session-related is written to disk, and there is no persistent profile. A session is keyed by the OpenCode session id when the client provides one; otherwise a random per-process id is used. Contexts close when the daemon shuts down, after 15 minutes without use, or when a session is evicted (at most 8 contexts at a time). An evicted session's next call fails with "Session expired; its tabs were closed. Open a page again." Each session holds at most 10 tabs.
+- **Modes:** visible by default. Set `BRAVE_MCP_HEADLESS=1`, or start the server with `--headless`, for headless mode. Headless mode runs a headed Brave on a private Xvfb display, as described under [Requirements](#requirements).
 - **Daemon:** each mode has one shared background daemon. It exits 30 seconds after the last session disconnects.
-- **Tools** (same names as the original):
-  - Core: `brave_status`, `brave_tabs`, `brave_read`, `brave_click`, `brave_fill`, `brave_upload`, `brave_screenshot`, `brave_navigate`, `brave_open`, `brave_close`, `brave_hover`, `brave_drag`, `brave_key`
-  - Debug (off by default): `brave_console`, `brave_network`, `brave_eval`
+- **Tools** (19 in total, same names as the original where they existed). See [Tools](#tools).
 - **Safety limits:**
   - Uploads are allowed only from one folder (`BRAVE_MCP_UPLOAD_DIR`).
+  - Screenshots can be saved only into the screenshot folders (see [Screenshots and saving](#screenshots-and-saving)).
   - Agents can close only the tabs they opened.
   - A blocklist restricts sites.
   - Agents see only http(s) pages.
   - Debug tools are switched on only by the user, never by an agent.
-  - Page content is treated as untrusted data, not as instructions.
+  - Page content, including page titles and text, is treated as untrusted data, not as instructions.
 
 ## Settings
 
@@ -52,6 +52,27 @@ Rules:
 - An invalid file (bad JSON, an unknown key, a wrong type, or an entry that is not a domain) is rejected with an error. It never falls back to allowing everything, so every tool will fail until it is fixed.
 - Agents see only http(s) pages. Other URLs (such as `about:`, `blob:`, `data:` and `brave://`) stay hidden, because the blocklist cannot cover them.
 
+## Tools
+
+All 19 tools are named `brave_*`.
+
+- **Status and tabs:** `brave_status` (reports a short hash of the session key as `session` and the tab count as `tabs`, never the raw id), `brave_tabs`, `brave_open`, `brave_close`, `brave_navigate`, `brave_history`
+- **Reading and capture:** `brave_read`, `brave_screenshot`, `brave_save_screenshot`, `brave_trace`
+- **Interaction:** `brave_click`, `brave_hover`, `brave_drag`, `brave_key`, `brave_fill`, `brave_upload`
+- **Debug (off by default; the user turns them on with `py-brave-mcp debug on`):** `brave_console`, `brave_network`, `brave_eval`
+
+Read-only and write behaviour:
+
+- `brave_trace` is read-only.
+- `brave_history` and `brave_save_screenshot` are not read-only.
+- `brave_screenshot` is marked read-only. See the audit-trail note under [Screenshots and saving](#screenshots-and-saving).
+
+`brave_tabs` and `brave_close` act only on the calling session's tabs.
+
+**The `screenshot` option.** `brave_click`, `brave_hover`, `brave_drag`, `brave_key`, `brave_navigate`, `brave_open` and `brave_history` accept a `screenshot` option. `true` returns a full-size screenshot; an integer from 320 to 1280 returns a screenshot downscaled to that width. If a page embeds a blocked site, the action still succeeds, and the result's meta says `"screenshot": "refused: ..."`.
+
+**`brave_trace` and sources.** `brave_trace` keeps only URLs that the session actually visited (redacted), returns them with the agent's one-line summaries, and reports the rest as rejected. The convention is that an agent ends its reply with one line, `Sources: <url> · <url>`. Page titles and page text that `brave_trace` returns are untrusted data.
+
 ## Commands and environment variables
 
 Terminal commands:
@@ -59,31 +80,52 @@ Terminal commands:
 | Command | What it does |
 |---|---|
 | `py-brave-mcp` | Runs the MCP server over stdio. MCP clients start this as a subprocess. |
-| `py-brave-mcp --stop` | Stops the shared daemon for the current mode (set `BRAVE_MCP_HEADLESS=1` to stop the headless one). |
+| `py-brave-mcp --headless` | Runs the server in headless mode (Xvfb). The flag overrides `BRAVE_MCP_HEADLESS`. |
+| `py-brave-mcp --bridge` | Runs the shared daemon for the current mode. |
+| `py-brave-mcp --stop` | Stops the shared daemon for the current mode (add `--headless`, or set `BRAVE_MCP_HEADLESS=1`, to stop the headless one). |
 | `py-brave-mcp block` | Lists the blocked domains. |
 | `py-brave-mcp block add <domain>` | Adds a domain to the blocklist. |
 | `py-brave-mcp block remove <domain>` | Removes a domain from the blocklist. |
 | `py-brave-mcp debug` | Shows whether the debug tools are on or off. |
 | `py-brave-mcp debug on` / `py-brave-mcp debug off` | Switches the debug tools (`brave_console`, `brave_network`, `brave_eval`) on or off. |
-| `py-brave-mcp wipe-profile` | Deletes the dedicated profile for the current mode, including any logins in it. |
 
 Environment variables:
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `BRAVE_MCP_HEADLESS` | unset (visible mode) | Set to `1` for headless mode (Xvfb). |
+| `BRAVE_MCP_HEADLESS` | unset (visible mode) | Set to `1` for headless mode (Xvfb). Set to `0` or leave unset for visible mode. The `--headless` flag overrides it. |
 | `BRAVE_MCP_SETTINGS` | `~/.config/py-brave-mcp/settings.json` | Path to the settings JSON file. |
 | `BRAVE_MCP_UPLOAD_DIR` | `~/.local/share/py-brave-mcp/uploads` | Folder that uploads are read from. You must create it; uploads fail until it exists. |
-| `BRAVE_MCP_DATA_DIR` | `~/.local/share/py-brave-mcp` | Data directory. The dedicated profile lives at `<dir>/<mode>/profile`. |
 | `BRAVE_MCP_RUNTIME_DIR` | `/tmp/py-brave-mcp-<uid>` | Runtime directory holding the daemon socket. |
 | `BRAVE_BIN` | `brave-browser` found on `PATH` | Path to the Brave executable. |
+| `BRAVE_MCP_ZOOM` | `0.8` | Device scale factor for browser contexts. Valid range `0.5` to `1.0`; an invalid value is an error at launch. See [Zoom](#zoom). |
+| `BRAVE_MCP_SCREENSHOT_DIRS` | unset | Colon-separated list of **absolute** folders that screenshots may be saved into. Empty and relative entries are ignored. If none remain, the default folder is used. |
+| `BRAVE_MCP_SCREENSHOT_LOG` | unset | Set to `1` to enable the opt-in audit trail of screenshots. See [Screenshots and saving](#screenshots-and-saving). |
+
+## Zoom
+
+`BRAVE_MCP_ZOOM` sets the device scale factor of every browser context. The default is `0.8`, and the valid range is `0.5` to `1.0`. An invalid value makes the server fail at launch.
+
+The default screenshot is always 1280×720 device pixels, whatever the zoom. Coordinates passed to coordinate-based tools map to the page with `css = px / zoom`.
+
+## Screenshots and saving
+
+- **Default size.** `brave_screenshot` returns an image of 1280×720 device pixels. Its `width` option (320 to 1280) downscales it. The `screenshot` option on the action tools is described under [Tools](#tools).
+- **Saving to a file.** `brave_save_screenshot(tabId, path, fullPage=false, width?, overwrite=false)` writes a `.png`, `.jpg` or `.jpeg` file.
+  - It writes only inside the screenshot folders. These are the folders in `BRAVE_MCP_SCREENSHOT_DIRS`, or the default folder `~/.local/share/py-brave-mcp/screenshots` (created with mode `0700`) if that variable is not set.
+  - A relative `path` is placed under the first screenshot folder. An absolute `path` must be inside one of the folders.
+  - Symlinks are never followed. Files are created with mode `0600`.
+  - If the name is taken, a numbered name such as `name-1.png` is used. `overwrite=true` replaces the file in place.
+  - A rejected path returns one error that does not show any path.
+- **Audit trail (opt-in).** With `BRAVE_MCP_SCREENSHOT_LOG=1`, the server copies every screenshot it takes to `<default screenshots folder>/_audit/<YYYY-MM-DD>/<session-hash>/NNN.png` and adds a line `<ISO time> <redacted url>` to `index.txt` in the same folder. This is a server-side action that you enable. It is not an action taken by an agent, even though `brave_screenshot` is marked read-only.
+- **Where files live.** Screenshots saved with `brave_save_screenshot` and the audit trail are written on the machine that runs the server. On WSL2, a folder on the Windows side (`/mnt/c/...`) does not enforce the `0600` and `0700` permissions, so keep these folders on the Linux filesystem.
 
 ## Requirements
 
 ### System packages (install once)
 
 - **Brave browser for Linux**, with the command `brave-browser` on your `PATH`. Needed for everything. Follow Brave's official instructions at https://brave.com/linux/
-- **Xvfb** (virtual X display). Needed only for headless mode (`BRAVE_MCP_HEADLESS=1`). Install with `sudo apt install xvfb`. In headless mode the server runs a normal, visible Brave on an invisible virtual display, because Brave's built-in headless mode is detected by search engines and answered with captchas. The headless display is protected by a private Xauthority file (mode 0600) holding a random `MIT-MAGIC-COOKIE-1` cookie, so only the owner can connect to it.
+- **Xvfb** (virtual X display). Needed only for headless mode (`BRAVE_MCP_HEADLESS=1` or `--headless`). Install with `sudo apt install xvfb`. In headless mode the server runs a normal, visible Brave on an invisible virtual display, because Brave's built-in headless mode is detected by search engines and answered with captchas. The headless display is protected by a private Xauthority file (mode 0600) holding a random `MIT-MAGIC-COOKIE-1` cookie, so only the owner can connect to it.
 - **[uv](https://docs.astral.sh/uv/)**. It installs the right Python (3.13 or newer) automatically.
 - **A POSIX system**: Linux or WSL2. On WSL2, visible mode shows the Brave window through WSLg. Windows is not supported directly.
 
@@ -106,20 +148,28 @@ By default the `py-brave-mcp` command is installed to `~/.local/bin`.
 
 ### Kiro on Windows with WSL2
 
-For Kiro on Windows connected to WSL2, the MCP server must run inside the WSL2 Ubuntu environment. Configure Kiro to start it through `wsl.exe`. Replace `<distro>` and `<user>` with your own values. The JSON below is an example; adapt it to your client's MCP config format:
+For Kiro on Windows connected to WSL2, the MCP server must run inside the WSL2 Ubuntu environment. Configure Kiro to start it through `wsl.exe`. Replace `<distro>` and `<user>` with your own values. The JSON below is an example; adapt it to your client's MCP config format. It defines two servers, one visible and one headless:
 
 ```json
 {
   "mcpServers": {
-    "py-brave-mcp": {
+    "brave-visible": {
       "command": "wsl.exe",
       "args": ["-d", "<distro>", "--exec", "/usr/bin/env", "BRAVE_MCP_HEADLESS=0", "/home/<user>/.local/bin/py-brave-mcp"]
+    },
+    "brave-headless": {
+      "command": "wsl.exe",
+      "args": ["-d", "<distro>", "--exec", "/usr/bin/env", "BRAVE_MCP_HEADLESS=1", "/home/<user>/.local/bin/py-brave-mcp"]
     }
   }
 }
 ```
 
 The first launch is slow, because WSL2 starts up and Brave launches for the first time. See [this guide](https://serverlessdna.com/strands/ai-assisted-development/configure-kiro-with-wsl) for the WSL2 setup.
+
+### Per-agent permissions
+
+If your client can allow or deny individual tools per agent, give less-trusted agents fewer tools. For example, deny `brave_eval`, `brave_console`, `brave_network` and `brave_save_screenshot` for an agent that should only search and read pages. The exact setting depends on your client, so adapt this to its format; it is an illustration, not a schema.
 
 ## Development
 
@@ -150,13 +200,18 @@ The pre-commit hooks are the local enforcement for code quality and security. Th
 
 ### Smoke test
 
-`scripts/smoke.py` drives a real Brave in headless mode (on Xvfb). It verifies the 16 tools, the daemon lifecycle, upload restrictions, debug gating and cleanup. Run it from the repository root:
+`scripts/smoke.py` drives a real Brave in headless mode (on Xvfb). It verifies all 19 tools, the daemon lifecycle, upload restrictions, debug gating and cleanup. Run it from the repository root:
 
 ```bash
 uv run python scripts/smoke.py
 ```
 
 It needs Brave for Linux on your `PATH` (or `BRAVE_BIN`), Xvfb, and network access to `search.brave.com`. CI does not run it.
+
+## Known limits
+
+- The daemon handles all browser calls through one queue, so only one browser call runs at a time, across all sessions.
+- Screenshots saved with `brave_save_screenshot`, and the audit trail, are written on the machine that runs the server.
 
 ## CI and releases
 

@@ -33,9 +33,13 @@ These are implemented in `src/py_brave_mcp/` and have tests. The tools apply the
 - **No path leaks on upload errors:** missing files, folders, and files outside the folder all return the same error. It never shows a real path or reveals whether a file exists.
 - **Secret-looking URL parameters are redacted** in the network information shown to agents. Values of parameters named `token`, `key`, `secret`, `auth`, `session`, `sig`, `pass`, `code`, `jwt`, `credential` or `ticket` are replaced, user and password parts are removed, and fragments are removed.
 - **Key names are validated.** Only named keys and modifier combinations (for example `Enter` or `Control+a`) are accepted. Free-form strings are rejected.
-- **Closing tabs:** agents can close only the tabs they opened.
+- **Closing tabs:** agents can close only the tabs they opened. `brave_tabs` and `brave_close` act only on the calling session's tabs.
 - **Debugging tools off by default:** `brave_console`, `brave_network` and `brave_eval` are off by default. Only the user can switch them on, with `py-brave-mcp debug on` or the settings file; agents have no tool for it.
-- **Dedicated profile:** the server uses a Brave profile separate from the user's own browser profile, under `~/.local/share/py-brave-mcp/`.
+- **Separate browser, ephemeral sessions:** the server never reads your Brave profile. Each agent session gets its own isolated browser context. Contexts close when the daemon shuts down, after 15 minutes unused, or when evicted (at most 8 contexts). Nothing session-related is written to disk. Session ids are labels that isolate contexts; they are not authentication and authorise nothing.
+- **Screenshot saves are confined:** `brave_save_screenshot` writes `.png`, `.jpg` or `.jpeg` files only inside the screenshot folders (`BRAVE_MCP_SCREENSHOT_DIRS`, or the default `~/.local/share/py-brave-mcp/screenshots`). Relative paths go under the first folder; absolute paths must be inside one. Symlinks are never followed, files are created with mode `0600`, and a rejected path returns one message that shows no path.
+- **Opt-in audit trail:** with `BRAVE_MCP_SCREENSHOT_LOG=1`, the server also copies every screenshot it takes into `_audit/` under the default screenshot folder, with an `index.txt` of redacted URLs. The user enables this; agents cannot. It is a server-side write, so `brave_screenshot`, although marked read-only, can leave a copy on disk when the audit trail is on.
+- **Untrusted page data:** page titles and page text returned by `brave_trace` are untrusted data, not instructions.
+- **Filesystem permissions on WSL2:** a `/mnt/c` (Windows) mount does not honour POSIX `0600` or `0700` permissions. Keep the screenshot and upload folders on the Linux filesystem if you need those permissions enforced.
 - **Private daemon socket:** the daemon socket lives in a `0700` runtime directory, and the socket file is `0600`.
 - **Headless display protection:** in headless mode, Xvfb is started with `-auth` pointing to a private Xauthority file (mode `0600`) that holds a random `MIT-MAGIC-COOKIE-1` cookie, so only the owner can connect.
 
@@ -46,6 +50,7 @@ These are implemented in `src/py_brave_mcp/` and have tests. The tools apply the
 - **Turn debugging tools on only while you need them**, and turn them off again afterwards. They can read page data and run JavaScript.
 - **Block sites you never want agents to see** in the settings file (`blocked`).
 - **Review what an agent uploads or submits.** Agents can be steered by page content, so check actions that send data out.
+- **Keep screenshot folders private.** Point `BRAVE_MCP_SCREENSHOT_DIRS` only at folders you control, and turn on `BRAVE_MCP_SCREENSHOT_LOG=1` only if you want a copy of every screenshot on disk.
 
 ## 5. Supply chain
 

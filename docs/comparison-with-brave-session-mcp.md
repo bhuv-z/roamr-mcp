@@ -1,12 +1,13 @@
 # Comparison: py-brave-mcp and brave-session-mcp
 
-This document compares the Python port (`py-brave-mcp`) with the original Node.js server (`brave-session-mcp`, repository `brave-mcp`). It is based on reading the source, READMEs and CI files of both projects as they were on disk on 2026-12-05. A live smoke test of py-brave-mcp was run locally (`scripts/smoke.py`, all 25 checks passed). The Python unit tests (158 test cases) and ruff, mypy, semgrep and bandit were also run and pass. The Node project was not run; its side of the comparison is source-reading only. Where a point depends on runtime behaviour, the text says so. Citations are listed in [Sources](#sources).
+This document compares the Python port (`py-brave-mcp`) with the original Node.js server (`brave-session-mcp`, repository `brave-mcp`). It is based on reading the source, READMEs and CI files of both projects as they were on disk on 2026-12-05. The Python side was updated afterwards to match the current code: 19 tools, per-session isolated and ephemeral browser contexts, and 224 unit test cases. The 25-check live smoke result and the 158-test figure below come from an earlier run on an earlier revision; they are not re-verified for the current code. The Node project was not run; its side of the comparison is source-reading only. Where a point depends on runtime behaviour, the text says so. Citations are listed in [Sources](#sources).
 
 ## 1. Summary
 
-- **Use py-brave-mcp** if agents should browse the open web on Linux or WSL2 in a separate browser profile, not your everyday one. By design it cannot reach your logged-in sessions, opens no network listener of its own, rejects unknown settings keys, and runs more supply-chain checks.
+- **Use py-brave-mcp** if agents should browse the open web on Linux or WSL2 in a separate browser, not your everyday one. Each agent session gets its own isolated, ephemeral browser context, and nothing session-related is written to disk. By design it cannot reach your logged-in sessions, opens no network listener of its own, rejects unknown settings keys, and runs more supply-chain checks.
 - **Use brave-session-mcp** if agents must use your logged-in accounts and open tabs, or if you use macOS. It is the more mature project: more features, a written security review, and live testing on macOS.
-- The Python port now has a live smoke test, `scripts/smoke.py`, which drives a real Brave. Its README no longer says it is not functional. It still has no release tag.
+- **Behaviour change in py-brave-mcp.** It still drives its own dedicated Brave, not your running one. Earlier revisions kept one persistent profile under the data directory and had a `wipe-profile` command. Both are gone: the server uses no persistent profile, and sessions are ephemeral. Multiple agents on one server are kept apart by per-session contexts.
+- The Python port has a live smoke test, `scripts/smoke.py`, which drives a real Brave. Its README no longer says it is not functional. It still has no release tag.
 - "The Python port is more secure" holds for attack surface and supply-chain tooling. It is only partly established for runtime behaviour: the smoke test checks a real browser on one local machine, and it does not cover every case.
 - Python is not heavier by lock-file count. `uv.lock` lists 47 third-party packages (dev tools included); `pnpm-lock.yaml` lists 93 packages.
 
@@ -14,20 +15,25 @@ This document compares the Python port (`py-brave-mcp`) with the original Node.j
 
 | Topic | brave-session-mcp (Node) | py-brave-mcp (Python) | Better / verdict |
 |---|---|---|---|
-| Browser it drives | Your running Brave, with your profile and logins | A dedicated Brave profile the server launches, under `~/.local/share/py-brave-mcp/<mode>/profile` | Python for limiting damage from hostile pages; Node if you need your logins |
+| Browser it drives | Your running Brave, with your profile and logins | A dedicated Brave the server launches. No persistent profile; each agent session gets an isolated, ephemeral browser context | Python for limiting damage from hostile pages; Node if you need your logins |
+| Isolation between agents | Agent mode: one Brave profile for agents (macOS tested; Linux untested) | Per-session contexts: agents on one server cannot see each other's tabs. The session id is a label, not authentication | Python for isolation between agents; Node for your real logins |
+| Data written to disk for sessions | Your own Brave profile (logins, cookies) | Nothing session-related. Screenshots saved on request, and an opt-in audit trail, are the only files written for sessions | Python |
 | How it connects | Reads `DevToolsActivePort` and connects over CDP to `127.0.0.1`; you enable this at `brave://inspect` | Playwright launches Brave with `--remote-debugging-pipe`; the code adds no debugging port flag | Python (pipe, not a port, in the launch arguments; runtime behaviour not verified) |
 | Extra local listener | HTTP control page on `127.0.0.1` (default port 47821) | None in the source; Xvfb runs with `-nolisten tcp` | Python |
-| Headless operation | None | Optional, through Xvfb (`BRAVE_MCP_HEADLESS=1`) | Python (feature) |
+| Headless operation | None | Optional, through Xvfb (`BRAVE_MCP_HEADLESS=1` or `--headless`) | Python (feature) |
 | Unknown settings keys | Silently ignored | Rejected (fail closed) | Python |
 | Invalid settings values | Rejected; browser tools fail | Rejected; browser tools fail | Tie |
 | Concurrent settings writes | Queue inside one process only; CLI and daemon are not locked against each other | `flock` across processes, then atomic replace | Python |
 | Upload folder default | `~/Downloads` | `~/.local/share/py-brave-mcp/uploads` (not created automatically) | Python |
 | Upload checks | Text check, then realpath; regular files only; one generic error | Same design; one generic error | Tie |
-| Debug tools (`console`, `network`, `eval`) | Off by default; when on, JavaScript runs in your logged-in profile | Off by default; when on, JavaScript runs in the dedicated profile | Python (smaller blast radius) |
+| Screenshots | Not compared in this document | Default 1280×720 image; `width` option; `screenshot` option on action tools; `brave_save_screenshot` writes only into allowed folders (files `0600`, symlinks not followed); opt-in audit trail | Python feature (not compared with Node) |
+| Zoom | Not compared in this document | `BRAVE_MCP_ZOOM` (default `0.8`, range `0.5` to `1.0`) | Python feature (not compared with Node) |
+| Source tracking | Not compared in this document | `brave_trace` keeps only URLs the session visited (redacted) and treats page text as untrusted | Python feature (not compared with Node) |
+| Debug tools (`console`, `network`, `eval`) | Off by default; when on, JavaScript runs in your logged-in profile | Off by default; when on, JavaScript runs in the dedicated browser | Python (smaller blast radius) |
 | Daemon lifetime | Runs until `--stop` or SIGTERM/SIGINT; no idle exit | Exits 30 s after the last session disconnects | Depends on taste |
-| Browser when the daemon stops | Your Brave stays open; only the CDP link is closed | The dedicated browser is closed | Depends |
-| Listing tabs | Reads target list without attaching to tabs (gate) | Not needed; the server owns its browser | Node (for your own browser) |
-| Agent mode / profile scoping | Yes; macOS tested, Linux agent mode untested | No | Node |
+| Browser when the daemon stops | Your Brave stays open; only the CDP link is closed | The session contexts and the dedicated browser are closed | Depends |
+| Listing tabs | Reads target list without attaching to tabs (gate) | Not needed; the server owns its browser; `brave_tabs` shows only the caller's session | Node (for your own browser) |
+| Agent mode / profile scoping | Yes; macOS tested, Linux agent mode untested | No agent mode on your profile; per-session contexts instead | Node |
 | Control page | Yes, protected by a key file | No; CLI only (`block`, `debug`) | Node for convenience; Python has less surface |
 | Platform | macOS tested with Brave Nightly; Linux agent mode untested; Windows not tested | Linux and WSL2 per README; POSIX only in code | Depends on your OS |
 | CI and scanning | No CI workflows; Dependabot only | CI: ruff, mypy, pytest (3.13 and 3.14); semgrep, bandit, pip-audit, license allowlist, gitleaks; actions pinned to commit SHAs | Python |
@@ -35,10 +41,10 @@ This document compares the Python port (`py-brave-mcp`) with the original Node.j
 | Security review | Written review dated 2026-11-18; findings fixed in 0.4.0 | None in the repository | Node |
 | Direct runtime dependencies | 3 (`@modelcontextprotocol/sdk`, `playwright-core`, `zod`) | 2 (`mcp`, `playwright`) | Python (small) |
 | Locked packages | `pnpm-lock.yaml`: 93 package entries | `uv.lock`: 47 third-party packages, including dev tools | Neither is heavier by this count |
-| Tools exposed | 16 `brave_*` tools | 16 `brave_*` tools, same names | Tie |
+| Tools exposed | 16 `brave_*` tools | 19 `brave_*` tools, including `brave_history`, `brave_trace` and `brave_save_screenshot`. Names are not compared one by one here | Python has more tools (Node count from its README) |
 | Maturity | Version 0.5.0; 43 commits; 5 tags; README calls it early | Version 0.1.0; 9 commits; no tags; README no longer says it is not functional | Node |
 | Distribution | Declared as npm package `brave-session-mcp` (registry not checked) | Not published; README says the repository is private | Node |
-| Live testing | README reports a live test on macOS with Brave Nightly (2026-11-18) | `scripts/smoke.py` drives a real Brave (headless via Xvfb); it was run locally and all 25 checks passed | Node |
+| Live testing | README reports a live test on macOS with Brave Nightly (2026-11-18) | `scripts/smoke.py` drives a real Brave (headless via Xvfb) and verifies all 19 tools; the 25-check run was on an earlier revision | Node |
 
 ## 3. Security differences in detail
 
@@ -47,7 +53,7 @@ Only points verified in the source are listed here. Each point cites the code in
 ### 3.1 What an agent can reach
 
 - **Node:** the agent attaches to your running Brave. Without agent mode, it sees every http(s) tab, including mail and banking tabs, and anything logged in there. The mitigations are the blocklist, agent mode and debug tools being off.
-- **Python:** the server launches its own Brave profile and never reads your profile directory. An agent can reach only what that profile holds. If a hostile page steers an agent, the damage is limited to that profile and to files in the upload folder. This protection depends on keeping logins out of the dedicated profile. `SECURITY.md` asks the user to do this; no code prevents a user from signing in there.
+- **Python:** the server launches its own Brave and never reads your profile directory. Each agent session gets an isolated browser context, and `brave_tabs` and `brave_close` act only on that session's tabs. Contexts are ephemeral: nothing session-related is written to disk, and they close on daemon shutdown, after 15 minutes unused, or when evicted (at most 8 contexts). An agent can reach only what its session's context holds while it lasts. Session ids are labels that isolate contexts; they are not authentication. If a hostile page steers an agent, the damage is limited to that session's context and to files in the upload folder. This protection depends on keeping logins out of the dedicated browser. `SECURITY.md` asks the user to do this; no code prevents a user from signing in there.
 
 ### 3.2 Debugging endpoints
 
@@ -78,16 +84,16 @@ On WSL2 the X server is reached through the abstract socket `@/tmp/.X11-unix/X<N
 
 ### 3.7 Debug tools
 
-Both implementations keep `console`, `network` and `eval` off unless the user enables them, and agents have no tool to switch them on. Node enables them through `npx brave-session-mcp debug on` or the control page. Python enables them through `py-brave-mcp debug on`. The difference is where JavaScript runs: in your logged-in profile for Node, in the dedicated profile for Python.
+Both implementations keep `console`, `network` and `eval` off unless the user enables them, and agents have no tool to switch them on. Node enables them through `npx brave-session-mcp debug on` or the control page. Python enables them through `py-brave-mcp debug on`. The difference is where JavaScript runs: in your logged-in profile for Node, in the dedicated browser for Python.
 
 ### 3.8 Redaction and key validation
 
-Both redact the same set of secret-looking URL parameter names (`token`, `key`, `secret`, `auth`, `session`, `sig`, `pass`, `code`, `jwt`, `credential`, `ticket`). Both validate key names against a whitelist of named keys and modifier combinations.
+Both redact the same set of secret-looking URL parameter names (`token`, `key`, `secret`, `auth`, `session`, `sig`, `pass`, `code`, `jwt`, `credential`, `ticket`). Both validate key names against a whitelist of named keys and modifier combinations. Python also uses the redacted form of URLs in its opt-in screenshot audit index.
 
 ### 3.9 Daemon and browser lifetime
 
 - **Node:** the daemon ends on `--stop` or on SIGTERM/SIGINT. It has no idle timer. Stopping it closes only the CDP link (the code comment says "Prozessende schließt nur die CDP-Verbindung, nicht den Browser des Nutzers").
-- **Python:** the daemon ends 30 seconds after the last session disconnects (`DEFAULT_GRACE`). Its shutdown closes the dedicated browser and stops Xvfb.
+- **Python:** the daemon ends 30 seconds after the last session disconnects (`DEFAULT_GRACE`). Its shutdown closes the session contexts and the dedicated browser, and stops Xvfb.
 
 ### 3.10 Supply chain and release checks
 
@@ -113,7 +119,10 @@ Both redact the same set of secret-looking URL parameter names (`token`, `key`, 
 
 ## 5. Where py-brave-mcp (Python) is better
 
-- **Separate profile by design.** Agents cannot reach your logins unless you put them into the dedicated profile.
+- **Separate browser by design.** Agents cannot reach your logins unless you put them into the dedicated browser.
+- **Per-agent isolation.** Several agents on one server get separate, ephemeral browser contexts; each sees only its own tabs.
+- **Nothing persisted for sessions.** No persistent profile; the only files written for sessions are screenshots an agent saves to the allowed folders, and the audit trail if the user turns it on.
+- **Opt-in audit trail.** `BRAVE_MCP_SCREENSHOT_LOG=1` keeps a copy of every screenshot with an index of redacted URLs. It is off by default.
 - **No network listener of its own.** The control page does not exist, and Xvfb is started with `-nolisten tcp`.
 - **Stricter settings.** Unknown keys fail closed; cross-process writes are locked.
 - **Safer upload default.** A folder you create, not `~/Downloads`.
@@ -124,13 +133,14 @@ Both redact the same set of secret-looking URL parameter names (`token`, `key`, 
 
 ## 6. Current status and limits of the Python port
 
-- **The README status is fixed.** The earlier `README.md` (Status) said running `py-brave-mcp` prints `py-brave-mcp: not implemented yet.` and exits; that text is gone. `server.py: main` starts the MCP server, and `build_server` registers the 16 tools.
-- **Unit tests pass.** There are 120 test functions in 8 files (158 test cases with parametrisation), and all pass. They use fakes; no real Brave or daemon runs in them.
-- **A live test exists, but it is local only.** `scripts/smoke.py` drives a real Brave and was run locally. CI does not run a browser, so end-to-end behaviour is verified only on the machine where the script was run.
+- **The README status is fixed.** The earlier `README.md` (Status) said running `py-brave-mcp` prints `py-brave-mcp: not implemented yet.` and exits; that text is gone. `server.py: main` starts the MCP server, and `build_server` registers the 19 tools.
+- **Unit tests.** The unit suite has 224 test cases. They use fakes; no real Brave or daemon runs in them.
+- **A live test exists, but it is local only.** `scripts/smoke.py` drives a real Brave and verifies all 19 tools. It was run locally on an earlier revision. CI does not run a browser, so end-to-end behaviour is verified only on the machine where the script was run.
+- **Behaviour change.** Earlier revisions used one persistent dedicated profile under `BRAVE_MCP_DATA_DIR` and had a `wipe-profile` command. Both are removed. Sessions are now ephemeral, and `BRAVE_MCP_DATA_DIR` is no longer read.
 - **No release.** Version 0.1.0, no git tags. The README describes installation from a tag and says that the repository is private.
-- **Documentation drift fixed.** `README.md` now lists the settings commands that `admin.py` implements (`block` and `debug`). `SECURITY.md` now lists under "Implemented now" the four items it previously called "Planned": agents close only their own tabs (`Brave.call`, `close` branch), the dedicated profile (`profile_directory`), debug tools gated by settings (`debug_on`), and socket permissions (`ensure_runtime_dir`, `_Daemon.run`).
+- **Documentation drift fixed.** `README.md` now lists the settings commands that `admin.py` implements (`block` and `debug`). `SECURITY.md` lists under "Implemented now" the items it previously called "Planned": agents close only their own tabs, debug tools gated by settings (`debug_on`), and socket permissions (`ensure_runtime_dir`, `_Daemon.run`). The former dedicated-profile item now describes isolated, ephemeral session contexts.
 - **Platform.** The README says Linux or WSL2. The code uses `fcntl` and `os.getuid`, so it is POSIX-only. Native Windows is not supported.
-- **Missing compared with Node.** Agent mode, profile scoping, control page, reading your existing logins and tabs, the `mode` command, the front-tab lookup, and any macOS testing.
+- **Missing compared with Node.** Agent mode on your own profile, the control page, reading your existing logins and tabs, the `mode` command, the front-tab lookup, and any macOS testing. Per-session contexts are not the same as agent mode.
 - **Setup requirements.** Brave for Linux on `PATH` (or `BRAVE_BIN`), uv, and Xvfb for headless mode. The upload folder must be created by the user.
 
 ## 7. Recommendation by use case
@@ -152,11 +162,12 @@ Both redact the same set of secret-looking URL parameter names (`token`, `key`, 
 - Node's npm publication and download numbers (the registry was not checked).
 - Node's live-test and macOS results as reported in its README (taken as README claims, not reproduced).
 - Node's `pnpm audit` result and the external scanner score, both from the review document (not reproduced).
-- Python's captcha and headless-detection rationale (README claim, not verified).
+- Python's captcha and headless-detection rationale (README claim, not verified here).
 - The token-usage figures in the Node README (not reproduced).
 - Native Windows support for either project (Node's README says not tested; Python code is POSIX-only).
 - Dependency counts for runtime-only installs: the counts above include dev tooling for Python and were not split by runtime versus dev.
 - The brief's premise that Python is heavier by dependency count: not supported by the lock files.
+- Python's current smoke-test check count and current unit-test pass status: not re-run for this revision.
 
 ## 9. Sources
 
@@ -183,9 +194,9 @@ Paths are relative to the `my-mcps` folder. Line numbers are approximate where a
 
 **py-brave-mcp (Python), `py-brave-mcp/`**
 
-- `README.md`: Status (now says the project is working, not "not functional"); Settings (terminal commands available); Commands and environment variables; Requirements (POSIX, Linux or WSL2; Xvfb for headless, with the Xauthority cookie; Brave on `PATH`); Installation (tag install, Kiro on WSL2 example; private repository); CI and releases; Development (pre-commit hooks, smoke test).
-- `SECURITY.md`: section 3 "Implemented now" (the former "Planned" items are listed there); section 5 "Supply chain"; section 6 "private repository".
-- `CONTRIBUTING.md`: setup and checks; "no branch protection"; branch name `feat/dev`.
+- `README.md`: Status (the project is working; 19 tools; 224 unit tests); Design (per-session contexts, ephemeral sessions); Tools; Commands and environment variables (including `--headless`, `BRAVE_MCP_ZOOM`, `BRAVE_MCP_SCREENSHOT_DIRS`, `BRAVE_MCP_SCREENSHOT_LOG`); Screenshots and saving; Zoom; Requirements (POSIX, Linux or WSL2; Xvfb for headless, with the Xauthority cookie; Brave on `PATH`); Installation (tag install, Kiro on WSL2 example with two servers; private repository); Known limits; CI and releases; Development (pre-commit hooks, smoke test).
+- `SECURITY.md`: section 3 "Implemented now" (ephemeral sessions, screenshot save confinement, opt-in audit trail, WSL2 permissions note, untrusted trace data); section 5 "Supply chain"; section 6 "private repository".
+- `CONTRIBUTING.md`: setup and checks; tests (224 unit tests; `scripts/smoke.py` drives 19 tools); "no branch protection"; branch name `feat/dev`.
 - `pyproject.toml`: `requires-python` ">=3.13"; `[project] dependencies` (`mcp>=2.3,<3`, `playwright>=1.65,<2`); tool configuration (ruff, mypy strict, pytest).
 - `uv.lock`: 48 `[[package]]` blocks, including the project itself (47 third-party).
 - `.pre-commit-config.yaml`: check-yaml/toml, ruff, gitleaks, semgrep, bandit (`src/`), local mypy and pytest; revisions pinned to commit SHAs.
@@ -193,14 +204,14 @@ Paths are relative to the `my-mcps` folder. Line numbers are approximate where a
 - `.github/workflows/release.yml`: runs CI as a reusable workflow; tag-to-version check; `uv build`; SBOM via cyclonedx-py; `SHA256SUMS`; `gh release create`.
 - `.github/dependabot.yml`: uv and github-actions, weekly, minor and patch grouped.
 - `src/py_brave_mcp/settings.py`: `settings_path`, `load_settings` (unknown keys rejected, `_KNOWN_KEYS`), `update_settings` (`fcntl.flock` on `settings.json.lock`), `_write_atomic`, `_normalize_blocked`, `_validate_debug`, `agent_visible`, `is_blocked`, `is_local_port`, `normalize_site`.
-- `src/py_brave_mcp/browser.py`: `profile_directory` (lines 74 to 77), `Brave._launch` (lines 97 to 135: `launch_persistent_context`, `executable_path` from `BRAVE_BIN` or `PATH`, `headless=False`, Xvfb through `VirtualDisplay`), `Brave.close` (line 185), `Brave.tabs` (line 212), `Brave.debug_on` (line 470), `Brave.call` (upload branch line 660; navigate and open branch line 681; close branch line 725: only tabs in `self.opened`), `API_VERSION` 1.
-- `src/py_brave_mcp/bridge.py`: `DEFAULT_GRACE = 30.0` (line 51), `runtime_dir` (`/tmp/py-brave-mcp-<uid>` or `BRAVE_MCP_RUNTIME_DIR`), `ensure_runtime_dir` (mode 0700, owner check), `_Daemon.run` (`asyncio.start_unix_server`, `chmod(0o600)`), `_session_down`, `_arm_grace`, `_grace_timer`, `_shutdown` (calls `browser.close()`), `serve`, `Session.connect`, `stop_daemon`.
+- `src/py_brave_mcp/browser.py`: `Brave._launch` (`chromium.launch` with `executable_path` from `BRAVE_BIN` or `PATH`, `headless=False`, Xvfb through `VirtualDisplay`); session constants `_IDLE_SECONDS`, `_MAX_CONTEXTS`; `_zoom` (`BRAVE_MCP_ZOOM`); context creation (`new_context`, `device_scale_factor`); `_audit_screenshot` (`BRAVE_MCP_SCREENSHOT_LOG`, `_audit/` folder, `index.txt`); `Brave.close`, `Brave.tabs`, `Brave.debug_on`, `Brave.call` (close branch: only tabs the calling session opened). The former `profile_directory` and the persistent-profile launch are removed.
+- `src/py_brave_mcp/bridge.py`: `DEFAULT_GRACE = 30.0`, `runtime_dir` (`/tmp/py-brave-mcp-<uid>` or `BRAVE_MCP_RUNTIME_DIR`), `ensure_runtime_dir` (mode 0700, owner check), `_Daemon.run` (`asyncio.start_unix_server`, `chmod(0o600)`), `_session_down`, `_arm_grace`, `_grace_timer`, `_shutdown` (calls `browser.close()`), `serve`, `Session.connect`, `stop_daemon`.
 - `src/py_brave_mcp/display.py`: `VirtualDisplay.start` (argument list includes `"-nolisten", "tcp"`, and `-auth` with a private Xauthority file, mode 0600, holding a random `MIT-MAGIC-COOKIE-1` cookie); module docstring on WSL2 and the abstract socket.
-- `src/py_brave_mcp/helpers.py`: `upload_root` (default `~/.local/share/py-brave-mcp/uploads`), `upload_paths`, `_UPLOAD_DENIED`, `redact_url`, `_SECRET_PARAM` (line 141), `valid_key`.
-- `src/py_brave_mcp/server.py`: `build_server` (16 `tool(` registrations, `MCPServer`), `_Client`, `main` (default branch runs the MCP server over stdio; `--bridge`, `--stop`, `block`/`debug`, `wipe-profile`), `_wipe_profile`.
+- `src/py_brave_mcp/helpers.py`: `upload_root` (default `~/.local/share/py-brave-mcp/uploads`), `upload_paths`, `_UPLOAD_DENIED`, `screenshot_roots` (`BRAVE_MCP_SCREENSHOT_DIRS`, default `~/.local/share/py-brave-mcp/screenshots`), `_SCREENSHOT_DENIED` (one path-free message), `redact_url`, `_SECRET_PARAM`, `valid_key`.
+- `src/py_brave_mcp/server.py`: `build_server` (19 `tool(` registrations, `MCPServer`), `_annotations` (read-only hints), `_Client`, `main` (default branch runs the MCP server over stdio; `--headless`, `--bridge`, `--stop`, `block`/`debug`).
 - `src/py_brave_mcp/admin.py`: `main`, `_block`, `_debug`.
 - `src/py_brave_mcp/page_scripts.py`: JavaScript copied from the Node source (module docstring).
 - Search of `src/` for Brave user-data paths (`BraveSoftware`, `DevToolsActivePort`): no matches. This supports the claim in 3.1 that the Python server never reads your profile directory.
 - `tests/test_bridge.py` and `tests/test_server.py`: module docstrings (fakes only; no real Brave).
-- `py-brave-mcp/.venv/lib/python3.13/site-packages/playwright/driver/package/lib/coreBundle.js`: `Chromium.defaultArgs` (lines 45159 to 45162, pushes `--remote-debugging-pipe`); line 45072 is the Selenium-hub path (`--remote-debugging-port=0`), not used by this server; `BidiChromium.defaultArgs` (line 45361) is a separate class.
-- Git history: `git -C py-brave-mcp log` (9 commits); `git -C py-brave-mcp tag --list` (no tags).
+- `py-brave-mcp/.venv/lib/python3.13/site-packages/playwright/driver/package/lib/coreBundle.js`: `Chromium.defaultArgs` (pushes `--remote-debugging-pipe`); the Selenium-hub path (`--remote-debugging-port=0`) is not used by this server; `BidiChromium.defaultArgs` is a separate class.
+- Git history: `git -C py-brave-mcp log`; `git -C py-brave-mcp tag --list` (no tags).
