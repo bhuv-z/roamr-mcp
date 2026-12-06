@@ -41,12 +41,12 @@ The repository has no branch protection (GitHub Free, private repository). **The
 
 - Unit tests use mocks. They **never start a real browser**.
 - CI does **not** run a browser, so it cannot prove that the browser behaviour works.
-- Real-browser checks are done locally, against an installed Brave. Until `scripts/smoke.py` exists, exercise the tools by hand against Brave and note what you checked in the pull request.
+- Real-browser checks are done locally, against an installed Brave. `scripts/smoke.py` exists and drives a real Brave; run `uv run python scripts/smoke.py` for a local end-to-end check. It needs Brave, Xvfb and network access to `search.brave.com` (see the README [Development](README.md#development) section).
 
 ## 5. Dependency updates
 
 - Dependabot opens weekly pull requests for uv dependencies and GitHub Actions. Minor and patch updates are grouped (see `.github/dependabot.yml`).
-- **Before merging any update to `playwright` or `mcp`**, run a local real-browser smoke check. `scripts/smoke.py` is planned. Until it exists, drive the tools manually against Brave, covering at least a search, a page read, and a blocked-site check.
+- **Before merging any update to `playwright` or `mcp`**, run `uv run python scripts/smoke.py`. Run it also before merging browser-related changes.
 - Check that CI passes on the update before merging.
 
 ## 6. Adding dependencies or system packages

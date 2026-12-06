@@ -4,7 +4,7 @@ A local MCP server that gives AI agents token-efficient access to a dedicated Br
 
 ## Status
 
-**Early development.** Only the project scaffold exists. Nothing is functional yet: running `py-brave-mcp` prints `py-brave-mcp: not implemented yet.` and exits. The features described under [Planned design](#planned-design) are not implemented. The settings module (blocklist and debug switch) is implemented and tested, but no command uses it yet.
+The project is **working**. The server, its 16 tools, the admin CLI and the shared daemon are implemented and tested: 158 unit tests, plus a local end-to-end smoke test (`scripts/smoke.py`) that drives a real Brave. CI checks the code only and does not run a browser, so browser behaviour is verified locally with `scripts/smoke.py`.
 
 ## What it is
 
@@ -12,25 +12,23 @@ A local MCP server that gives AI agents token-efficient access to a dedicated Br
 
 Its main use is open-web search. It drives a **dedicated** Brave browser that the server manages itself. It does **not** attach to your everyday browser profile.
 
-## Planned design
+## Design
 
-> Everything in this section is **planned and not implemented yet**.
-
-- **Browser:** the server starts `brave-browser` itself, using its own persistent profile under `~/.local/share/py-brave-mcp/<mode>/`.
-- **Modes:** visible by default. Set `BRAVE_MCP_HEADLESS=1` for headless mode, which uses Xvfb as described under [Requirements](#requirements).
-- **Daemon:** each mode has one shared background daemon. It exits shortly after the last agent session disconnects.
+- **Browser:** the server starts `brave-browser` itself, using its own persistent profile under the data directory (`~/.local/share/py-brave-mcp/<mode>/profile` by default).
+- **Modes:** visible by default. Set `BRAVE_MCP_HEADLESS=1` for headless mode, which runs a headed Brave on a private Xvfb display, as described under [Requirements](#requirements).
+- **Daemon:** each mode has one shared background daemon. It exits 30 seconds after the last session disconnects.
 - **Tools** (same names as the original):
   - Core: `brave_status`, `brave_tabs`, `brave_read`, `brave_click`, `brave_fill`, `brave_upload`, `brave_screenshot`, `brave_navigate`, `brave_open`, `brave_close`, `brave_hover`, `brave_drag`, `brave_key`
   - Debug (off by default): `brave_console`, `brave_network`, `brave_eval`
 - **Safety limits:**
-  - Uploads are allowed only from one folder.
+  - Uploads are allowed only from one folder (`BRAVE_MCP_UPLOAD_DIR`).
   - Agents can close only the tabs they opened.
   - A blocklist restricts sites.
+  - Agents see only http(s) pages.
+  - Debug tools are switched on only by the user, never by an agent.
   - Page content is treated as untrusted data, not as instructions.
 
 ## Settings
-
-> The settings file is implemented. The terminal commands to change it are planned and not available yet.
 
 The settings file is JSON. It is read from `~/.config/py-brave-mcp/settings.json`, or from the path in the environment variable `BRAVE_MCP_SETTINGS` if that is set.
 
@@ -48,18 +46,44 @@ Example:
 }
 ```
 
-Rules (the settings module implements these; the tools that apply them are planned):
+Rules:
 
-- Settings will be re-read on every action, so a change takes effect without restarting.
+- Settings are re-read on every action, so a change takes effect without restarting.
 - An invalid file (bad JSON, an unknown key, a wrong type, or an entry that is not a domain) is rejected with an error. It never falls back to allowing everything, so every tool will fail until it is fixed.
-- Agents will only ever see http(s) pages. Other URLs (such as `about:`, `blob:`, `data:` and `brave://`) stay hidden, because the blocklist cannot cover them.
+- Agents see only http(s) pages. Other URLs (such as `about:`, `blob:`, `data:` and `brave://`) stay hidden, because the blocklist cannot cover them.
+
+## Commands and environment variables
+
+Terminal commands:
+
+| Command | What it does |
+|---|---|
+| `py-brave-mcp` | Runs the MCP server over stdio. MCP clients start this as a subprocess. |
+| `py-brave-mcp --stop` | Stops the shared daemon for the current mode (set `BRAVE_MCP_HEADLESS=1` to stop the headless one). |
+| `py-brave-mcp block` | Lists the blocked domains. |
+| `py-brave-mcp block add <domain>` | Adds a domain to the blocklist. |
+| `py-brave-mcp block remove <domain>` | Removes a domain from the blocklist. |
+| `py-brave-mcp debug` | Shows whether the debug tools are on or off. |
+| `py-brave-mcp debug on` / `py-brave-mcp debug off` | Switches the debug tools (`brave_console`, `brave_network`, `brave_eval`) on or off. |
+| `py-brave-mcp wipe-profile` | Deletes the dedicated profile for the current mode, including any logins in it. |
+
+Environment variables:
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `BRAVE_MCP_HEADLESS` | unset (visible mode) | Set to `1` for headless mode (Xvfb). |
+| `BRAVE_MCP_SETTINGS` | `~/.config/py-brave-mcp/settings.json` | Path to the settings JSON file. |
+| `BRAVE_MCP_UPLOAD_DIR` | `~/.local/share/py-brave-mcp/uploads` | Folder that uploads are read from. You must create it; uploads fail until it exists. |
+| `BRAVE_MCP_DATA_DIR` | `~/.local/share/py-brave-mcp` | Data directory. The dedicated profile lives at `<dir>/<mode>/profile`. |
+| `BRAVE_MCP_RUNTIME_DIR` | `/tmp/py-brave-mcp-<uid>` | Runtime directory holding the daemon socket. |
+| `BRAVE_BIN` | `brave-browser` found on `PATH` | Path to the Brave executable. |
 
 ## Requirements
 
 ### System packages (install once)
 
 - **Brave browser for Linux**, with the command `brave-browser` on your `PATH`. Needed for everything. Follow Brave's official instructions at https://brave.com/linux/
-- **Xvfb** (virtual X display). Needed only for headless mode (`BRAVE_MCP_HEADLESS=1`). Install with `sudo apt install xvfb`. In headless mode the server runs a normal, visible Brave on an invisible virtual display, because Brave's built-in headless mode is detected by search engines and answered with captchas.
+- **Xvfb** (virtual X display). Needed only for headless mode (`BRAVE_MCP_HEADLESS=1`). Install with `sudo apt install xvfb`. In headless mode the server runs a normal, visible Brave on an invisible virtual display, because Brave's built-in headless mode is detected by search engines and answered with captchas. The headless display is protected by a private Xauthority file (mode 0600) holding a random `MIT-MAGIC-COOKIE-1` cookie, so only the owner can connect to it.
 - **[uv](https://docs.astral.sh/uv/)**. It installs the right Python (3.13 or newer) automatically.
 - **A POSIX system**: Linux or WSL2. On WSL2, visible mode shows the Brave window through WSLg. Windows is not supported directly.
 
@@ -72,13 +96,30 @@ uv installs these automatically from the lockfile: `uv sync` for development, or
 
 ## Installation
 
-> Planned. The package is not usable yet, and the repository is private.
+Install a release tag. The repository is private, so the install needs GitHub access to it. Replace `<owner>` and `<tag>` with the repository owner and the tag you want:
 
 ```bash
-uv tool install git+https://github.com/bhuv-z/py-brave-mcp@<tag>
+uv tool install git+https://github.com/<owner>/py-brave-mcp@<tag>
 ```
 
-For Kiro on Windows connected to WSL2, the MCP server must run inside the WSL2 Ubuntu environment. See [this guide](https://serverlessdna.com/strands/ai-assisted-development/configure-kiro-with-wsl).
+By default the `py-brave-mcp` command is installed to `~/.local/bin`.
+
+### Kiro on Windows with WSL2
+
+For Kiro on Windows connected to WSL2, the MCP server must run inside the WSL2 Ubuntu environment. Configure Kiro to start it through `wsl.exe`. Replace `<distro>` and `<user>` with your own values. The JSON below is an example; adapt it to your client's MCP config format:
+
+```json
+{
+  "mcpServers": {
+    "py-brave-mcp": {
+      "command": "wsl.exe",
+      "args": ["-d", "<distro>", "--exec", "/usr/bin/env", "BRAVE_MCP_HEADLESS=0", "/home/<user>/.local/bin/py-brave-mcp"]
+    }
+  }
+}
+```
+
+The first launch is slow, because WSL2 starts up and Brave launches for the first time. See [this guide](https://serverlessdna.com/strands/ai-assisted-development/configure-kiro-with-wsl) for the WSL2 setup.
 
 ## Development
 
@@ -103,8 +144,19 @@ The pre-commit hooks are the local enforcement for code quality and security. Th
 - `ruff` (lint and format)
 - `gitleaks` (secret scanning)
 - `semgrep` (Python and secrets rulesets)
+- `bandit` (security lint of `src/`)
 - `mypy` (strict mode)
 - `pytest`
+
+### Smoke test
+
+`scripts/smoke.py` drives a real Brave in headless mode (on Xvfb). It verifies the 16 tools, the daemon lifecycle, upload restrictions, debug gating and cleanup. Run it from the repository root:
+
+```bash
+uv run python scripts/smoke.py
+```
+
+It needs Brave for Linux on your `PATH` (or `BRAVE_BIN`), Xvfb, and network access to `search.brave.com`. CI does not run it.
 
 ## CI and releases
 

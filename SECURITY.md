@@ -2,7 +2,7 @@
 
 This document describes what `py-brave-mcp` can do, the risks it is built for, the protections that exist today, and how to report a problem.
 
-> **Status:** the server is in early development and is not functional yet. The protections below are either implemented as tested building blocks or planned. Each item says which.
+> **Status:** the server is working. Its tools, CLI and shared daemon are implemented and tested. All protections below are implemented.
 
 ## 1. Scope
 
@@ -24,22 +24,20 @@ The server does not try to stop a user who already controls the machine or the M
 
 ### Implemented now
 
-These exist in `src/py_brave_mcp/settings.py` and `src/py_brave_mcp/helpers.py` and have tests. The tools that apply them are not yet exposed to agents.
+These are implemented in `src/py_brave_mcp/` and have tests. The tools apply them.
 
 - **Blocklist:** a blocked domain also blocks all its subdomains (`google.com` blocks `mail.google.com`). Entries are normalised, so `https://www.Bank.de/login` is stored as `bank.de`.
 - **Fail-closed settings file:** bad JSON, unknown keys, wrong types or invalid domains raise an error. The server never falls back to allowing everything. Settings are re-read on every access.
 - **Only http(s) pages are visible to agents:** `about:`, `blob:`, `data:`, `brave://` and extension pages stay hidden, because the blocklist cannot cover them. Frames inside a blocked frame are hidden too, and a page that embeds a blocked site is detected so that screenshots and coordinate clicks can be refused on it.
 - **Upload folder restriction:** only regular files inside the upload folder can be uploaded. Paths are checked as text first and then after resolving symlinks, so a link or a `../` path cannot lead outside. The default folder is `~/.local/share/py-brave-mcp/uploads`; set `BRAVE_MCP_UPLOAD_DIR` to change it.
 - **No path leaks on upload errors:** missing files, folders, and files outside the folder all return the same error. It never shows a real path or reveals whether a file exists.
-- **Secret-looking URL parameters are redacted** in the network information shown to agents. Values of parameters with names such as `token`, `key`, `secret`, `auth`, `session`, `sig`, `pass`, `code` and `jwt` are replaced, user and password parts are removed, and fragments are removed.
+- **Secret-looking URL parameters are redacted** in the network information shown to agents. Values of parameters named `token`, `key`, `secret`, `auth`, `session`, `sig`, `pass`, `code`, `jwt`, `credential` or `ticket` are replaced, user and password parts are removed, and fragments are removed.
 - **Key names are validated.** Only named keys and modifier combinations (for example `Enter` or `Control+a`) are accepted. Free-form strings are rejected.
-
-### Planned (not built yet)
-
-- Agents can close only the tabs they opened.
-- Debugging tools (`brave_console`, `brave_network`, `brave_eval`) are off by default. Only the user can switch them on, with `py-brave-mcp debug on` or the settings file; agents have no tool for it.
-- A dedicated Brave profile, separate from the user's own browser profile, under `~/.local/share/py-brave-mcp/`.
-- The daemon socket lives in a `0700` runtime directory, and the socket file is `0600`.
+- **Closing tabs:** agents can close only the tabs they opened.
+- **Debugging tools off by default:** `brave_console`, `brave_network` and `brave_eval` are off by default. Only the user can switch them on, with `py-brave-mcp debug on` or the settings file; agents have no tool for it.
+- **Dedicated profile:** the server uses a Brave profile separate from the user's own browser profile, under `~/.local/share/py-brave-mcp/`.
+- **Private daemon socket:** the daemon socket lives in a `0700` runtime directory, and the socket file is `0600`.
+- **Headless display protection:** in headless mode, Xvfb is started with `-auth` pointing to a private Xauthority file (mode `0600`) that holds a random `MIT-MAGIC-COOKIE-1` cookie, so only the owner can connect.
 
 ## 4. Recommendations for users
 
