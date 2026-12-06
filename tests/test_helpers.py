@@ -5,22 +5,30 @@ icon characters, uploads, frame visibility, URL redaction, key names) and adds
 contract tests for upload_root and blank control filters.
 """
 
+import concurrent.futures
+import os
 import re
+import stat
 from pathlib import Path
 from typing import Any
 
 import pytest
 
 from py_brave_mcp.helpers import (
+    _SCREENSHOT_DENIED,
+    ScreenshotError,
     UploadError,
     embeds_forbidden,
     frame_visible,
     page_controls,
     redact_url,
+    screenshot_roots,
+    screenshot_target,
     strip_icons,
     upload_paths,
     upload_root,
     valid_key,
+    write_screenshot,
 )
 
 
@@ -215,3 +223,190 @@ def test_valid_key_only_named_keys_and_combinations() -> None:
     ]:
         assert not valid_key(key), key
     assert not valid_key(42)
+
+
+# --- screenshot save: only .png/.jpg inside the screenshot folders -----------
+
+
+def _shot_roots(tmp_path: Path) -> tuple[Path, list[Path]]:
+    root = tmp_path / "shots"
+    root.mkdir()
+    roots = screenshot_roots([str(root)])
+    return roots[0], roots
+
+
+def test_screenshot_target_relative_joins_first_root(tmp_path: Path) -> None:
+    root, roots = _shot_roots(tmp_path)
+    assert screenshot_target("a/b.png", roots) == (root, ["a"], "b.png", "png")
+
+
+def test_screenshot_target_absolute_inside_root(tmp_path: Path) -> None:
+    root, roots = _shot_roots(tmp_path)
+    assert screenshot_target(str(root / "x.jpg"), roots) == (root, [], "x.jpg", "jpeg")
+
+
+def test_screenshot_target_absolute_outside_rejected(tmp_path: Path) -> None:
+    _, roots = _shot_roots(tmp_path)
+    with pytest.raises(ScreenshotError) as excinfo:
+        screenshot_target("/etc/passwd.png", roots)
+    assert str(excinfo.value) == _SCREENSHOT_DENIED
+
+
+def test_screenshot_target_dotdot_rejected(tmp_path: Path) -> None:
+    _, roots = _shot_roots(tmp_path)
+    with pytest.raises(ScreenshotError):
+        screenshot_target("../outside.png", roots)
+
+
+def test_screenshot_target_wrong_extension_rejected(tmp_path: Path) -> None:
+    _, roots = _shot_roots(tmp_path)
+    with pytest.raises(ScreenshotError):
+        screenshot_target("a.gif", roots)
+
+
+def test_write_screenshot_new_file_mode_0600(tmp_path: Path) -> None:
+    root, roots = _shot_roots(tmp_path)
+    root, parts, name, _fmt = screenshot_target("a.png", roots)
+    written = write_screenshot(root, parts, name, b"x", overwrite=False)
+    assert written == root / "a.png"
+    assert stat.S_IMODE((root / "a.png").stat().st_mode) == 0o600
+
+
+def test_write_screenshot_clash_numbering(tmp_path: Path) -> None:
+    root, roots = _shot_roots(tmp_path)
+    root, parts, name, _fmt = screenshot_target("a.png", roots)
+    first = write_screenshot(root, parts, name, b"1", overwrite=False)
+    second = write_screenshot(root, parts, name, b"2", overwrite=False)
+    third = write_screenshot(root, parts, name, b"3", overwrite=False)
+    assert first == root / "a.png"
+    assert second == root / "a-1.png"
+    assert third == root / "a-2.png"
+    assert (root / "a.png").read_bytes() == b"1"
+    assert (root / "a-1.png").read_bytes() == b"2"
+    assert (root / "a-2.png").read_bytes() == b"3"
+
+
+def test_write_screenshot_overwrite_replaces_existing(tmp_path: Path) -> None:
+    root, roots = _shot_roots(tmp_path)
+    root, parts, name, _fmt = screenshot_target("a.png", roots)
+    write_screenshot(root, parts, name, b"one", overwrite=False)
+    written = write_screenshot(root, parts, name, b"two", overwrite=True)
+    assert written == root / "a.png"
+    assert (root / "a.png").read_bytes() == b"two"
+    assert [p.name for p in root.iterdir()] == ["a.png"]
+
+
+def test_write_screenshot_symlinked_final_file(tmp_path: Path) -> None:
+    root, roots = _shot_roots(tmp_path)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    real = outside / "real.png"
+    real.write_bytes(b"secret")
+    link = root / "a.png"
+    link.symlink_to(real)
+    root, parts, name, _fmt = screenshot_target("a.png", roots)
+
+    # overwrite=False: the symlink is never followed; a numbered name is written instead.
+    written = write_screenshot(root, parts, name, b"x", overwrite=False)
+    assert written == root / "a-1.png"
+    assert link.is_symlink()
+    assert real.read_bytes() == b"secret"
+    assert (root / "a-1.png").read_bytes() == b"x"
+
+    # overwrite=True: O_NOFOLLOW rejects the symlink (ELOOP); the target is untouched.
+    with pytest.raises(ScreenshotError):
+        write_screenshot(root, parts, name, b"y", overwrite=True)
+    assert real.read_bytes() == b"secret"
+
+
+def test_screenshot_roots_default_folder_created(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
+    roots = screenshot_roots([])
+    default = tmp_path / ".local" / "share" / "py-brave-mcp" / "screenshots"
+    assert roots == [default.resolve()]
+    assert default.is_dir()
+
+
+def test_screenshot_roots_ignores_empty_and_relative(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    root = tmp_path / "shots"
+    root.mkdir()
+    assert screenshot_roots(["", "relative", str(root)]) == [Path(root).resolve()]
+    monkeypatch.setenv("HOME", str(tmp_path))
+    assert screenshot_roots(["", "relative"]) == [
+        (tmp_path / ".local" / "share" / "py-brave-mcp" / "screenshots").resolve()
+    ]
+
+
+def test_write_screenshot_rejects_symlinked_intermediate_dir(tmp_path: Path) -> None:
+    root, roots = _shot_roots(tmp_path)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    sentinel = outside / "sentinel.txt"
+    sentinel.write_bytes(b"sentinel")
+    (root / "link").symlink_to(outside)
+    root, parts, name, _fmt = screenshot_target("link/x.png", roots)
+    with pytest.raises(ScreenshotError):
+        write_screenshot(root, parts, name, b"x", overwrite=False)
+    assert sentinel.read_bytes() == b"sentinel"
+    assert list(outside.iterdir()) == [sentinel]
+
+
+def test_write_screenshot_overwrite_fifo_refused_promptly(tmp_path: Path) -> None:
+    root, _ = _shot_roots(tmp_path)
+    os.mkfifo(root / "fifo.png")
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
+        future = executor.submit(write_screenshot, root, [], "fifo.png", b"x", overwrite=True)
+        with pytest.raises(ScreenshotError):
+            future.result(timeout=5)
+
+
+def test_write_screenshot_writes_large_buffer(tmp_path: Path) -> None:
+    root, roots = _shot_roots(tmp_path)
+    root, parts, name, _fmt = screenshot_target("a.png", roots)
+    data = b"x" * 200_000
+    written = write_screenshot(root, parts, name, data, overwrite=False)
+    assert written == root / "a.png"
+    assert (root / "a.png").read_bytes() == data
+    assert len(data) == 200_000
+
+
+def test_write_screenshot_caps_numbered_names(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    root, _ = _shot_roots(tmp_path)
+    monkeypatch.setattr("py_brave_mcp.helpers._MAX_CLASH_ATTEMPTS", 1)
+    (root / "a.png").write_bytes(b"x")
+    (root / "a-1.png").write_bytes(b"x")
+    with pytest.raises(ScreenshotError):
+        write_screenshot(root, [], "a.png", b"x", overwrite=False)
+
+
+def test_screenshot_error_message_has_no_paths(tmp_path: Path) -> None:
+    _, roots = _shot_roots(tmp_path)
+    with pytest.raises(ScreenshotError) as excinfo:
+        screenshot_target("../x.png", roots)
+    message = str(excinfo.value)
+    assert message == _SCREENSHOT_DENIED
+    assert str(tmp_path) not in message
+    assert "../x.png" not in message
+
+
+def test_write_screenshot_overwrite_missing_file_creates(tmp_path: Path) -> None:
+    root = tmp_path / "root"
+    root.mkdir()
+    final = write_screenshot(root, [], "a.png", b"hello", overwrite=True)
+    assert final == root / "a.png"
+    assert (root / "a.png").read_bytes() == b"hello"
+    assert [p.name for p in root.iterdir()] == ["a.png"]
+
+
+def test_write_screenshot_mkdir_permission_denied(tmp_path: Path) -> None:
+    if os.geteuid() == 0:
+        pytest.skip("permission checks are bypassed as root")
+    root = tmp_path / "root"
+    root.mkdir()
+    root.chmod(0o500)
+    try:
+        with pytest.raises(ScreenshotError) as excinfo:
+            write_screenshot(root, ["sub"], "a.png", b"x", overwrite=False)
+        assert str(excinfo.value) == _SCREENSHOT_DENIED
+    finally:
+        root.chmod(0o700)

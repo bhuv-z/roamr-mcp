@@ -9,9 +9,13 @@ Wire protocol (newline-delimited JSON over a Unix stream socket):
 
 * A connection opens with ``{"hello": {"apiVersion": N}}``; the daemon answers
   ``{"ok": true}`` or ``{"error": ...}`` (version mismatch) and closes on error.
-* Then any number of requests ``{"id": int, "method": str, "args": object}``,
+* Then any number of requests
+  ``{"id": int, "method": str, "args": object, "session": str, "screenshotDirs": [str, ...]}``,
   each answered by ``{"id": int, "result": ...}`` or ``{"id": int, "error": str}``.
   Requests may be in flight concurrently and are matched by ``id``.
+  ``session`` and ``screenshotDirs`` are optional reserved fields; a client that
+  omits ``session`` (a v1 client) gets the fixed default session ``"default"``,
+  and a client that omits ``screenshotDirs`` gets an empty list.
 * ``{"id": int, "method": "stop"}`` shuts the daemon down regardless of sessions.
 """
 
@@ -72,7 +76,7 @@ class BridgeError(Exception):
 class BrowserLike(Protocol):
     """The injected browser; only these two methods are used."""
 
-    async def call(self, method: str, args: dict[str, Any]) -> Any: ...
+    async def call(self, method: str, args: dict[str, Any], *, session: str, screenshot_dirs: list[str]) -> Any: ...
 
     async def close(self) -> None: ...
 
@@ -265,11 +269,17 @@ class _Daemon:
                 args = message.get("args")
                 if not isinstance(args, dict):
                     args = {}
+                session = message.get("session")
+                if not isinstance(session, str):
+                    session = "default"
+                screenshot_dirs = message.get("screenshotDirs")
+                if not isinstance(screenshot_dirs, list):
+                    screenshot_dirs = []
                 if method == "stop":
                     await self._reply(writer, {"id": request_id, "result": {"stopped": True}})
                     self.request_shutdown()
                     return
-                self._spawn(self._dispatch(writer, request_id, method, args))
+                self._spawn(self._dispatch(writer, request_id, method, args, session, screenshot_dirs))
         finally:
             if counted:
                 self._session_down()
@@ -282,13 +292,15 @@ class _Daemon:
         request_id: int,
         method: str,
         args: dict[str, Any],
+        session: str,
+        screenshot_dirs: list[str],
     ) -> None:
         async with self.call_lock:
             if self._closing:
                 await self._reply(writer, {"id": request_id, "error": _SHUTTING_DOWN})
                 return
             try:
-                result = await self.browser.call(method, args)
+                result = await self.browser.call(method, args, session=session, screenshot_dirs=screenshot_dirs)
             except Exception as error:
                 await self._reply(writer, {"id": request_id, "error": _first_line(str(error))})
                 return
@@ -528,14 +540,27 @@ class Session:
             if not future.done():
                 future.set_exception(BridgeError(self._lost_reason))
 
-    async def request(self, method: str, args: dict[str, Any] | None = None, timeout: float = REQUEST_TIMEOUT) -> Any:  # noqa: ASYNC109
+    async def request(
+        self,
+        method: str,
+        args: dict[str, Any] | None = None,
+        timeout: float = REQUEST_TIMEOUT,  # noqa: ASYNC109
+        *,
+        session: str | None = None,
+        screenshot_dirs: list[str] | None = None,
+    ) -> Any:
         if self._lost:
             raise BridgeError(self._lost_reason)
         request_id = self._next_id
         self._next_id += 1
         future: asyncio.Future[Any] = asyncio.get_running_loop().create_future()
         self._pending[request_id] = future
-        payload = json.dumps({"id": request_id, "method": method, "args": args or {}}).encode("utf-8") + b"\n"
+        payload_dict: dict[str, Any] = {"id": request_id, "method": method, "args": args or {}}
+        if session is not None:
+            payload_dict["session"] = session
+        if screenshot_dirs is not None:
+            payload_dict["screenshotDirs"] = screenshot_dirs
+        payload = json.dumps(payload_dict).encode("utf-8") + b"\n"
         try:
             self._writer.write(payload)
             await self._writer.drain()

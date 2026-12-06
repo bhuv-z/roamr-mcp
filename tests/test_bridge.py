@@ -39,16 +39,27 @@ class FakeBrowser:
         self.close_error = close_error
         self.close_sleep = close_sleep
         self.methods: list[str] = []
+        self.sessions: list[str] = []
+        self.dirs: list[list[str]] = []
         self.closed = False
         self.active = 0
         self.max_active = 0
         self.started = asyncio.Event()
         self.closing = asyncio.Event()
 
-    async def call(self, method: str, args: dict[str, Any]) -> Any:
+    async def call(
+        self,
+        method: str,
+        args: dict[str, Any],
+        *,
+        session: str = "default",
+        screenshot_dirs: list[str] | None = None,
+    ) -> Any:
         self.active += 1
         self.max_active = max(self.max_active, self.active)
         self.methods.append(method)
+        self.sessions.append(session)
+        self.dirs.append(list(screenshot_dirs) if screenshot_dirs else [])
         self.started.set()
         try:
             if self.sleep:
@@ -174,6 +185,39 @@ async def test_error_reply_carries_first_line(runtime: Path) -> None:
             with pytest.raises(BridgeError) as excinfo:
                 await session.request("boom")
             assert str(excinfo.value) == "first line"
+        finally:
+            await session.close()
+    finally:
+        await _stop_daemon(task)
+
+
+# --- Session fields ----------------------------------------------------------
+
+
+async def test_missing_session_field_maps_to_default(runtime: Path) -> None:
+    browser = FakeBrowser()
+    task = await _start_daemon(False, browser, api_version=2)
+    try:
+        session = await Session.connect(headless=False, api_version=1, spawn=False)
+        try:
+            assert await session.request("tabs") == {"method": "tabs"}
+            assert browser.sessions == ["default"]
+            assert browser.dirs == [[]]
+        finally:
+            await session.close()
+    finally:
+        await _stop_daemon(task)
+
+
+async def test_session_and_screenshot_dirs_pass_through(runtime: Path) -> None:
+    browser = FakeBrowser()
+    task = await _start_daemon(False, browser, api_version=2)
+    try:
+        session = await Session.connect(headless=False, api_version=2, spawn=False)
+        try:
+            assert await session.request("tabs", session="sess-abc", screenshot_dirs=["/a", "/b"]) == {"method": "tabs"}
+            assert browser.sessions == ["sess-abc"]
+            assert browser.dirs == [["/a", "/b"]]
         finally:
             await session.close()
     finally:
@@ -424,7 +468,7 @@ import os
 from py_brave_mcp import bridge
 
 class Fake:
-    async def call(self, method, args):
+    async def call(self, method, args, *, session=None, screenshot_dirs=None):
         return {"pid": os.getpid(), "method": method}
     async def close(self):
         pass

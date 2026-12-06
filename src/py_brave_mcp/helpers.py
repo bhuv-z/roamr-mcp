@@ -8,6 +8,7 @@ message that never contains a path, so it cannot reveal whether a file exists.
 
 import os
 import re
+import stat
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, Protocol
@@ -173,3 +174,139 @@ _KEY_RE = re.compile(
 def valid_key(key: object) -> bool:
     """True only for named keys and modifier combinations the keyboard API accepts."""
     return isinstance(key, str) and _KEY_RE.fullmatch(key) is not None
+
+
+# One message for every rejected screenshot save: never reveals a real path or whether a file exists.
+_SCREENSHOT_DENIED = (
+    "Screenshot not saved. Only .png/.jpg files inside the screenshot folders "
+    "(BRAVE_MCP_SCREENSHOT_DIRS) can be written."
+)
+
+
+class ScreenshotError(ValueError):
+    """Raised for any rejected screenshot save; the message never reveals a path."""
+
+
+_MAX_CLASH_ATTEMPTS = 1000
+
+
+def screenshot_roots(dirs: list[str]) -> list[Path]:
+    """The screenshot folders: absolute entries only, each realpath-resolved once.
+
+    Empty and relative entries are dropped; with no absolute entry the default folder
+    (``~/.local/share/py-brave-mcp/screenshots``) is created 0700 and used.
+    """
+    kept = [Path(d).resolve() for d in dirs if d and Path(d).is_absolute()]
+    if kept:
+        return kept
+    root = Path.home() / ".local" / "share" / "py-brave-mcp" / "screenshots"
+    root.mkdir(parents=True, mode=0o700, exist_ok=True)
+    return [root.resolve()]
+
+
+def screenshot_target(path: str, roots: list[Path]) -> tuple[Path, list[str], str, str]:
+    """Resolve a screenshot path against the folders; only .png/.jpg inside one root.
+
+    Returns (root, parts, filename, fmt): the root folder, the relative directory
+    components and the final name. Purely lexical — nothing is created and no
+    component is followed; the directory walk happens at write time.
+    """
+    ext = Path(path).suffix.lower()
+    if ext == ".png":
+        fmt = "png"
+    elif ext in (".jpg", ".jpeg"):
+        fmt = "jpeg"
+    else:
+        raise ScreenshotError(_SCREENSHOT_DENIED)
+    if Path(path).is_absolute():
+        wanted = Path(os.path.normpath(str(Path(path))))
+        root = next((root for root in roots if _is_inside(root, wanted)), None)
+        if root is None:
+            raise ScreenshotError(_SCREENSHOT_DENIED)
+    else:
+        root = roots[0]
+        wanted = Path(os.path.normpath(str(root / Path(path))))
+        if not _is_inside(root, wanted):
+            raise ScreenshotError(_SCREENSHOT_DENIED)
+    rel = wanted.relative_to(root)
+    return root, list(rel.parts[:-1]), rel.name, fmt
+
+
+def _open_dir(name: str, dir_fd: int) -> int:
+    """Open ``name`` as a directory under ``dir_fd``; a symlink or non-directory is denied."""
+    try:
+        return os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=dir_fd)
+    except OSError:
+        raise ScreenshotError(_SCREENSHOT_DENIED) from None
+
+
+def write_screenshot(root: Path, parts: list[str], filename: str, data: bytes, *, overwrite: bool) -> Path:
+    """Write screenshot bytes under ``root`` without ever following a symlink.
+
+    Each relative directory component is opened by its own directory fd, so a
+    symlinked or non-directory intermediate is rejected at write time rather than
+    checked (and raced) earlier. ``overwrite=True`` truncates an existing regular
+    file in place; otherwise a numbered name is chosen. The final absolute path is
+    returned; every rejection raises ``ScreenshotError`` with a path-free message.
+    """
+    fds: list[int] = []
+    try:
+        try:
+            dir_fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        except OSError:
+            raise ScreenshotError(_SCREENSHOT_DENIED) from None
+        fds.append(dir_fd)
+        for part in parts:
+            try:
+                os.mkdir(part, 0o700, dir_fd=dir_fd)
+            except FileExistsError:
+                pass
+            except OSError:
+                raise ScreenshotError(_SCREENSHOT_DENIED) from None
+            dir_fd = _open_dir(part, dir_fd)
+            fds.append(dir_fd)
+        final_name = _write_file(dir_fd, filename, data, overwrite=overwrite)
+    finally:
+        for fd in reversed(fds):
+            os.close(fd)
+    return root.joinpath(*parts, final_name)
+
+
+def _write_file(dir_fd: int, filename: str, data: bytes, *, overwrite: bool) -> str:
+    """Open the final file relative to ``dir_fd``, write every byte, return the name written."""
+    if overwrite:
+        try:
+            fd = os.open(filename, os.O_WRONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, 0o600, dir_fd=dir_fd)
+        except FileNotFoundError:
+            pass  # missing file: fall through to the numbered create loop below
+        except OSError:
+            raise ScreenshotError(_SCREENSHOT_DENIED) from None
+        else:
+            try:
+                info = os.fstat(fd)
+            except OSError:
+                os.close(fd)
+                raise ScreenshotError(_SCREENSHOT_DENIED) from None
+            if not stat.S_ISREG(info.st_mode):
+                os.close(fd)
+                raise ScreenshotError(_SCREENSHOT_DENIED)
+            os.ftruncate(fd, 0)
+            with os.fdopen(fd, "wb", closefd=True) as handle:
+                handle.write(data)
+            return filename
+    stem = Path(filename).stem
+    suffix = Path(filename).suffix
+    for number in range(_MAX_CLASH_ATTEMPTS + 1):
+        candidate = filename if number == 0 else f"{stem}-{number}{suffix}"
+        try:
+            fd = os.open(
+                candidate, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=dir_fd
+            )
+        except FileExistsError:
+            continue
+        except OSError:
+            raise ScreenshotError(_SCREENSHOT_DENIED) from None
+        with os.fdopen(fd, "wb", closefd=True) as handle:
+            handle.write(data)
+        return candidate
+    raise ScreenshotError(_SCREENSHOT_DENIED)

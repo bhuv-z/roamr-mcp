@@ -2,8 +2,8 @@
 
 Drives the real server over stdio plus its shared headless daemon (a headed Brave
 on a private Xvfb display) and the admin CLI in subprocesses, verifying the public
-behaviour of the 16 ``brave_*`` tools against a live browser (Part A) and the
-multi-client shared-daemon lifecycle (Part B).
+behaviour of the 19 ``brave_*`` tools against a live browser (Part A) and the
+multi-client shared-daemon lifecycle (Parts B and C).
 
 Requires ``uv`` and ``brave-browser`` on PATH and network access to
 ``search.brave.com``. Standalone: imports only the standard library and ``mcp``.
@@ -23,10 +23,11 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 from mcp import ClientSession, StdioServerParameters, types
 from mcp.client.stdio import stdio_client
+from mcp.types import RequestParamsMeta
 
 REPO = Path(__file__).resolve().parent.parent
 
@@ -54,20 +55,43 @@ _EXPECTED_TOOLS = (
     "brave_navigate",
     "brave_open",
     "brave_close",
+    "brave_history",
+    "brave_trace",
+    "brave_save_screenshot",
 )
 
 _PAGE = b'<html><body><form><input type="file" name="f"></form></body></html>'
 
+_ROUTES = {
+    "/a": b"<html><body>PAGE A</body></html>",
+    "/b": b"<html><body>PAGE B</body></html>",
+    "/click": (
+        b'<html><body><button id="target" style="position:absolute;left:300px;top:200px;'
+        b'width:120px;height:44px" onclick="window.__clicked = true">Target</button></body></html>'
+    ),
+}
+
 
 class _UploadPage(BaseHTTPRequestHandler):
-    """Serves a page with a single visible file input for the upload checks."""
+    """Serves the upload-form page plus small fixtures for the smoke checks."""
 
     def do_GET(self) -> None:
-        self.send_response(200)
-        self.send_header("Content-Type", "text/html")
-        self.send_header("Content-Length", str(len(_PAGE)))
+        if self.path == "/set-cookie":
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html")
+            self.send_header("Set-Cookie", "smoke=present; Path=/")
+            body = b"<html><body>cookie set</body></html>"
+        elif self.path == "/echo-cookie":
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html")
+            body = (self.headers.get("Cookie") or "nocookie").encode("utf-8", "replace")
+        else:
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html")
+            body = _ROUTES.get(self.path, _PAGE)
+        self.send_header("Content-Length", str(len(body)))
         self.end_headers()
-        self.wfile.write(_PAGE)
+        self.wfile.write(body)
 
     def log_message(self, format: str, *args: Any) -> None:
         return
@@ -108,6 +132,23 @@ def _tab_id(result: types.CallToolResult) -> str:
     return tab_id if isinstance(tab_id, str) else ""
 
 
+async def _read_text(session: ClientSession, tab_id: str, meta: RequestParamsMeta) -> str:
+    """Read ``tab_id`` a few times until text appears; "" if the page never reads."""
+    for _ in range(READ_ATTEMPTS):
+        result = await session.call_tool("brave_read", {"tabId": tab_id}, meta=meta)
+        if not result.is_error:
+            text = _json(result).get("text")
+            if isinstance(text, str) and text:
+                return text
+        await asyncio.sleep(READ_RETRY_SECONDS)
+    return ""
+
+
+def _meta(session_id: str) -> RequestParamsMeta:
+    """Request meta carrying the session id under the ``ai.opencode`` key."""
+    return cast(RequestParamsMeta, {"ai.opencode/sessionID": session_id})
+
+
 def _build_env(tmp: Path) -> dict[str, str]:
     runtime = tmp / "runtime"
     runtime.mkdir(mode=0o700)
@@ -115,12 +156,17 @@ def _build_env(tmp: Path) -> dict[str, str]:
     uploads = tmp / "uploads"
     uploads.mkdir()
     (uploads / "hello.txt").write_text("hello from the smoke test\n", encoding="utf-8")
+    (tmp / "home").mkdir()
+    (tmp / "screenshots").mkdir()
     settings = tmp / "settings.json"
     settings.write_text(json.dumps({"blocked": ["wikipedia.org"], "debug": False}), encoding="utf-8")
     return {
         **os.environ,
+        "HOME": str(tmp / "home"),
         "BRAVE_MCP_HEADLESS": "1",
-        "BRAVE_MCP_DATA_DIR": str(tmp / "data"),
+        "BRAVE_MCP_SCREENSHOT_DIRS": str(tmp / "screenshots"),
+        "BRAVE_MCP_SCREENSHOT_LOG": "1",
+        "BRAVE_MCP_ZOOM": "0.8",
         "BRAVE_MCP_SETTINGS": str(settings),
         "BRAVE_MCP_RUNTIME_DIR": str(runtime),
         "BRAVE_MCP_UPLOAD_DIR": str(uploads),
@@ -192,35 +238,60 @@ async def _wait_daemon_gone(pid: int, seconds: float) -> bool:
     return False
 
 
-def _cmdline(pid: int) -> list[str]:
-    """Read ``/proc/<pid>/cmdline`` as decoded argv strings (empty on error)."""
-    try:
-        raw = Path(f"/proc/{pid}/cmdline").read_bytes()
-    except OSError:
-        return []
-    return [part.decode("utf-8", "replace") for part in raw.split(b"\0") if part]
-
-
 # The daemon's process group does not include Brave/Chromium (Playwright launches
 # it detached) or Xvfb (start_new_session=True), so _terminate_daemon's SIGKILL
-# fallback can orphan them; the _leftover_pids scan below reclaims them.
-def _leftover_pids(tmp: str, display: str | None) -> list[int]:
-    """PIDs of processes attributable to this run: an Xvfb on the recorded
-    display, or a Brave/Chromium whose cmdline contains the unique tmp dir
-    (their --user-data-dir lives under it)."""
-    pids: set[int] = set()
+# fallback can orphan them; the descendant snapshot below reclaims them.
+def _ppid(pid: int) -> int | None:
+    """Parent PID from ``/proc/<pid>/stat`` (None if the process is gone or unparseable)."""
+    try:
+        raw = Path(f"/proc/{pid}/stat").read_bytes()
+    except OSError:
+        return None
+    after = raw.decode("utf-8", "replace").rsplit(")", 1)
+    if len(after) < 2:
+        return None
+    fields = after[1].split()
+    if len(fields) < 2:
+        return None
+    try:
+        return int(fields[1])
+    except ValueError:
+        return None
+
+
+def _descendant_pids(root_pid: int) -> set[int]:
+    """Every process descended from ``root_pid`` (excluding ``root_pid`` itself)."""
+    children: dict[int, list[int]] = {}
     for entry in Path("/proc").iterdir():
         if not entry.name.isdigit():
             continue
         pid = int(entry.name)
-        argv = _cmdline(pid)
-        if not argv:
+        parent = _ppid(pid)
+        if parent is None:
             continue
-        is_xvfb = argv[0].endswith("Xvfb") and display is not None and len(argv) > 1 and argv[1] == display
-        has_tmp = any(tmp in part for part in argv)
-        if is_xvfb or has_tmp:
-            pids.add(pid)
-    return sorted(pids)
+        children.setdefault(parent, []).append(pid)
+    found: set[int] = set()
+    stack = [root_pid]
+    while stack:
+        parent = stack.pop()
+        for child in children.get(parent, []):
+            if child not in found:
+                found.add(child)
+                stack.append(child)
+    return found
+
+
+def _pid_alive(pid: int) -> bool:
+    """True if ``/proc/<pid>`` exists and the process is not a zombie or exited."""
+    try:
+        raw = Path(f"/proc/{pid}/stat").read_bytes()
+    except OSError:
+        return False
+    after = raw.decode("utf-8", "replace").rsplit(")", 1)
+    if len(after) < 2:
+        return False
+    state = after[1].split()
+    return bool(state) and state[0] not in ("Z", "X")
 
 
 async def _terminate_leftovers(pids: list[int]) -> None:
@@ -233,33 +304,33 @@ async def _terminate_leftovers(pids: list[int]) -> None:
             os.kill(pid, signal.SIGKILL)
 
 
-async def _check_leftovers(tmp: Path, display: str | None, checker: Checker) -> None:
-    pids = _leftover_pids(str(tmp), display)
-    if pids:
-        checker.check("no leftover browser/Xvfb processes", False, f"pids={pids}")
-        await _terminate_leftovers(pids)
+async def _check_leftovers(desc: set[int], checker: Checker) -> None:
+    remaining = sorted(pid for pid in desc if _pid_alive(pid))
+    if remaining:
+        checker.check("no leftover descendant processes", False, f"pids={remaining}")
+        await _terminate_leftovers(remaining)
     else:
-        checker.check("no leftover browser/Xvfb processes", True)
+        checker.check("no leftover descendant processes", True)
 
 
-async def _run_checks(env: dict[str, str], http_url: str, checker: Checker, tmp: Path) -> tuple[int | None, str | None]:
+async def _run_checks(env: dict[str, str], http_url: str, checker: Checker, tmp: Path) -> tuple[int | None, set[int]]:
     params = StdioServerParameters(
         command="uv",
         args=["run", "--directory", str(REPO), "py-brave-mcp"],
         env=env,
     )
     daemon_pid: int | None = None
-    display: str | None = None
+    desc: set[int] = set()
 
     async with stdio_client(params) as (read, write), ClientSession(read, write) as session:
         await session.initialize()
 
-        # (a) exactly 16 tools
+        # (a) exactly 19 tools
         tools = await session.list_tools()
         names = [tool.name for tool in tools.tools]
         checker.check(
-            "exactly 16 tools",
-            len(names) == 16 and set(names) == set(_EXPECTED_TOOLS),
+            "exactly 19 tools",
+            len(names) == 19 and set(names) == set(_EXPECTED_TOOLS),
             f"got {sorted(names)}",
         )
 
@@ -284,9 +355,7 @@ async def _run_checks(env: dict[str, str], http_url: str, checker: Checker, tmp:
         search_tab = _tab_id(search_open)
 
         status = await session.call_tool("brave_status", {})
-        raw_display = _json(status).get("display")
-        if isinstance(raw_display, str):
-            display = raw_display
+        _ = _json(status).get("display")
 
         read_data: dict[str, Any] = {}
         for _ in range(READ_ATTEMPTS):
@@ -402,10 +471,114 @@ async def _run_checks(env: dict[str, str], http_url: str, checker: Checker, tmp:
                 closed = _json(close_res).get("closed") is True
         checker.check("close own tab", closed)
 
-    return daemon_pid, display
+        # (l) trace accepts visited / rejects unvisited
+        trace_open = await session.call_tool("brave_open", {"url": http_url + "a"})
+        trace_tab = _tab_id(trace_open)
+        trace_res = await session.call_tool(
+            "brave_trace",
+            {
+                "entries": [
+                    {"url": http_url + "a", "summary": "visited"},
+                    {"url": http_url + "never-opened", "summary": "nope"},
+                ]
+            },
+        )
+        trace_data = _json(trace_res)
+        accepted = trace_data.get("accepted")
+        rejected = trace_data.get("rejected")
+        trace_ok = (
+            isinstance(accepted, list)
+            and len(accepted) == 1
+            and isinstance(accepted[0], dict)
+            and accepted[0].get("url") == http_url + "a"
+            and isinstance(rejected, list)
+            and len(rejected) == 1
+            and rejected[0] == http_url + "never-opened"
+        )
+        checker.check("trace accepts visited / rejects unvisited", trace_ok)
+
+        # (m) history back works
+        hist_open = await session.call_tool("brave_open", {"url": http_url + "a"})
+        hist_tab = _tab_id(hist_open)
+        await session.call_tool("brave_navigate", {"tabId": hist_tab, "url": http_url + "b"})
+        hist_res = await session.call_tool("brave_history", {"tabId": hist_tab, "action": "back"})
+        hist_ok = not hist_res.is_error and str(_json(hist_res).get("url", "")).endswith("/a")
+        checker.check("history back works", hist_ok)
+
+        # (n) screenshot-on-action returns a 1280-wide image
+        shot_action = await session.call_tool(
+            "brave_navigate", {"tabId": trace_tab, "url": http_url + "b", "screenshot": True}
+        )
+        action_image_ok = bool(shot_action.content) and isinstance(shot_action.content[0], types.ImageContent)
+        action_meta_ok = False
+        if len(shot_action.content) >= 2 and isinstance(shot_action.content[1], types.TextContent):
+            action_meta = json.loads(shot_action.content[1].text)
+            action_meta_ok = action_meta.get("imageWidth") == 1280
+        checker.check("screenshot-on-action returns 1280-wide image", action_image_ok and action_meta_ok)
+
+        # (o) coordinate click round-trip at zoom 0.8
+        rc, out = await _run_cli(env, "debug", "on")
+        checker.check("debug on (coordinate click)", rc == 0 and "Debug tools ON" in out, f"rc={rc}")
+        click_open = await session.call_tool("brave_open", {"url": http_url + "click"})
+        click_tab = _tab_id(click_open)
+        roundtrip_ok = False
+        if click_tab:
+            eval_center = await session.call_tool(
+                "brave_eval",
+                {
+                    "tabId": click_tab,
+                    "expression": (
+                        "(() => { const r = document.getElementById('target').getBoundingClientRect();"
+                        " return {cx: r.left + r.width/2, cy: r.top + r.height/2}; })()"
+                    ),
+                },
+            )
+            if not eval_center.is_error:
+                center = json.loads(_json(eval_center).get("result", "{}"))
+                if isinstance(center, dict):
+                    cx = center.get("cx")
+                    cy = center.get("cy")
+                    if isinstance(cx, (int, float)) and isinstance(cy, (int, float)):
+                        await session.call_tool(
+                            "brave_click", {"tabId": click_tab, "x": round(cx * 0.8), "y": round(cy * 0.8)}
+                        )
+                        verify = await session.call_tool(
+                            "brave_eval", {"tabId": click_tab, "expression": "window.__clicked === true"}
+                        )
+                        roundtrip_ok = not verify.is_error and _json(verify).get("result") == "true"
+        checker.check("coordinate click round-trip at zoom 0.8", roundtrip_ok)
+        rc, _ = await _run_cli(env, "debug", "off")
+        checker.check("debug off (coordinate click)", rc == 0, f"rc={rc}")
+
+        # (p) brave_save_screenshot writes into the screenshot dir and refuses ../
+        save_res = await session.call_tool("brave_save_screenshot", {"tabId": click_tab, "path": "sub/foo.png"})
+        save_ok = False
+        if not save_res.is_error:
+            saved = _json(save_res).get("saved")
+            if isinstance(saved, str) and saved:
+                save_ok = (tmp / "screenshots" / "sub" / "foo.png").is_file()
+        checker.check("brave_save_screenshot writes into screenshot dir", save_ok)
+
+        save_refuse = await session.call_tool("brave_save_screenshot", {"tabId": click_tab, "path": "../outside.png"})
+        refuse_ok = save_refuse.is_error is True and "Screenshot not saved" in _text(save_refuse)
+        checker.check("brave_save_screenshot refuses ../", refuse_ok)
+
+        # (q) audit trail writes when enabled
+        audit_root = tmp / "home" / ".local" / "share" / "py-brave-mcp" / "screenshots" / "_audit"
+        pngs = list(audit_root.rglob("*.png")) if audit_root.is_dir() else []
+        indexes = list(audit_root.rglob("index.txt")) if audit_root.is_dir() else []
+        checker.check(
+            "audit trail writes when enabled",
+            bool(pngs) and bool(indexes),
+            f"pngs={len(pngs)} indexes={len(indexes)}",
+        )
+
+    if daemon_pid is not None:
+        desc = _descendant_pids(daemon_pid)
+    return daemon_pid, desc
 
 
-async def _run_part_b(env: dict[str, str], http_url: str, checker: Checker, tmp: Path) -> None:
+async def _run_part_b(env: dict[str, str], http_url: str, checker: Checker) -> None:
     params = StdioServerParameters(
         command="uv",
         args=["run", "--directory", str(REPO), "py-brave-mcp"],
@@ -413,7 +586,8 @@ async def _run_part_b(env: dict[str, str], http_url: str, checker: Checker, tmp:
     )
     daemon_a: int | None = None
     daemon_b: int | None = None
-    display: str | None = None
+    desc_a: set[int] = set()
+    desc_b: set[int] = set()
     try:
         # (a) client 1 gets a fresh daemon with zero launches.
         async with stdio_client(params) as (read, write), ClientSession(read, write) as session:
@@ -434,9 +608,6 @@ async def _run_part_b(env: dict[str, str], http_url: str, checker: Checker, tmp:
                 status.get("launches") == 1,
                 f"launches={status.get('launches')}",
             )
-            raw_display = status.get("display")
-            if isinstance(raw_display, str):
-                display = raw_display
 
             # (c) client 2 joins while client 1 is still connected.
             async with stdio_client(params) as (read2, write2), ClientSession(read2, write2) as session2:
@@ -453,6 +624,9 @@ async def _run_part_b(env: dict[str, str], http_url: str, checker: Checker, tmp:
                     f"launches={status2.get('launches')}",
                 )
 
+            # Snapshot the daemon's descendants while it is still running.
+            desc_a = _descendant_pids(daemon_a)
+
         # (d) both clients closed -> the daemon reaches 0 sessions and self-exits.
         if daemon_a is None:
             raise RuntimeError("client 1 did not report a daemon pid")
@@ -460,6 +634,7 @@ async def _run_part_b(env: dict[str, str], http_url: str, checker: Checker, tmp:
         checker.check("daemon self-exits within 45s", gone)
         if gone:
             daemon_a = None
+        await _check_leftovers(desc_a, checker)
 
         # (f) restart gets a new daemon.
         async with stdio_client(params) as (read3, write3), ClientSession(read3, write3) as session3:
@@ -471,6 +646,7 @@ async def _run_part_b(env: dict[str, str], http_url: str, checker: Checker, tmp:
                 daemon_b != daemon_a,
                 f"daemon_a={daemon_a} daemon_b={daemon_b}",
             )
+            desc_b = _descendant_pids(daemon_b)
 
         # (g) --stop stops the daemon.
         rc, out = await _run_cli(env, "--stop")
@@ -481,13 +657,71 @@ async def _run_part_b(env: dict[str, str], http_url: str, checker: Checker, tmp:
         checker.check("--stop stops the daemon", gone)
         if gone:
             daemon_b = None
+        await _check_leftovers(desc_b, checker)
     finally:
         if daemon_a is not None:
             await _terminate_daemon(daemon_a)
         if daemon_b is not None:
             await _terminate_daemon(daemon_b)
 
-    await _check_leftovers(tmp, display, checker)
+
+async def _run_part_c(env: dict[str, str], http_url: str, checker: Checker) -> None:
+    params = StdioServerParameters(
+        command="uv",
+        args=["run", "--directory", str(REPO), "py-brave-mcp"],
+        env=env,
+    )
+    meta_a = _meta("session-A")
+    meta_b = _meta("session-B")
+    daemon_c: int | None = None
+    desc_c: set[int] = set()
+    try:
+        # (a) session A sets a cookie; session B stays isolated from A's context.
+        async with stdio_client(params) as (read, write), ClientSession(read, write) as session_a:
+            await session_a.initialize()
+            await session_a.call_tool("brave_open", {"url": http_url + "set-cookie"}, meta=meta_a)
+            echo_a = await session_a.call_tool("brave_open", {"url": http_url + "echo-cookie"}, meta=meta_a)
+            text_a = await _read_text(session_a, _tab_id(echo_a), meta_a)
+            checker.check("session A sees its own cookie", "present" in text_a, f"text={text_a!r}")
+
+            async with stdio_client(params) as (read2, write2), ClientSession(read2, write2) as session_b:
+                await session_b.initialize()
+                tabs_b = json.loads(_text(await session_b.call_tool("brave_tabs", {}, meta=meta_b)))
+                checker.check("session B cannot see A's tabs", tabs_b == [])
+                echo_b = await session_b.call_tool("brave_open", {"url": http_url + "echo-cookie"}, meta=meta_b)
+                text_b = await _read_text(session_b, _tab_id(echo_b), meta_b)
+                checker.check(
+                    "session B is isolated (no cookie)",
+                    text_b != "" and "present" not in text_b,
+                    f"text={text_b!r}",
+                )
+
+        # (b) ephemeral: stop the daemon, reconnect, the cookie and tabs are gone.
+        rc, out = await _run_cli(env, "--stop")
+        checker.check("--stop for ephemeral restart", rc == 0 and "stopped" in out, f"rc={rc}")
+        async with stdio_client(params) as (read3, write3), ClientSession(read3, write3) as session_c:
+            await session_c.initialize()
+            tabs_c = json.loads(_text(await session_c.call_tool("brave_tabs", {}, meta=meta_a)))
+            checker.check("ephemeral: no tabs after restart", tabs_c == [])
+            echo_c = await session_c.call_tool("brave_open", {"url": http_url + "echo-cookie"}, meta=meta_a)
+            text_c = await _read_text(session_c, _tab_id(echo_c), meta_a)
+            checker.check(
+                "ephemeral: cookie not persisted",
+                text_c != "" and "present" not in text_c,
+                f"text={text_c!r}",
+            )
+            raw_pid_c = _json(await session_c.call_tool("brave_status", {})).get("daemonPid")
+            if isinstance(raw_pid_c, int):
+                daemon_c = raw_pid_c
+                desc_c = _descendant_pids(daemon_c)
+
+        if daemon_c is not None:
+            await _terminate_daemon(daemon_c)
+            daemon_c = None
+        await _check_leftovers(desc_c, checker)
+    finally:
+        if daemon_c is not None:
+            await _terminate_daemon(daemon_c)
 
 
 async def main() -> None:
@@ -499,13 +733,14 @@ async def main() -> None:
         env = _build_env(tmp)
         server, http_url = _start_http_server()
 
-        daemon_pid, display = await _run_checks(env, http_url, checker, tmp)
+        daemon_pid, desc = await _run_checks(env, http_url, checker, tmp)
         if daemon_pid is not None:
             await _terminate_daemon(daemon_pid)
             daemon_pid = None
-        await _check_leftovers(tmp, display, checker)
+        await _check_leftovers(desc, checker)
 
-        await _run_part_b(env, http_url, checker, tmp)
+        await _run_part_b(env, http_url, checker)
+        await _run_part_c(env, http_url, checker)
     finally:
         if server is not None:
             server.shutdown()

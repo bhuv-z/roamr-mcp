@@ -34,8 +34,8 @@ class VirtualDisplay:
     def __init__(
         self,
         *,
-        width: int = 1920,
-        height: int = 1080,
+        width: int = 1280,
+        height: int = 720,
         first: int = 99,
         attempts: int = 50,
         proc_net_unix: Path = Path("/proc/net/unix"),

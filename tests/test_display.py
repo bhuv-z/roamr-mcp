@@ -372,6 +372,37 @@ async def test_context_manager_starts_and_stops(
     assert processes[0].returncode == -15
 
 
+# --- Default screen size ----------------------------------------------------
+
+
+async def test_virtual_display_default_screen_is_1280x720(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, proc_net_unix: Path
+) -> None:
+    display = VirtualDisplay()
+    assert display.width == 1280
+    assert display.height == 720
+
+    full_argv: list[tuple[str, ...]] = []
+
+    async def fake_exec(*args: str, **kwargs: object) -> FakeProcess:
+        full_argv.append(args)
+        number = args[1][1:]
+        with proc_net_unix.open("a", encoding="utf-8") as handle:
+            handle.write(f"0000000000000000: 00000002 00000000 00010000 0001 01 1 @/tmp/.X11-unix/X{number}\n")
+        return FakeProcess()
+
+    monkeypatch.setattr(shutil, "which", lambda name: "/usr/bin/Xvfb")
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec)
+    started = VirtualDisplay(tmp_dir=tmp_path, proc_net_unix=proc_net_unix)
+    assert await started.start() == ":99"
+    assert len(full_argv) == 1
+    argv = full_argv[0]
+    assert "-screen" in argv
+    assert "0" in argv
+    assert "1280x720x24" in argv
+    await started.stop()
+
+
 # --- Real Xvfb --------------------------------------------------------------
 
 

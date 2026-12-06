@@ -9,20 +9,24 @@ no profile scope and no control page; the debugging port is always ``None``.
 import asyncio
 import base64
 import contextlib
+import hashlib
 import json
+import logging
 import math
 import os
 import shutil
 import time
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Protocol, cast
+from typing import Any, Literal, Protocol, cast
 from urllib.parse import urlsplit
 from uuid import uuid4
 from weakref import WeakKeyDictionary
 
 from playwright._impl.errors import TargetClosedError
 from playwright.async_api import (
+    Browser,
     BrowserContext,
     CDPSession,
     ConsoleMessage,
@@ -42,14 +46,19 @@ from py_brave_mcp.helpers import (
     frame_visible,
     page_controls,
     redact_url,
+    screenshot_roots,
+    screenshot_target,
     strip_icons,
     upload_paths,
     valid_key,
+    write_screenshot,
 )
 from py_brave_mcp.page_scripts import COLLECT, DESCRIBE
 from py_brave_mcp.settings import Settings, agent_visible, load_settings
 
-API_VERSION = 1
+_log = logging.getLogger(__name__)
+
+API_VERSION = 2
 
 HIDDEN = "This page is not available to agents (blocked by the user or not an http(s) page)."
 CHANGED = "The page changed while it was being read; call brave_tabs and brave_read again."
@@ -58,6 +67,15 @@ DEBUG_OFF = "Debug tools are switched off. Only the user can switch them on: py-
 _RING = 300
 _REF_TTL_MS = 600000
 _REF_CAP = 2000
+
+_IDLE_SECONDS = 900.0  # 15 minutes
+_IDLE_SWEEP_SECONDS = 60.0
+_MAX_CONTEXTS = 8
+_TAB_CAP = 10
+_VISITED_CAP = 40
+_SESSION_EXPIRED = "Session expired; its tabs were closed. Open a page again."
+_NO_BACK = "No page to go back to."
+_NO_FORWARD = "No page to go forward to."
 
 
 class BrowserError(Exception):
@@ -71,32 +89,84 @@ class _SettlablePage(Protocol):
     async def wait_for_timeout(self, timeout: Any) -> None: ...  # noqa: ASYNC109
 
 
-def profile_directory(headless: bool) -> Path:
-    """Directory holding the dedicated Brave profile for the given mode."""
-    data_dir = os.environ.get("BRAVE_MCP_DATA_DIR") or str(Path.home() / ".local" / "share" / "py-brave-mcp")
-    return Path(data_dir) / ("headless" if headless else "visible") / "profile"
+def _zoom() -> float:
+    """Device scale factor for every session context (BRAVE_MCP_ZOOM, default 0.8)."""
+    raw = os.environ.get("BRAVE_MCP_ZOOM")
+    if raw is None:
+        return 0.8
+    try:
+        value = float(raw)
+    except ValueError:
+        raise BrowserError("BRAVE_MCP_ZOOM must be a number between 0.5 and 1.0.") from None
+    if not 0.5 <= value <= 1.0:
+        raise BrowserError("BRAVE_MCP_ZOOM must be a number between 0.5 and 1.0.")
+    return value
+
+
+def _session_hash(key: str) -> str:
+    return hashlib.sha256(key.encode("utf-8")).hexdigest()[:8]
+
+
+def _next_audit_number(directory: Path) -> int:
+    """Next zero-padded audit screenshot number in ``directory`` (000, 001, ...)."""
+    numbers = [int(path.stem) for path in directory.glob("*.png") if path.stem.isdigit()]
+    return max(numbers, default=-1) + 1
+
+
+def _point_factor(*, screenshot_width: int | None, view_width: int, zoom: float) -> float:
+    """Scale a screenshot pixel coordinate to CSS pixels.
+
+    Default screenshots are captured at device pixels, so css = px / zoom. When a
+    screenshot was taken with `width` (downscaled from the full viewport), the pixel
+    space is that image, so css = px * (view_width / width).
+    """
+    if screenshot_width:
+        return view_width / screenshot_width
+    return 1 / zoom
+
+
+def _capture_scale(*, width: int | None, css_width: int, zoom: float) -> float:
+    """CDP clip scale for Page.captureScreenshot.
+
+    CDP output width = clip.width * clip.scale * zoom (deviceScaleFactor), so the
+    default scale of 1 yields exactly 1280 device pixels (css_width * zoom), and a
+    requested `width` yields exactly that many device pixels.
+    """
+    if width:
+        return width / (css_width * zoom)
+    return 1.0
+
+
+@dataclass
+class _Session:
+    context: BrowserContext
+    pages: dict[str, Page] = field(default_factory=dict)  # tabId -> Page
+    frames: dict[str, Frame] = field(default_factory=dict)  # frameId -> Frame
+    refs: dict[str, dict[str, Any]] = field(default_factory=dict)  # ref -> element/handle entry
+    opened: set[Page] = field(default_factory=set)
+    logs: WeakKeyDictionary[Page, dict[str, list[dict[str, Any]]]] = field(default_factory=WeakKeyDictionary)
+    first_navigation: bool = True
+    last_used: float = 0.0  # time.monotonic()
+    tab_use: dict[Page, float] = field(default_factory=dict)  # Page -> last-used monotonic ts (plain dict)
+    visited: dict[str, dict[str, str]] = field(default_factory=dict)  # redacted url -> {"url", "title"}
 
 
 class Brave:
     def __init__(self, *, headless: bool) -> None:
         self.headless = headless
+        self._screenshot_log: bool = os.environ.get("BRAVE_MCP_SCREENSHOT_LOG") == "1"
         self.playwright: Playwright | None = None
-        self.context: BrowserContext | None = None
+        self.browser: Browser | None = None
         self.display: VirtualDisplay | None = None
         self.launches = 0
-        self._first_navigation = False
-        self.pages: dict[str, Page] = {}
-        self.frames: dict[str, Frame] = {}
-        self.refs: dict[str, dict[str, Any]] = {}
-        self.opened: set[Page] = set()
-        self.logs: WeakKeyDictionary[Page, dict[str, list[dict[str, Any]]]] = WeakKeyDictionary()
+        self.contexts: dict[str, _Session] = {}
+        self._expired: set[str] = set()
+        self._zoom: float = 0.8  # set from BRAVE_MCP_ZOOM in _launch (error at launch)
+        self._idle_task: asyncio.Task[None] | None = None
 
-    def _profile_directory(self) -> Path:
-        return profile_directory(self.headless)
-
-    async def _launch(self) -> BrowserContext:
-        if self.context is not None:
-            return self.context
+    async def _launch(self) -> Browser:
+        if self.browser is not None:
+            return self.browser
         binary = os.environ.get("BRAVE_BIN") or shutil.which("brave-browser")
         if binary is None:
             raise BrowserError("brave-browser not found. Install Brave for Linux: https://brave.com/linux/")
@@ -107,10 +177,8 @@ class Brave:
         display, self.display = self.display, None
         if display is not None:
             await display.stop()
-        profile = self._profile_directory()
-        profile.mkdir(parents=True, mode=0o700, exist_ok=True)
         env = None
-        args = ["--no-first-run", "--no-default-browser-check"]
+        args = ["--window-size=1280,720", "--no-first-run"]
         if self.headless:
             self.display = VirtualDisplay()
             display_name = await self.display.start()
@@ -119,34 +187,32 @@ class Brave:
                 dict[str, str | float | bool],
                 {**os.environ, "DISPLAY": display_name, "XAUTHORITY": xauthority},
             )
-            args.append("--window-size=1920,1080")
+        self._zoom = _zoom()
         self.playwright = await async_playwright().start()
-        context = await self.playwright.chromium.launch_persistent_context(
-            profile,
+        browser = await self.playwright.chromium.launch(
             executable_path=binary,
             headless=False,
             ignore_default_args=["--enable-automation"],
-            no_viewport=True,
             args=args,
             env=env,
         )
-        self.context = context
-        context.on("close", self._on_context_close)
-        context.on("page", self._watch)
-        for page in context.pages:
-            self._watch(page)
+        self.browser = browser
+        browser.on("disconnected", self._on_browser_disconnected)
         self.launches += 1
-        self._first_navigation = True
-        return context
+        if self._idle_task is None:
+            self._idle_task = asyncio.create_task(self._idle_sweeper())
+        return browser
 
-    def _on_context_close(self, _context: BrowserContext) -> None:
-        self.context = None
+    def _on_browser_disconnected(self, _browser: Browser) -> None:
+        self.browser = None
+        self.contexts = {}
+        self._expired = set()
 
-    def _watch(self, page: Page) -> None:
-        if page in self.logs:
+    def _watch(self, sess: _Session, page: Page) -> None:
+        if page in sess.logs:
             return
         log: dict[str, list[dict[str, Any]]] = {"console": [], "network": []}
-        self.logs[page] = log
+        sess.logs[page] = log
 
         def push(list_: list[dict[str, Any]], entry: dict[str, Any]) -> None:
             list_.append({"at": datetime.now(UTC).isoformat(), **entry})
@@ -182,22 +248,114 @@ class Brave:
                 },
             )
 
+        def on_framenavigated(frame: Frame) -> None:
+            if frame is page.main_frame:
+                self._record_visit(sess, page, redact_url(frame.url))
+
         page.on("console", on_console)
         page.on("pageerror", on_pageerror)
         page.on("response", on_response)
         page.on("requestfailed", on_requestfailed)
+        page.on("framenavigated", on_framenavigated)
+
+    def _record_visit(self, sess: _Session, page: Page, url: str) -> None:
+        url = redact_url(url)
+        sess.visited[url] = {"url": url, "title": ""}
+        while len(sess.visited) > _VISITED_CAP:
+            del sess.visited[next(iter(sess.visited))]
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        asyncio.create_task(self._backfill_title(sess, page, url))  # noqa: RUF006 - best-effort, the loop keeps it alive
+
+    async def _backfill_title(self, sess: _Session, page: Page, url: str) -> None:
+        try:
+            title = (await page.title())[:120]
+        except Exception:
+            title = ""
+        if url in sess.visited:
+            sess.visited[url]["title"] = title
+
+    def _new_visits(self, sess: _Session, before: set[str]) -> list[dict[str, str]]:
+        return [sess.visited[k] for k in sess.visited if k not in before]
 
     async def close(self) -> None:
-        context, self.context = self.context, None
-        if context is not None:
+        task, self._idle_task = self._idle_task, None
+        if task is not None:
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+        browser, self.browser = self.browser, None
+        if browser is not None:
             with contextlib.suppress(Exception):
-                await context.close()
+                await browser.close()
+        self.contexts = {}
+        self._expired = set()
         playwright, self.playwright = self.playwright, None
         if playwright is not None:
             await playwright.stop()
         display, self.display = self.display, None
         if display is not None:
             await display.stop()
+
+    def _idle_sessions(self) -> list[str]:
+        now = time.monotonic()
+        return [key for key, sess in self.contexts.items() if now - sess.last_used >= _IDLE_SECONDS]
+
+    def _lru_session(self) -> str | None:
+        if not self.contexts:
+            return None
+        return min(self.contexts, key=lambda key: self.contexts[key].last_used)
+
+    async def _evict(self, session: str, *, expired: bool) -> None:
+        sess = self.contexts.pop(session, None)
+        if sess is None:
+            return
+        with contextlib.suppress(Exception):
+            await sess.context.close()
+        if expired:
+            self._expired.add(session)
+
+    async def _idle_sweeper(self) -> None:
+        while True:
+            await asyncio.sleep(_IDLE_SWEEP_SECONDS)
+            for key in self._idle_sessions():
+                await self._evict(key, expired=False)
+
+    async def _create_session(self, session: str) -> _Session:
+        browser = await self._launch()
+        context = await browser.new_context(
+            viewport={"width": round(1280 / self._zoom), "height": round(720 / self._zoom)},
+            device_scale_factor=self._zoom,
+        )
+        sess = _Session(context=context, last_used=time.monotonic())
+
+        def on_page(page: Page) -> None:
+            self._watch(sess, page)
+
+        context.on("page", on_page)
+        for page in context.pages:
+            self._watch(sess, page)
+        return sess
+
+    async def _session_context(self, session: str) -> _Session:
+        if session in self.contexts:
+            sess = self.contexts[session]
+            sess.last_used = time.monotonic()
+            return sess
+        if session in self._expired:
+            self._expired.discard(session)
+            raise BrowserError(_SESSION_EXPIRED)
+        for key in self._idle_sessions():
+            await self._evict(key, expired=False)
+        if len(self.contexts) >= _MAX_CONTEXTS:
+            lru = self._lru_session()
+            if lru is not None:
+                await self._evict(lru, expired=True)
+        sess = await self._create_session(session)
+        self.contexts[session] = sess
+        return sess
 
     def _visible(self, url: str, settings: Settings) -> bool:
         return agent_visible(url, settings.blocked, None)
@@ -214,35 +372,35 @@ class Brave:
         mapping[key] = obj
         return key
 
-    async def tabs(self) -> list[dict[str, str]]:
-        context = await self._launch()
+    async def tabs(self, sess: _Session) -> list[dict[str, str]]:
         settings = load_settings()
-        found = [page for page in context.pages if agent_visible(page.url, settings.blocked, None)]
-        for tab_id, page in list(self.pages.items()):
+        found = [page for page in sess.context.pages if agent_visible(page.url, settings.blocked, None)]
+        for tab_id, page in list(sess.pages.items()):
             if page.is_closed():
-                del self.pages[tab_id]
+                del sess.pages[tab_id]
         result: list[dict[str, str]] = []
         for page in found:
             result.append(
                 {
-                    "tabId": self._id(self.pages, page, "tab"),
+                    "tabId": self._id(sess.pages, page, "tab"),
                     "title": await page.title(),
                     "url": page.url,
                 }
             )
         return result
 
-    async def page(self, tab_id: str) -> Page:
-        await self.tabs()
-        page = self.pages.get(tab_id)
+    async def page(self, sess: _Session, tab_id: str) -> Page:
+        await self.tabs(sess)
+        page = sess.pages.get(tab_id)
         if page is None or page.is_closed():
             raise BrowserError("Tab no longer available; call brave_tabs again.")
+        sess.tab_use[page] = time.monotonic()
         return page
 
-    async def frame(self, tab_id: str, frame_id: str | None) -> tuple[Page, Frame, Settings]:
-        page = await self.page(tab_id)
+    async def frame(self, sess: _Session, tab_id: str, frame_id: str | None) -> tuple[Page, Frame, Settings]:
+        page = await self.page(sess, tab_id)
         settings = load_settings()
-        frame = self.frames.get(frame_id) if frame_id else page.main_frame
+        frame = sess.frames.get(frame_id) if frame_id else page.main_frame
         if frame is None or frame not in page.frames:
             raise BrowserError("Frame does not belong to this tab or was reloaded.")
         if not frame_visible(frame, settings.blocked, None):
@@ -257,7 +415,7 @@ class Brave:
             and self._visible(page.url, settings)
         )
 
-    async def read(self, args: dict[str, Any]) -> dict[str, Any]:
+    async def read(self, sess: _Session, args: dict[str, Any]) -> dict[str, Any]:
         tab_id: str = args["tabId"]
         frame_id: str | None = args.get("frameId")
         max_chars: int = args.get("maxChars", 6000)
@@ -265,7 +423,7 @@ class Brave:
         control_offset: int = args.get("controlOffset", 0)
         max_controls: int = args.get("maxControls", 200)
         control_filter: str | None = args.get("controlFilter")
-        page, frame, settings = await self.frame(tab_id, frame_id)
+        page, frame, settings = await self.frame(sess, tab_id, frame_id)
         try:
             result = await frame.evaluate_handle(COLLECT)
         except Exception:
@@ -306,7 +464,7 @@ class Brave:
                 raise BrowserError(CHANGED)
             frames = [
                 {
-                    "frameId": self._id(self.frames, f, "frame"),
+                    "frameId": self._id(sess.frames, f, "frame"),
                     "url": f.url,
                     "main": f is page.main_frame,
                 }
@@ -316,7 +474,7 @@ class Brave:
             listed: list[dict[str, Any]] = []
             for control in controls:
                 ref = f"ref-{uuid4()}"
-                self.refs[ref] = {
+                sess.refs[ref] = {
                     "element": control["element"],
                     "tabId": tab_id,
                     "frame": frame,
@@ -326,14 +484,14 @@ class Brave:
                 listed.append({"ref": ref, **control["item"]})
             controls.clear()
             now = self._now_ms()
-            for ref, item in list(self.refs.items()):
-                if now - item["created"] > _REF_TTL_MS or len(self.refs) > _REF_CAP:
-                    del self.refs[ref]
+            for ref, item in list(sess.refs.items()):
+                if now - item["created"] > _REF_TTL_MS or len(sess.refs) > _REF_CAP:
+                    del sess.refs[ref]
                     with contextlib.suppress(Exception):
                         await item["element"].dispose()
             return {
                 "tabId": tab_id,
-                "frameId": self._id(self.frames, frame, "frame"),
+                "frameId": self._id(sess.frames, frame, "frame"),
                 "url": href,
                 "charOffset": char_offset,
                 "charsTotal": len(full),
@@ -363,53 +521,119 @@ class Brave:
             with contextlib.suppress(Exception):
                 await page.wait_for_timeout(left)
 
-    async def _capture(self, session: CDPSession, width: int | None) -> str:
+    async def _capture(self, session: CDPSession, width: int | None, *, fmt: str = "png") -> str:
         metrics = await session.send("Page.getLayoutMetrics")
         view = metrics["cssVisualViewport"]
-        content_size = metrics["contentSize"]
-        css_content_size = metrics["cssContentSize"]
-        css_width = css_content_size.get("width") or 0
-        device_scale = content_size["width"] / css_width if css_width else 1
-        if not device_scale:
-            device_scale = 1
-        client_width = int(view["clientWidth"])
-        client_height = int(view["clientHeight"])
-        scale = (width / client_width if width else 1) / device_scale
+        # Full CSS viewport (what new_context set), NOT the visual viewport (which
+        # excludes the scrollbar), so the default image is exactly 1280x720 device px.
+        css_width = round(1280 / self._zoom)
+        css_height = round(720 / self._zoom)
+        scale = _capture_scale(width=width, css_width=css_width, zoom=self._zoom)
         clip = {
             "x": view["pageX"],
             "y": view["pageY"],
-            "width": client_width,
-            "height": client_height,
+            "width": css_width,
+            "height": css_height,
             "scale": scale,
         }
-        if width:
+        if fmt == "jpeg":
             result = await session.send("Page.captureScreenshot", {"format": "jpeg", "quality": 85, "clip": clip})
         else:
             result = await session.send("Page.captureScreenshot", {"format": "png", "clip": clip})
         return cast(str, result["data"])
 
-    async def _capture_timed(self, session: CDPSession, width: int | None) -> str:
+    async def _capture_timed(self, session: CDPSession, width: int | None, *, fmt: str = "png") -> str:
         try:
-            return await asyncio.wait_for(self._capture(session, width), timeout=8)
+            return await asyncio.wait_for(self._capture(session, width, fmt=fmt), timeout=8)
         except TimeoutError:
             raise BrowserError("Screenshot timed out.") from None
         finally:
             with contextlib.suppress(Exception):
                 await session.detach()
 
-    async def shot(self, page: Page, width: int | None) -> dict[str, Any]:
+    def _audit_screenshot(self, session: str, page: Page, data: bytes) -> None:
+        """Best-effort audit copy of a screenshot; a write failure is logged, never raised."""
+        try:
+            now = datetime.now(UTC)
+            root = screenshot_roots([])[0]  # the DEFAULT screenshot folder (not the request dirs)
+            directory = root / "_audit" / now.strftime("%Y-%m-%d") / _session_hash(session)
+            directory.mkdir(parents=True, mode=0o700, exist_ok=True)
+            number = _next_audit_number(directory)
+            write_screenshot(directory, [], f"{number:03d}.png", data, overwrite=False)
+            line = f"{now.isoformat()} {redact_url(page.url)}\n"
+            fd = os.open(directory / "index.txt", os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW, 0o600)
+            try:
+                os.write(fd, line.encode("utf-8"))
+            finally:
+                os.close(fd)
+        except Exception:
+            _log.exception("audit screenshot write failed")
+
+    async def shot(self, page: Page, width: int | None, *, session: str) -> dict[str, Any]:
         settings = load_settings()
         if embeds_forbidden(page, settings.blocked, None):
             raise BrowserError("This page embeds a site blocked for agents; screenshots are disabled on it.")
-        session = await page.context.new_cdp_session(page)
-        data = await self._capture_timed(session, width)
+        cdp = await page.context.new_cdp_session(page)
+        data = await self._capture_timed(cdp, width, fmt="jpeg" if width else "png")
         if page.is_closed() or not self._visible(page.url, settings) or embeds_forbidden(page, settings.blocked, None):
             raise BrowserError(CHANGED)
-        return {"buffer": base64.b64decode(data), "mimeType": "image/jpeg" if width else "image/png"}
+        buffer = base64.b64decode(data)
+        if self._screenshot_log:
+            self._audit_screenshot(session, page, buffer)
+        return {"buffer": buffer, "mimeType": "image/jpeg" if width else "image/png"}
 
-    async def element(self, tab_id: str, ref: str, upload: bool = False) -> ElementHandle:
-        await self.page(tab_id)
-        item = self.refs.get(ref)
+    async def _attach_screenshot(
+        self, page: Page, result: dict[str, Any], screenshot: object, *, session: str
+    ) -> dict[str, Any]:
+        """Attach a screenshot to an action result, or mark it refused. Returns `result`."""
+        if screenshot is None or screenshot is False:
+            return result
+        if screenshot is True:
+            width: int | None = None
+        elif isinstance(screenshot, int) and not isinstance(screenshot, bool):
+            if not 320 <= screenshot <= 1280:
+                raise BrowserError("Screenshot width must be between 320 and 1280.")
+            width = screenshot
+        else:
+            return result
+        try:
+            shot = await self.shot(page, width, session=session)
+            view = self.viewport()
+            image_width = width or 1280
+            result["image"] = base64.b64encode(shot["buffer"]).decode("ascii")
+            result["mimeType"] = shot["mimeType"]
+            result["viewport"] = view
+            result["imageWidth"] = image_width
+            result["imageHeight"] = round(720 * image_width / 1280)
+        except BrowserError as error:
+            result["screenshot"] = f"refused: {error}"
+        return result
+
+    async def _save_shot(self, page: Page, *, full_page: bool, width: int | None, fmt: str) -> tuple[bytes, int, int]:
+        settings = load_settings()
+        if embeds_forbidden(page, settings.blocked, None):
+            raise BrowserError("This page embeds a site blocked for agents; screenshots are disabled on it.")
+        if full_page:
+            data = await page.screenshot(type=cast(Literal["jpeg", "png", "webp"], fmt), full_page=True)
+            dims = await page.evaluate(
+                "() => ({w: document.documentElement.scrollWidth, h: document.documentElement.scrollHeight})"
+            )
+            return data, round(dims["w"] * self._zoom), round(dims["h"] * self._zoom)
+        session = await page.context.new_cdp_session(page)
+        try:
+            raw = await asyncio.wait_for(self._capture(session, width, fmt=fmt), timeout=8)
+        except TimeoutError:
+            raise BrowserError("Screenshot timed out.") from None
+        finally:
+            with contextlib.suppress(Exception):
+                await session.detach()
+        image_width = width or 1280
+        image_height = round(720 * image_width / 1280)
+        return base64.b64decode(raw), image_width, image_height
+
+    async def element(self, sess: _Session, tab_id: str, ref: str, upload: bool = False) -> ElementHandle:
+        await self.page(sess, tab_id)
+        item = sess.refs.get(ref)
         if item is None or item["tabId"] != tab_id or self._now_ms() - item["created"] > _REF_TTL_MS:
             raise BrowserError("Stale reference or reference from another tab; call brave_read again.")
         frame = cast(Frame, item["frame"])
@@ -426,21 +650,15 @@ class Brave:
             raise BrowserError("Element has changed; call brave_read again.")
         return element
 
-    async def viewport(self, page: Page) -> dict[str, int]:
-        session = await page.context.new_cdp_session(page)
-        try:
-            metrics = await session.send("Page.getLayoutMetrics")
-            v = metrics["cssVisualViewport"]
-            return {"width": int(v["clientWidth"]), "height": int(v["clientHeight"])}
-        finally:
-            with contextlib.suppress(Exception):
-                await session.detach()
+    def viewport(self) -> dict[str, int]:
+        """CSS viewport size of the session contexts (1280x720 device pixels at `zoom`)."""
+        return {"width": round(1280 / self._zoom), "height": round(720 / self._zoom)}
 
-    async def point(self, tab_id: str, args: dict[str, Any]) -> dict[str, Any]:
-        page = await self.page(tab_id)
+    async def point(self, sess: _Session, tab_id: str, args: dict[str, Any]) -> dict[str, Any]:
+        page = await self.page(sess, tab_id)
         ref = args.get("ref")
         if ref:
-            element = await self.element(tab_id, ref)
+            element = await self.element(sess, tab_id, ref)
             with contextlib.suppress(Exception):
                 await element.scroll_into_view_if_needed(timeout=5000)
             box = await element.bounding_box()
@@ -461,9 +679,11 @@ class Brave:
             raise BrowserError(
                 "This page embeds a site blocked for agents; use element references instead of coordinates."
             )
-        view = await self.viewport(page)
+        view = self.viewport()
         screenshot_width = args.get("screenshotWidth")
-        factor = view["width"] / screenshot_width if screenshot_width else 1
+        # Default: the screenshot is at device pixels, css = px / zoom.
+        # With screenshotWidth: the image was downscaled, css = px * (viewWidth / width).
+        factor = _point_factor(screenshot_width=screenshot_width, view_width=view["width"], zoom=self._zoom)
         px = x * factor
         py = y * factor
         if px < 0 or py < 0 or px > view["width"] or py > view["height"]:
@@ -482,6 +702,53 @@ class Brave:
         except Exception:
             return None
 
+    async def _can_go(self, page: Page, direction: str) -> bool:
+        session = await page.context.new_cdp_session(page)
+        try:
+            nav = await session.send("Page.getNavigationHistory")
+        finally:
+            with contextlib.suppress(Exception):
+                await session.detach()
+        current = int(nav.get("currentIndex", 0))
+        entries = nav.get("entries") or []
+        if direction == "back":
+            return current > 0
+        return current < len(entries) - 1
+
+    async def _forget_page(self, sess: _Session, page: Page, tab_id: str | None) -> None:
+        sess.opened.discard(page)
+        sess.tab_use.pop(page, None)
+        for key, candidate in list(sess.pages.items()):
+            if candidate is page:
+                del sess.pages[key]
+        for key, frame in list(sess.frames.items()):
+            if frame.page is page:
+                del sess.frames[key]
+        for ref, item in list(sess.refs.items()):
+            if item["tabId"] == tab_id or item["frame"].page is page:
+                del sess.refs[ref]
+                with contextlib.suppress(Exception):
+                    await item["element"].dispose()
+
+    async def _enforce_tab_cap(self, sess: _Session, *, exclude: Page | None) -> dict[str, str] | None:
+        settings = load_settings()
+        visible = [page for page in sess.context.pages if agent_visible(page.url, settings.blocked, None)]
+        if len(visible) <= _TAB_CAP:
+            return None
+        candidates = [page for page in visible if page is not exclude]
+        if not candidates:
+            return None
+        lru = min(candidates, key=lambda p: sess.tab_use.get(p, float("-inf")))
+        tab_id = self._id(sess.pages, lru, "tab")
+        url = redact_url(lru.url)
+        try:
+            title = (await lru.title())[:120]
+        except Exception:
+            title = ""
+        await lru.close()
+        await self._forget_page(sess, lru, tab_id)
+        return {"tabId": tab_id, "url": url, "title": title}
+
     @staticmethod
     def _http_url(url: str) -> str:
         try:
@@ -492,30 +759,50 @@ class Brave:
             raise BrowserError("Only HTTP(S) URLs without embedded credentials.")
         return parts.geturl()
 
-    async def call(self, method: str, args: dict[str, Any] | None = None) -> Any:
+    async def call(
+        self,
+        method: str,
+        args: dict[str, Any] | None = None,
+        *,
+        session: str = "default",
+        screenshot_dirs: list[str] | None = None,
+    ) -> Any:
         args = args or {}
         if method == "status":
             try:
                 settings = load_settings()
                 debug = settings.debug
+                blocked = settings.blocked
             except Exception:
                 debug = False
+                blocked = []
+            sess = self.contexts.get(session)
+            tabs = sum(1 for p in sess.context.pages if agent_visible(p.url, blocked, None)) if sess is not None else 0
             return {
-                "connected": self.context is not None,
+                "connected": self.browser is not None,
                 "launches": self.launches,
                 "daemonPid": os.getpid(),
                 "apiVersion": API_VERSION,
                 "mode": "headless" if self.headless else "visible",
                 "display": self.display.display if self.display is not None else None,
                 "debugTools": debug,
+                "session": _session_hash(session),
+                "tabs": tabs,
             }
+        # navigate/open reject bad or blocked URLs before any session (and launch) is needed.
+        if method in ("navigate", "open") and not agent_visible(
+            self._http_url(args["url"]), load_settings().blocked, None
+        ):
+            raise BrowserError(HIDDEN)
+        sess = await self._session_context(session)
         if method == "tabs":
-            return await self.tabs()
+            return await self.tabs(sess)
         if method == "read":
-            return await self.read(args)
+            return await self.read(sess, args)
         if method == "click" and not args.get("ref"):
+            before = set(sess.visited)
             tab_id = args["tabId"]
-            target = await self.point(tab_id, args)
+            target = await self.point(sess, tab_id, args)
             await target["page"].mouse.click(
                 target["x"],
                 target["y"],
@@ -523,13 +810,24 @@ class Brave:
                 click_count=args.get("clickCount") or 1,
             )
             await self.settle(target["page"], args.get("wait") or 0)
-            return {"clicked": True, "x": math.floor(target["x"] + 0.5), "y": math.floor(target["y"] + 0.5)}
+            return await self._attach_screenshot(
+                target["page"],
+                {
+                    "clicked": True,
+                    "x": math.floor(target["x"] + 0.5),
+                    "y": math.floor(target["y"] + 0.5),
+                    "visited": self._new_visits(sess, before),
+                },
+                args.get("screenshot"),
+                session=session,
+            )
         if method == "click":
+            before = set(sess.visited)
             tab_id = args["tabId"]
-            element = await self.element(tab_id, args["ref"])
-            page = await self.page(tab_id)
-            before = await element.evaluate(DESCRIBE)
-            if "checked" in before:
+            element = await self.element(sess, tab_id, args["ref"])
+            page = await self.page(sess, tab_id)
+            before_state = await element.evaluate(DESCRIBE)
+            if "checked" in before_state:
                 settings = load_settings()
                 force = not embeds_forbidden(page, settings.blocked, None)
                 try:
@@ -538,7 +836,7 @@ class Brave:
                     await element.click(force=force, timeout=6000)
                 await self.settle(page, args.get("wait") or 300)
                 after = await self._describe(element)
-                if after is not None and after.get("checked") == before.get("checked"):
+                if after is not None and after.get("checked") == before_state.get("checked"):
                     holder = (
                         await element.evaluate_handle("e => e.labels?.[0] || e.closest('label') || e.parentElement")
                     ).as_element()
@@ -552,26 +850,35 @@ class Brave:
                 result: dict[str, Any] = {"clicked": True}
                 if after is not None and "checked" in after:
                     result["checked"] = after["checked"]
-                return result
+                result["visited"] = self._new_visits(sess, before)
+                return await self._attach_screenshot(page, result, args.get("screenshot"), session=session)
             await element.click(
                 timeout=8000,
                 button=args.get("button") or "left",
                 click_count=args.get("clickCount") or 1,
             )
             await self.settle(page, args.get("wait") or 0)
-            return {"clicked": True}
+            return await self._attach_screenshot(
+                page,
+                {"clicked": True, "visited": self._new_visits(sess, before)},
+                args.get("screenshot"),
+                session=session,
+            )
         if method == "hover":
             tab_id = args["tabId"]
-            target = await self.point(tab_id, args)
+            target = await self.point(sess, tab_id, args)
             if "element" in target:
                 await target["element"].hover(timeout=8000)
             else:
                 await target["page"].mouse.move(target["x"], target["y"])
             await self.settle(target["page"], args.get("wait") or 300)
-            return {"hovered": True}
+            return await self._attach_screenshot(
+                target["page"], {"hovered": True}, args.get("screenshot"), session=session
+            )
         if method == "drag":
             tab_id = args["tabId"]
             from_target = await self.point(
+                sess,
                 tab_id,
                 {
                     "ref": args.get("fromRef"),
@@ -581,6 +888,7 @@ class Brave:
                 },
             )
             to_target = await self.point(
+                sess,
                 tab_id,
                 {
                     "ref": args.get("toRef"),
@@ -595,7 +903,9 @@ class Brave:
             await mouse.move(to_target["x"], to_target["y"], steps=15)
             await mouse.up()
             await self.settle(from_target["page"], args.get("wait") or 300)
-            return {"dragged": True}
+            return await self._attach_screenshot(
+                from_target["page"], {"dragged": True}, args.get("screenshot"), session=session
+            )
         if method == "key":
             keys = args.get("keys") or []
             text = args.get("text")
@@ -606,21 +916,27 @@ class Brave:
                     raise BrowserError(
                         f'Unknown key "{str(key)[:40]}". Examples: Enter, Tab, ArrowDown, Control+a, Meta+k.'
                     )
+            before = set(sess.visited)
             tab_id = args["tabId"]
-            page = await self.page(tab_id)
+            page = await self.page(sess, tab_id)
             if args.get("ref"):
-                await (await self.element(tab_id, args["ref"])).focus()
+                await (await self.element(sess, tab_id, args["ref"])).focus()
             if text:
                 await page.keyboard.type(text)
             for key in keys:
                 await page.keyboard.press(key)
             await self.settle(page, args.get("wait") or 0)
-            return {"pressed": len(keys), "typed": len(text or "")}
+            return await self._attach_screenshot(
+                page,
+                {"pressed": len(keys), "typed": len(text or ""), "visited": self._new_visits(sess, before)},
+                args.get("screenshot"),
+                session=session,
+            )
         if method in ("console", "network"):
             await self.debug_on()
             tab_id = args["tabId"]
-            page = await self.page(tab_id)
-            log = self.logs.get(page)
+            page = await self.page(sess, tab_id)
+            log = sess.logs.get(page)
             entries = log[method] if log else []
             filter_ = args.get("filter")
             needle = filter_.lower() if filter_ else None
@@ -644,7 +960,7 @@ class Brave:
         if method == "eval":
             await self.debug_on()
             tab_id = args["tabId"]
-            page, frame, settings = await self.frame(tab_id, args.get("frameId"))
+            page, frame, settings = await self.frame(sess, tab_id, args.get("frameId"))
             try:
                 value = await asyncio.wait_for(frame.evaluate(args["expression"]), timeout=10)
             except TimeoutError:
@@ -660,48 +976,55 @@ class Brave:
                 "truncated": len(text) > 12000,
             }
         if method == "fill":
-            await (await self.element(args["tabId"], args["ref"])).fill(args["text"], timeout=8000)
+            await (await self.element(sess, args["tabId"], args["ref"])).fill(args["text"], timeout=8000)
             return {"filled": True}
         if method == "upload":
-            element = await self.element(args["tabId"], args["ref"], True)
+            element = await self.element(sess, args["tabId"], args["ref"], True)
             if not await element.evaluate("e => e.matches('input[type=file]')"):
                 raise BrowserError("Reference is not a file upload field.")
             await element.set_input_files(upload_paths(args["files"]), timeout=10000)
             return {"uploaded": len(args["files"])}
         if method == "screenshot":
-            page = await self.page(args["tabId"])
-            shot = await self.shot(page, args.get("width"))
-            try:
-                view = await self.viewport(page)
-            except Exception:
-                view = None
+            page = await self.page(sess, args["tabId"])
+            shot = await self.shot(page, args.get("width"), session=session)
+            view = self.viewport()
+            image_width = args.get("width") or 1280
             result = {
                 "image": base64.b64encode(shot["buffer"]).decode("ascii"),
                 "mimeType": shot["mimeType"],
+                "viewport": view,
+                "imageWidth": image_width,
+                "imageHeight": round(720 * image_width / 1280),
             }
-            if view is not None:
-                result["viewport"] = view
-                result["imageWidth"] = args.get("width") or view["width"]
             return result
+        if method == "save_screenshot":
+            page = await self.page(sess, args["tabId"])
+            path = args["path"]
+            full_page = bool(args.get("fullPage", False))
+            width = args.get("width")
+            overwrite = bool(args.get("overwrite", False))
+            roots = screenshot_roots(screenshot_dirs or [])
+            root, parts, filename, fmt = screenshot_target(path, roots)
+            data, image_w, image_h = await self._save_shot(page, full_page=full_page, width=width, fmt=fmt)
+            final = write_screenshot(root, parts, filename, data, overwrite=overwrite)
+            return {"saved": str(final), "bytes": len(data), "width": image_w, "height": image_h}
         if method in ("navigate", "open"):
             href = self._http_url(args["url"])
             settings = load_settings()
-            if not agent_visible(href, settings.blocked, None):
-                raise BrowserError(HIDDEN)
-            context = await self._launch()
+            before = set(sess.visited)
             failed: BaseException | None = None
             if method == "open":
-                page = await context.new_page()
-                self.opened.add(page)
-                first = self._first_navigation
-                self._first_navigation = False
+                page = await sess.context.new_page()
+                sess.opened.add(page)
+                first = sess.first_navigation
+                sess.first_navigation = False
                 try:
                     await page.goto(href, wait_until="domcontentloaded", timeout=15000)
                 except TargetClosedError as error:
                     if first:
-                        self.opened.discard(page)
-                        page = await context.new_page()
-                        self.opened.add(page)
+                        sess.opened.discard(page)
+                        page = await sess.context.new_page()
+                        sess.opened.add(page)
                         try:
                             await page.goto(href, wait_until="domcontentloaded", timeout=15000)
                         except Exception as retry_error:
@@ -711,7 +1034,7 @@ class Brave:
                 except Exception as error:
                     failed = error
             else:
-                page = await self.page(args["tabId"])
+                page = await self.page(sess, args["tabId"])
                 try:
                     await page.goto(href, wait_until="domcontentloaded", timeout=15000)
                 except Exception as error:
@@ -720,21 +1043,72 @@ class Brave:
                 await self.settle(page, args.get("wait") or 0)
             if failed is not None or not self._visible(page.url, settings):
                 if method == "open":
-                    self.opened.discard(page)
+                    sess.opened.discard(page)
                     with contextlib.suppress(Exception):
                         await page.close()
                 if failed is not None:
                     raise failed
                 raise BrowserError(HIDDEN)
-            return {"tabId": self._id(self.pages, page, "tab"), "url": page.url}
+            closed: dict[str, str] | None = None
+            if method == "open":
+                sess.tab_use[page] = time.monotonic()
+                closed = await self._enforce_tab_cap(sess, exclude=page)
+            nav_result: dict[str, Any] = {
+                "tabId": self._id(sess.pages, page, "tab"),
+                "url": page.url,
+                "visited": self._new_visits(sess, before),
+            }
+            if closed is not None:
+                nav_result["closedTab"] = closed
+            return await self._attach_screenshot(page, nav_result, args.get("screenshot"), session=session)
         if method == "close":
-            page = await self.page(args["tabId"])
-            if page not in self.opened:
+            page = await self.page(sess, args["tabId"])
+            if page not in sess.opened:
                 raise BrowserError("Only tabs opened with brave_open can be closed.")
             await page.close()
-            self.opened.discard(page)
-            for tab_id, candidate in list(self.pages.items()):
-                if candidate is page:
-                    del self.pages[tab_id]
+            await self._forget_page(sess, page, args["tabId"])
             return {"closed": True}
+        if method == "history":
+            tab_id = args["tabId"]
+            action = args.get("action")
+            if action not in ("back", "forward", "reload"):
+                raise BrowserError("Unknown history action.")
+            page = await self.page(sess, tab_id)
+            before = set(sess.visited)
+            if action == "back":
+                if not await self._can_go(page, "back"):
+                    raise BrowserError(_NO_BACK)
+                await page.go_back(wait_until="domcontentloaded", timeout=15000)
+            elif action == "forward":
+                if not await self._can_go(page, "forward"):
+                    raise BrowserError(_NO_FORWARD)
+                await page.go_forward(wait_until="domcontentloaded", timeout=15000)
+            else:
+                await page.reload(wait_until="domcontentloaded", timeout=15000)
+            await self.settle(page, args.get("wait") or 0)
+            return await self._attach_screenshot(
+                page,
+                {"tabId": tab_id, "url": page.url, "visited": self._new_visits(sess, before)},
+                args.get("screenshot"),
+                session=session,
+            )
+        if method == "trace":
+            entries = args.get("entries") or []
+            accepted: list[dict[str, str]] = []
+            rejected: list[str] = []
+            for entry in entries:
+                if not isinstance(entry, dict):
+                    continue
+                url = redact_url(str(entry.get("url") or ""))
+                if url in sess.visited:
+                    accepted.append(
+                        {
+                            "url": url,
+                            "title": sess.visited[url]["title"],
+                            "summary": str(entry.get("summary") or "")[:200],
+                        }
+                    )
+                else:
+                    rejected.append(url)
+            return {"accepted": accepted, "rejected": rejected}
         raise BrowserError("Unknown browser function.")

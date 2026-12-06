@@ -1,23 +1,22 @@
 """Tests for py_brave_mcp.server (the MCP server and the CLI entry point).
 
 The MCP tools are exercised against a fake ``bridge.Session`` (monkeypatched in),
-so no real Brave or daemon runs. The CLI tests set ``BRAVE_MCP_SETTINGS``,
-``BRAVE_MCP_DATA_DIR`` and ``BRAVE_MCP_RUNTIME_DIR`` to ``tmp_path`` locations; the
-real home folders are never touched.
+so no real Brave or daemon runs. The CLI tests set ``BRAVE_MCP_SETTINGS`` and
+``BRAVE_MCP_RUNTIME_DIR`` to ``tmp_path`` locations; the real home folders are never touched.
 """
 
 import json
-import socket
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, ClassVar, cast
 
 import pytest
+from mcp.server.mcpserver import Context
 from mcp_types import CallToolResult, ImageContent, TextContent
 
 from py_brave_mcp import admin, bridge
-from py_brave_mcp.browser import profile_directory
-from py_brave_mcp.server import build_server, main
+from py_brave_mcp.server import _FALLBACK_SESSION, _screenshot_dirs, build_server, main, session_key
 
 _EXPECTED_NAMES = [
     "brave_status",
@@ -36,9 +35,20 @@ _EXPECTED_NAMES = [
     "brave_navigate",
     "brave_open",
     "brave_close",
+    "brave_history",
+    "brave_trace",
+    "brave_save_screenshot",
 ]
 
-_READ_ONLY = {"brave_status", "brave_tabs", "brave_read", "brave_console", "brave_network", "brave_screenshot"}
+_READ_ONLY = {
+    "brave_status",
+    "brave_tabs",
+    "brave_read",
+    "brave_console",
+    "brave_network",
+    "brave_screenshot",
+    "brave_trace",
+}
 
 
 class FakeSession:
@@ -70,7 +80,14 @@ class FakeSession:
         cls.created.append(session)
         return session
 
-    async def request(self, method: str, args: dict[str, Any] | None = None) -> Any:
+    async def request(
+        self,
+        method: str,
+        args: dict[str, Any] | None = None,
+        *,
+        session: str | None = None,
+        screenshot_dirs: list[str] | None = None,
+    ) -> Any:
         self.requests.append((method, args or {}))
         if self.error is not None:
             raise self.error
@@ -94,7 +111,6 @@ def tmp_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     runtime.mkdir(mode=0o700)
     runtime.chmod(0o700)
     monkeypatch.setenv("BRAVE_MCP_SETTINGS", str(tmp_path / "settings.json"))
-    monkeypatch.setenv("BRAVE_MCP_DATA_DIR", str(tmp_path / "data"))
     monkeypatch.setenv("BRAVE_MCP_RUNTIME_DIR", str(runtime))
     monkeypatch.delenv("BRAVE_MCP_HEADLESS", raising=False)
     return tmp_path
@@ -106,12 +122,71 @@ def _call_result(result: Any) -> CallToolResult:
     return result
 
 
+# --- session_key ---------------------------------------------------------------
+
+
+def _fake_context(meta: dict[str, Any] | None) -> Context:
+    return cast(Context, SimpleNamespace(request_context=SimpleNamespace(meta=meta)))
+
+
+def test_session_key_returns_opencode_id() -> None:
+    ctx = _fake_context({"ai.opencode/sessionID": "ses-123"})
+    assert session_key(ctx) == "ses-123"
+
+
+def test_session_key_falls_back_when_meta_is_none() -> None:
+    assert session_key(_fake_context(None)) == _FALLBACK_SESSION
+
+
+def test_session_key_falls_back_when_meta_missing_key() -> None:
+    assert session_key(_fake_context({"other": "x"})) == _FALLBACK_SESSION
+
+
+def test_session_key_falls_back_when_id_empty() -> None:
+    assert session_key(_fake_context({"ai.opencode/sessionID": ""})) == _FALLBACK_SESSION
+
+
+def test_session_key_falls_back_when_id_too_long() -> None:
+    assert session_key(_fake_context({"ai.opencode/sessionID": "x" * 257})) == _FALLBACK_SESSION
+
+
+def test_session_key_falls_back_when_id_not_str() -> None:
+    assert session_key(_fake_context({"ai.opencode/sessionID": 123})) == _FALLBACK_SESSION
+
+
+def test_session_key_falls_back_without_request_context() -> None:
+    class NoRequestContext:
+        @property
+        def request_context(self) -> Any:
+            raise ValueError("no request context")
+
+    assert session_key(cast(Context, NoRequestContext())) == _FALLBACK_SESSION
+
+
+def test_fallback_session_is_stable_nonempty_string() -> None:
+    assert isinstance(_FALLBACK_SESSION, str)
+    assert _FALLBACK_SESSION
+    assert session_key(_fake_context(None)) == _FALLBACK_SESSION
+    assert session_key(_fake_context(None)) == session_key(_fake_context(None))
+
+
+def test_screenshot_dirs_filters_empty_and_relative(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("BRAVE_MCP_SCREENSHOT_DIRS", "a::b")
+    assert _screenshot_dirs() == []
+    monkeypatch.setenv("BRAVE_MCP_SCREENSHOT_DIRS", "/x:")
+    assert _screenshot_dirs() == ["/x"]
+    monkeypatch.setenv("BRAVE_MCP_SCREENSHOT_DIRS", "relative:/abs")
+    assert _screenshot_dirs() == ["/abs"]
+    monkeypatch.setenv("BRAVE_MCP_SCREENSHOT_DIRS", "")
+    assert _screenshot_dirs() == []
+
+
 # --- list_tools ---------------------------------------------------------------
 
 
-async def test_list_tools_registers_exactly_sixteen_tools(fake_session: type[FakeSession]) -> None:
+async def test_list_tools_registers_exactly_nineteen_tools(fake_session: type[FakeSession]) -> None:
     tools = await build_server(headless=True).list_tools()
-    assert len(tools) == 16
+    assert len(tools) == 19
     assert [tool.name for tool in tools] == _EXPECTED_NAMES
 
 
@@ -142,6 +217,31 @@ async def test_brave_screenshot_width_limits(fake_session: type[FakeSession]) ->
     integer = next(arm for arm in width["anyOf"] if arm.get("type") == "integer")
     assert integer["minimum"] == 320
     assert integer["maximum"] == 1280
+
+
+async def test_brave_history_action_literal(fake_session: type[FakeSession]) -> None:
+    tools = await build_server(headless=True).list_tools()
+    history = next(tool for tool in tools if tool.name == "brave_history")
+    schema = history.input_schema
+    assert schema["properties"]["action"]["enum"] == ["back", "forward", "reload"]
+    assert "action" in schema["required"]
+
+
+async def test_brave_click_schema_has_screenshot_option(fake_session: type[FakeSession]) -> None:
+    tools = await build_server(headless=True).list_tools()
+    click = next(tool for tool in tools if tool.name == "brave_click")
+    assert "screenshot" not in click.input_schema["required"]
+    assert "screenshot" in click.input_schema["properties"]
+
+
+async def test_brave_trace_entries_limits(fake_session: type[FakeSession]) -> None:
+    tools = await build_server(headless=True).list_tools()
+    trace = next(tool for tool in tools if tool.name == "brave_trace")
+    schema = trace.input_schema
+    entries = schema["properties"]["entries"]
+    assert entries["maxItems"] == 20
+    assert entries["minItems"] == 1
+    assert schema["$defs"]["_TraceEntry"]["properties"]["summary"]["maxLength"] == 200
 
 
 # --- call_tool -----------------------------------------------------------------
@@ -200,6 +300,34 @@ async def test_lost_connection_reconnects_on_next_call(fake_session: type[FakeSe
     # The failed request was not resent: each session saw exactly one request.
     assert FakeSession.created[0].requests == [("tabs", {})]
     assert FakeSession.created[1].requests == [("tabs", {})]
+
+
+async def test_brave_history_forwards_action(fake_session: type[FakeSession]) -> None:
+    FakeSession.results = [{"tabId": "t", "url": "https://example.com"}]
+    server = build_server(headless=False)
+    result = _call_result(await server.call_tool("brave_history", {"tabId": "t", "action": "back"}))
+    assert FakeSession.created[0].requests == [("history", {"tabId": "t", "action": "back"})]
+    assert result.is_error is False
+
+
+async def test_brave_save_screenshot_forwards(fake_session: type[FakeSession]) -> None:
+    FakeSession.results = [{"saved": "/tmp/x/a.png", "bytes": 5, "width": 1280, "height": 720}]  # noqa: S108
+    server = build_server(headless=False)
+    result = _call_result(await server.call_tool("brave_save_screenshot", {"tabId": "t", "path": "a.png"}))
+    assert FakeSession.created[0].requests == [
+        ("save_screenshot", {"tabId": "t", "path": "a.png", "fullPage": False, "overwrite": False})
+    ]
+    assert result.is_error is False
+
+
+async def test_brave_trace_forwards_entries(fake_session: type[FakeSession]) -> None:
+    FakeSession.results = [{"accepted": [], "rejected": []}]
+    server = build_server(headless=False)
+    result = _call_result(
+        await server.call_tool("brave_trace", {"entries": [{"url": "https://example.com", "summary": "x"}]})
+    )
+    assert FakeSession.created[0].requests == [("trace", {"entries": [{"url": "https://example.com", "summary": "x"}]})]
+    assert result.is_error is False
 
 
 # --- CLI -----------------------------------------------------------------------
@@ -272,66 +400,92 @@ def test_cli_unknown_argument_prints_usage_and_exits_1(
     assert captured.out == ""
 
 
-# --- wipe-profile ---------------------------------------------------------------
+def test_cli_headless_flag_runs_mcp_server(monkeypatch: pytest.MonkeyPatch, tmp_env: Path) -> None:
+    headless_seen: list[bool] = []
+
+    class FakeServer:
+        def run(self, transport: str) -> None:
+            pass
+
+    def fake_build(headless: bool) -> FakeServer:
+        headless_seen.append(headless)
+        return FakeServer()
+
+    monkeypatch.setattr(sys, "argv", ["py-brave-mcp", "--headless"])
+    monkeypatch.setattr("py_brave_mcp.server.build_server", fake_build)
+    main()
+    assert headless_seen == [True]
 
 
-def test_wipe_profile_deletes_existing_directory(
+def test_cli_headless_flag_wins_over_env(monkeypatch: pytest.MonkeyPatch, tmp_env: Path) -> None:
+    headless_seen: list[bool] = []
+
+    class FakeServer:
+        def run(self, transport: str) -> None:
+            pass
+
+    def fake_build(headless: bool) -> FakeServer:
+        headless_seen.append(headless)
+        return FakeServer()
+
+    monkeypatch.setenv("BRAVE_MCP_HEADLESS", "0")
+    monkeypatch.setattr(sys, "argv", ["py-brave-mcp", "--headless"])
+    monkeypatch.setattr("py_brave_mcp.server.build_server", fake_build)
+    main()
+    assert headless_seen == [True]
+
+
+def test_cli_env_headless_without_flag_runs_mcp_server(monkeypatch: pytest.MonkeyPatch, tmp_env: Path) -> None:
+    headless_seen: list[bool] = []
+
+    class FakeServer:
+        def run(self, transport: str) -> None:
+            pass
+
+    def fake_build(headless: bool) -> FakeServer:
+        headless_seen.append(headless)
+        return FakeServer()
+
+    monkeypatch.setenv("BRAVE_MCP_HEADLESS", "1")
+    monkeypatch.setattr(sys, "argv", ["py-brave-mcp"])
+    monkeypatch.setattr("py_brave_mcp.server.build_server", fake_build)
+    main()
+    assert headless_seen == [True]
+
+
+def test_cli_headless_bridge_runs_daemon(monkeypatch: pytest.MonkeyPatch, tmp_env: Path) -> None:
+    headless_seen: list[bool] = []
+
+    async def fake_serve(*, headless: bool, **kwargs: Any) -> None:
+        headless_seen.append(headless)
+
+    class FakeBrave:
+        def __init__(self, *, headless: bool) -> None:
+            pass
+
+    monkeypatch.setattr(sys, "argv", ["py-brave-mcp", "--headless", "--bridge"])
+    monkeypatch.setattr(bridge, "serve", fake_serve)
+    monkeypatch.setattr("py_brave_mcp.server.Brave", FakeBrave)
+    main()
+    assert headless_seen == [True]
+
+
+def test_cli_headless_stop_prints_stopped_json(
     monkeypatch: pytest.MonkeyPatch, tmp_env: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    profile = profile_directory(False)
-    profile.mkdir(parents=True)
-    (profile / "cache").write_text("x", encoding="utf-8")
-    monkeypatch.setattr(sys, "argv", ["py-brave-mcp", "wipe-profile"])
-    with pytest.raises(SystemExit) as excinfo:
-        main()
-    assert excinfo.value.code == 0
-    assert not profile.exists()
-    assert f"Deleted {profile}" in capsys.readouterr().out
+    monkeypatch.setattr(sys, "argv", ["py-brave-mcp", "--headless", "--stop"])
+    main()
+    captured = capsys.readouterr()
+    assert captured.out == '{"stopped": true}\n'
+    assert captured.err == ""
 
 
-def test_wipe_profile_says_nothing_to_wipe_when_absent(
+def test_cli_usage_mentions_headless(
     monkeypatch: pytest.MonkeyPatch, tmp_env: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    monkeypatch.setattr(sys, "argv", ["py-brave-mcp", "wipe-profile"])
-    with pytest.raises(SystemExit) as excinfo:
-        main()
-    assert excinfo.value.code == 0
-    assert capsys.readouterr().out == "Nothing to wipe.\n"
-
-
-def test_wipe_profile_refuses_symlink(
-    monkeypatch: pytest.MonkeyPatch, tmp_env: Path, capsys: pytest.CaptureFixture[str]
-) -> None:
-    profile = profile_directory(False)
-    profile.parent.mkdir(parents=True)
-    target = tmp_env / "real-profile"
-    target.mkdir()
-    profile.symlink_to(target)
-    monkeypatch.setattr(sys, "argv", ["py-brave-mcp", "wipe-profile"])
+    monkeypatch.setattr(sys, "argv", ["py-brave-mcp", "--headless", "frobnicate"])
     with pytest.raises(SystemExit) as excinfo:
         main()
     assert excinfo.value.code == 1
-    assert "symlink" in capsys.readouterr().err
-    assert profile.is_symlink()
-    assert target.exists()
-
-
-def test_wipe_profile_refuses_while_daemon_running(
-    monkeypatch: pytest.MonkeyPatch, tmp_env: Path, capsys: pytest.CaptureFixture[str]
-) -> None:
-    profile = profile_directory(False)
-    profile.mkdir(parents=True)
-    sock_path = bridge.socket_path(False)
-    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    sock.bind(str(sock_path))
-    sock.listen(1)
-    try:
-        monkeypatch.setattr(sys, "argv", ["py-brave-mcp", "wipe-profile"])
-        with pytest.raises(SystemExit) as excinfo:
-            main()
-        assert excinfo.value.code == 1
-        assert "py-brave-mcp --stop" in capsys.readouterr().err
-        assert profile.exists()
-    finally:
-        sock.close()
-        sock_path.unlink(missing_ok=True)
+    captured = capsys.readouterr()
+    assert "--headless" in captured.err
