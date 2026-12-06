@@ -409,8 +409,9 @@ def build_server(headless: bool) -> MCPServer:
         "brave_upload",
         "upload",
         (
-            "Selects files from the upload folder (BRAVE_MCP_UPLOAD_DIR, default ~/Downloads) in a previously read "
-            "file upload field. Relative paths are resolved against this folder; files outside it are rejected."
+            "Selects files from the upload folder (BRAVE_MCP_UPLOAD_DIR, default ~/.local/share/py-brave-mcp/uploads) "
+            "in a previously read file upload field. Relative paths are resolved against this folder; "
+            "files outside it are rejected."
         ),
         False,
         brave_upload,
