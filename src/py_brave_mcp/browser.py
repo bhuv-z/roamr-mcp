@@ -53,7 +53,7 @@ from py_brave_mcp.helpers import (
     valid_key,
     write_screenshot,
 )
-from py_brave_mcp.page_scripts import COLLECT, DESCRIBE
+from py_brave_mcp.page_scripts import COLLECT, DESCRIBE, SOURCE
 from py_brave_mcp.settings import Settings, agent_visible, load_settings
 
 _log = logging.getLogger(__name__)
@@ -423,7 +423,44 @@ class Brave:
         control_offset: int = args.get("controlOffset", 0)
         max_controls: int = args.get("maxControls", 200)
         control_filter: str | None = args.get("controlFilter")
+        source: bool = args.get("source", False)
         page, frame, settings = await self.frame(sess, tab_id, frame_id)
+        if source:
+            try:
+                extracted = await frame.evaluate(SOURCE)
+            except Exception:
+                raise BrowserError(CHANGED) from None
+            source_href: str = extracted["href"]
+            html: str = extracted["html"]
+            if not self._visible(source_href, settings):
+                raise BrowserError(CHANGED)
+            text = html[char_offset : char_offset + max_chars]
+            next_char_offset = char_offset + len(text) if char_offset + len(text) < len(html) else None
+            if not self.unchanged(page, frame, settings):
+                raise BrowserError(CHANGED)
+            frames = [
+                {
+                    "frameId": self._id(sess.frames, f, "frame"),
+                    "url": f.url,
+                    "main": f is page.main_frame,
+                }
+                for f in page.frames
+                if frame_visible(f, settings.blocked, None)
+            ]
+            return {
+                "tabId": tab_id,
+                "frameId": self._id(sess.frames, frame, "frame"),
+                "url": source_href,
+                "charOffset": char_offset,
+                "charsTotal": len(html),
+                "nextCharOffset": next_char_offset,
+                "html": text,
+                "controlOffset": 0,
+                "controlsTotal": 0,
+                "nextControlOffset": None,
+                "controls": [],
+                "frames": frames,
+            }
         try:
             result = await frame.evaluate_handle(COLLECT)
         except Exception:

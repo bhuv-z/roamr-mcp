@@ -12,12 +12,14 @@ import asyncio
 import shutil
 import time
 from datetime import UTC, datetime
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
 
 from py_brave_mcp.browser import (
     API_VERSION,
+    HIDDEN,
     Brave,
     BrowserError,
     _capture_scale,
@@ -26,7 +28,7 @@ from py_brave_mcp.browser import (
     _session_hash,
     _zoom,
 )
-from py_brave_mcp.page_scripts import COLLECT, CONTROLS
+from py_brave_mcp.page_scripts import COLLECT, CONTROLS, SOURCE
 
 
 def _stub_page_sess(result: Any) -> Any:
@@ -540,6 +542,80 @@ def test_viewport_size_from_zoom() -> None:
 def test_collect_starts_with_paren_and_contains_controls() -> None:
     assert COLLECT.startswith("(")
     assert CONTROLS in COLLECT
+
+
+# --- read: source mode --------------------------------------------------------
+
+_SOURCE_HTML = '<html><body><script id="embedded">{"marker":"SOURCE_OK"}</script>\ue000</body></html>'
+
+
+class _SourcePage:
+    def __init__(self) -> None:
+        self.frames: list[Any] = []
+
+
+class _SourceFrame:
+    def __init__(self) -> None:
+        self.url = "https://example.com"
+        self.parent_frame = None
+
+    async def evaluate(self, expr: str) -> dict[str, str]:
+        return {"href": "https://example.com", "html": _SOURCE_HTML}
+
+
+def test_source_strips_hidden_and_password_value_attributes() -> None:
+    assert "input[type=hidden],input[type=password]" in SOURCE
+    assert "removeAttribute('value')" in SOURCE
+
+
+async def test_read_source_returns_html_verbatim_and_empty_controls(monkeypatch: pytest.MonkeyPatch) -> None:
+    brave = Brave(headless=True)
+    sess = _fake_session()
+    fake_page = _SourcePage()
+    fake_frame = _SourceFrame()
+
+    async def frame(sess: Any, tab_id: str, frame_id: str | None) -> tuple[Any, Any, Any]:
+        return fake_page, fake_frame, SimpleNamespace(blocked=[])
+
+    monkeypatch.setattr(brave, "frame", frame)
+    monkeypatch.setattr(brave, "_visible", lambda url, settings: True)
+    monkeypatch.setattr(brave, "unchanged", lambda page, frame, settings: True)
+
+    result = await brave.read(sess, {"tabId": "t", "source": True})
+    assert result["html"] == _SOURCE_HTML
+    assert result["charsTotal"] == len(_SOURCE_HTML)
+    assert result["controls"] == []
+    assert result["controlsTotal"] == 0
+    assert result["nextControlOffset"] is None
+    assert result["nextCharOffset"] is None
+    assert result["url"] == "https://example.com"
+
+
+async def test_read_source_refuses_hidden_frame(monkeypatch: pytest.MonkeyPatch) -> None:
+    brave = Brave(headless=True)
+    sess = _fake_session()
+
+    async def frame(sess: Any, tab_id: str, frame_id: str | None) -> tuple[Any, Any, Any]:
+        raise BrowserError(HIDDEN)
+
+    monkeypatch.setattr(brave, "frame", frame)
+    with pytest.raises(BrowserError, match="not available to agents"):
+        await brave.read(sess, {"tabId": "t", "source": True})
+
+
+async def test_read_source_refuses_blocked_frame(monkeypatch: pytest.MonkeyPatch) -> None:
+    brave = Brave(headless=True)
+    sess = _fake_session()
+    fake_page = _SourcePage()
+    fake_frame = _SourceFrame()
+
+    async def frame(sess: Any, tab_id: str, frame_id: str | None) -> tuple[Any, Any, Any]:
+        return fake_page, fake_frame, SimpleNamespace(blocked=[])
+
+    monkeypatch.setattr(brave, "frame", frame)
+    monkeypatch.setattr(brave, "_visible", lambda url, settings: False)
+    with pytest.raises(BrowserError, match="page changed"):
+        await brave.read(sess, {"tabId": "t", "source": True})
 
 
 # --- save_screenshot ---------------------------------------------------------

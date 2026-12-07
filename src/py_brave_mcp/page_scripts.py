@@ -61,3 +61,13 @@ COLLECT_FN = """(describe, selector) => {
 CONTROLS = "button,a[href],input:not([type=hidden]),textarea,select,summary,[role=button],[role=radio],[role=checkbox],[role=switch],[role=tab],[role=menuitem],[contenteditable=true]"
 
 COLLECT = f"({COLLECT_FN})({DESCRIBE}, {json.dumps(CONTROLS)})"
+
+# Python-only addition (NOT from the Node original brave-mcp/src/browser.mjs):
+# serializes the live DOM with hidden/password input values removed.
+SOURCE = """(() => {
+  const clone = document.documentElement.cloneNode(true);
+  for (const input of clone.querySelectorAll('input[type=hidden],input[type=password]')) {
+    input.removeAttribute('value');
+  }
+  return { href: location.href, html: clone.outerHTML };
+})()"""

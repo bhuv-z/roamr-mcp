@@ -16,7 +16,7 @@ from mcp.server.mcpserver import Context
 from mcp_types import CallToolResult, ImageContent, TextContent
 
 from py_brave_mcp import admin, bridge
-from py_brave_mcp.server import _FALLBACK_SESSION, _screenshot_dirs, build_server, main, session_key
+from py_brave_mcp.server import _FALLBACK_SESSION, _INSTRUCTIONS, _screenshot_dirs, build_server, main, session_key
 
 _EXPECTED_NAMES = [
     "brave_status",
@@ -208,6 +208,10 @@ async def test_brave_read_schema(fake_session: type[FakeSession]) -> None:
     assert schema["properties"]["maxChars"]["default"] == 6000
     assert schema["properties"]["maxChars"]["minimum"] == 100
     assert schema["properties"]["maxChars"]["maximum"] == 12000
+    assert "source" in schema["properties"]
+    assert schema["properties"]["source"]["type"] == "boolean"
+    assert schema["properties"]["source"]["default"] is False
+    assert "source" not in schema["required"]
 
 
 async def test_brave_screenshot_width_limits(fake_session: type[FakeSession]) -> None:
@@ -244,6 +248,32 @@ async def test_brave_trace_entries_limits(fake_session: type[FakeSession]) -> No
     assert schema["$defs"]["_TraceEntry"]["properties"]["summary"]["maxLength"] == 200
 
 
+def test_server_instructions_mention_all_tools_and_phrases() -> None:
+    for name in _EXPECTED_NAMES:
+        assert name in _INSTRUCTIONS
+    assert "https://search.brave.com/search?q=" in _INSTRUCTIONS
+    assert "Sources: <url> · <url>" in _INSTRUCTIONS
+
+
+async def test_brave_open_description_mentions_search(fake_session: type[FakeSession]) -> None:
+    tools = await build_server(headless=True).list_tools()
+    open_tool = next(tool for tool in tools if tool.name == "brave_open")
+    description = open_tool.description
+    assert description is not None
+    assert "https://search.brave.com/search?q=" in description
+    assert "controlFilter" in description
+
+
+async def test_brave_trace_description_mentions_sources_rule(fake_session: type[FakeSession]) -> None:
+    tools = await build_server(headless=True).list_tools()
+    trace = next(tool for tool in tools if tool.name == "brave_trace")
+    description = trace.description
+    assert description is not None
+    assert "websearch, webfetch or curl never" in description
+    assert "whichever route fetched it" in description
+    assert "Sources: <url> · <url>" in description
+
+
 # --- call_tool -----------------------------------------------------------------
 
 
@@ -253,7 +283,10 @@ async def test_call_tool_forwards_and_drops_none(fake_session: type[FakeSession]
     result = _call_result(await server.call_tool("brave_read", {"tabId": "t1", "frameId": None, "charOffset": 5}))
     session = FakeSession.created[0]
     assert session.requests == [
-        ("read", {"tabId": "t1", "maxChars": 6000, "charOffset": 5, "controlOffset": 0, "maxControls": 200})
+        (
+            "read",
+            {"tabId": "t1", "maxChars": 6000, "charOffset": 5, "controlOffset": 0, "maxControls": 200, "source": False},
+        )
     ]
     assert result.is_error is False
     assert cast(TextContent, result.content[0]).text == json.dumps({"charsTotal": 3, "text": "abc"})

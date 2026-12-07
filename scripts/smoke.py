@@ -60,7 +60,11 @@ _EXPECTED_TOOLS = (
     "brave_save_screenshot",
 )
 
-_PAGE = b'<html><body><form><input type="file" name="f"></form></body></html>'
+_PAGE = (
+    b'<html><body><form><input type="file" name="f"></form>'
+    b'<script id="embedded" type="application/json">{"marker":"SOURCE_OK"}</script>'
+    b'<input type="hidden" name="h" value="HIDDEN_SECRET"></body></html>'
+)
 
 _ROUTES = {
     "/a": b"<html><body>PAGE A</body></html>",
@@ -470,6 +474,25 @@ async def _run_checks(env: dict[str, str], http_url: str, checker: Checker, tmp:
             if not close_res.is_error:
                 closed = _json(close_res).get("closed") is True
         checker.check("close own tab", closed)
+
+        # (k2) brave_read source:true returns live DOM, strips hidden value
+        src_open = await session.call_tool("brave_open", {"url": http_url})
+        src_tab = _tab_id(src_open)
+        src_ok = False
+        if src_tab:
+            plain = await session.call_tool("brave_read", {"tabId": src_tab})
+            source = await session.call_tool("brave_read", {"tabId": src_tab, "source": True})
+            if not plain.is_error and not source.is_error:
+                text = _json(plain).get("text")
+                html = _json(source).get("html")
+                src_ok = (
+                    isinstance(text, str)
+                    and "SOURCE_OK" not in text
+                    and isinstance(html, str)
+                    and "SOURCE_OK" in html
+                    and "HIDDEN_SECRET" not in html
+                )
+        checker.check("brave_read source:true returns live DOM, strips hidden value", src_ok)
 
         # (l) trace accepts visited / rejects unvisited
         trace_open = await session.call_tool("brave_open", {"url": http_url + "a"})
