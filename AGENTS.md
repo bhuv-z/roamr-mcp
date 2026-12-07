@@ -88,22 +88,23 @@ ROLES
   - Sonnet 5.5: tasks that need design judgment, subtle bugs, test design, and tasks escalated after failing on Qwen or Flash.
 - Runners: run tests, linters and semgrep, and report results. Never edit files.
   - Qwen4 by default; Deepseek V4 Flash when speed matters; Sonnet 5.5 when the test setup is hard to get running.
-- Scribe: Haiku 5.5. Lookups, code search and README updates. Never writes code, tests or config.
+- Scribe: Haiku 5.5 or Deepseek V4 Flash. Lookups, code search, and documentation files (README, docs/, CHANGELOG). Haiku for lookups and small, targeted doc edits; Flash for larger or multi-file doc changes. When writing docs, Flash acts as a Scribe: documentation files only. Never writes code, tests or config. Docstrings and comments in source files belong to the Builder changing that code.
 
 WORKFLOW
 1. Plan together:
-   a. The Lead drafts the plan: steps, the Builder for each, acceptance checks, risks.
-   b. The Co-planner critiques it: missing steps, wrong approach, steps too large, wrong Builder, missing checks.
+   a. The Lead drafts the plan: steps, the Builder for each, the files each step touches, which steps depend on which, acceptance checks, risks. Group independent steps into parallel batches.
+   b. The Co-planner critiques it: missing steps, wrong approach, steps too large, wrong Builder, missing checks, parallel batches that could collide, or steps run in order that could safely run in parallel.
    c. The Lead revises and finalises the plan.
    d. At most two critique rounds. The Lead decides disagreements; if the Co-planner believes the result is unsafe or incorrect, escalate to the user.
    (Trivial tasks, ≤1 file and ≤~30 lines: the Lead does them directly, with no planning round.)
-2. The Lead hands the final plan to the Coordinator. For each step:
+2. The Lead hands the final plan to the Coordinator. Run each batch's steps in parallel; for each step:
    a. The Coordinator writes a contract.
    b. A Builder implements it.
    c. A Runner runs the acceptance checks.
    d. The Coordinator verifies: reads the diff, reads the Runner's raw output, and confirms every point in the contract.
    e. If a step fails verification twice, give it to the next Builder up (Qwen / Flash → Sonnet). If Sonnet also fails, stop and ask the Lead.
    f. If a step requires changing the plan, stop and ask the Lead.
+   g. After each batch, a Runner runs the full test suite and semgrep on the combined tree before the next batch starts. If it fails, find the step that caused it and send it back through 2e.
 3. Final review: the Coordinator sends the Lead a review packet: the plan, the final diff, Runner outputs, semgrep results, the README diff, and any deviations from the plan with reasons.
    The Lead approves or returns specific findings. The Coordinator fixes them using step 2; the Lead re-reviews only what changed.
    The Lead does not edit files during review, even for small fixes; every fix goes back through step 2.
@@ -118,6 +119,10 @@ RULES
 6. Never send secrets, credentials or .env contents to a non-local model.
 7. Name every spawned subagent with its role and model (e.g. "Builder – Qwen4: add retry logic") so the developer can tell workflows apart.
 8. Commit only after the Lead approves. Never push without asking the user.
+9. Steps run in parallel only if they touch different files and none needs another's output. If unsure, run them in order.
+10. Size each step as one coherent change with its own acceptance check (roughly ≤200 changed lines). Do not split below that; every step adds a contract to write and check.
+11. Steps or Runners that use the same port, browser, Xvfb display, database or fixed temp path run one at a time.
+12. At most 4 subagents run at once. Qwen takes one task at a time; when more steps are ready, give mechanical ones to Flash and judgment ones to Sonnet instead of waiting.
 
 ## README (always up to date)
 
@@ -125,10 +130,10 @@ The README must always match the current code. A change is not done until the RE
 
 - Update the README in the same change whenever any of these change: tools or their parameters, CLI commands, environment variables, install or setup steps, configuration examples, security behaviour, or known limits.
 - Every external binary or system package the project needs (e.g. browsers, Xvfb, CLIs called via subprocess) must be listed in the README with its install command and which feature needs it, so anyone can set the project up from the README alone. Adding such a requirement without the README entry means the change is not done.
-- The Scribe (Haiku) writes README updates. Its contract gives: the diff or changed files, which README sections to update, the facts to state (taken from code, not memory), and sections that must not change.
-- Haiku writes only documentation; never code, tests or config.
+- The Scribe (Haiku or Flash) writes documentation updates. Its contract gives: the diff or changed files, which README sections to update, the facts to state (taken from code, not memory), and sections that must not change.
+- The Scribe writes only documentation files; never code, tests or config.
 - The Coordinator checks every README change against the code (rule 5): commands run as written, names and defaults match the source, nothing describes removed behaviour. The Lead sees the README diff in the review packet.
-- No secrets, tokens or real personal paths in the README (rule 6 applies; Haiku is not local).
+- No secrets, tokens or real personal paths in the README (rule 6 applies; neither Scribe model is local).
 
 ## Security (top priority)
 
@@ -148,7 +153,7 @@ Security applies to every task and overrides all other rules here, including del
 |---|---|
 | Architecture, call chains, impact of a change | codebase-memory (run `index_repository` first; re-index after big changes) |
 | Exact symbols, references, renames, precise edits | serena (activate the project first) |
-| Security scanning | semgrep |
+| Security scanning | semgrep (always pass a config: `p/default` + `p/owasp-top-ten`, plus `p/python` for Python. Never `auto`: it fails because metrics are off) |
 | Current library/API docs | context7 |
 | Questions about public GitHub repos | deepwiki |
 | Compressing large output to save context | sqz |
