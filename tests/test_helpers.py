@@ -202,6 +202,17 @@ def test_redact_url_strips_credentials_and_secret_params() -> None:
     assert "access_token=REDACTED" in url
 
 
+def test_redact_url_keeps_ordinary_fragment_and_redacts_secret_pairs() -> None:
+    assert redact_url("https://x.example/p#api").endswith("#api")
+
+    url = redact_url("https://x.example/p#access_token=abc")
+    assert url.endswith("#access_token=REDACTED"), url
+    assert "abc" not in url, url
+
+    url = redact_url("https://x.example/p#section=top&access_token=abc&page=2")
+    assert url.endswith("#section=top&access_token=REDACTED&page=2"), url
+
+
 def test_redact_url_falls_back_to_truncated_raw_input() -> None:
     assert redact_url("kaputt") == "kaputt"
     assert redact_url("x" * 300) == "x" * 200

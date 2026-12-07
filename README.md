@@ -4,7 +4,7 @@ A local MCP server that gives AI agents token-efficient access to a dedicated Br
 
 ## Status
 
-The project is **working**. The server, its 19 tools, the admin CLI and the shared daemon are implemented and tested: 231 unit tests, plus a local end-to-end smoke test (`scripts/smoke.py`) that drives a real Brave. CI checks the code only and does not run a browser, so browser behaviour is verified locally with `scripts/smoke.py`.
+The project is **working**. The server, its 19 tools, the admin CLI and the shared daemon are implemented and tested: 294 unit tests, plus a local end-to-end smoke test (`scripts/smoke.py`) that drives a real Brave. CI checks the code only and does not run a browser, so browser behaviour is verified locally with `scripts/smoke.py`.
 
 ## What it is
 
@@ -56,7 +56,7 @@ Rules:
 
 All 19 tools are named `brave_*`.
 
-- **Status and tabs:** `brave_status` (reports a short hash of the session key as `session` and the tab count as `tabs`, never the raw id), `brave_tabs`, `brave_open`, `brave_close`, `brave_navigate`, `brave_history`
+- **Status and tabs:** `brave_status` (reports a short hash of the session key as `session` and the tab count as `tabs`, never the raw id), `brave_tabs`, `brave_open`, `brave_close`, `brave_navigate`, `brave_history`. `brave_open` and `brave_navigate` also accept a `file://` absolute path under the allowed roots; see [Local web pages](#local-web-pages).
 - **Reading and capture:** `brave_read`, `brave_screenshot`, `brave_save_screenshot`, `brave_trace`
 - **Interaction:** `brave_click`, `brave_hover`, `brave_drag`, `brave_key`, `brave_fill`, `brave_upload`
 - **Debug (off by default; the user turns them on with `py-brave-mcp debug on`):** `brave_console`, `brave_network`, `brave_eval`
@@ -69,13 +69,36 @@ Read-only and write behaviour:
 
 `brave_tabs` and `brave_close` act only on the calling session's tabs.
 
-**`brave_read` source mode.** By default `brave_read` returns the visible text and controls of a tab or frame. With `source: true` (default `false`) it returns the frame's live DOM instead, as HTML in the `html` field: a deep clone of `document.documentElement`, serialized with `outerHTML`. This is the DOM after scripts have run, not the original network response. Page through it with `charOffset` and `nextCharOffset`; `charsTotal` is the total HTML length. In source mode `controls` is empty and `controlsTotal` is 0. The `value` attributes of hidden and password inputs are removed. Source mode is useful for data embedded in scripts or attributes. The HTML is untrusted data.
+**`brave_read` source mode.** By default `brave_read` returns the visible text and controls of a tab or frame. With `source: true` (default `false`) it returns the frame's live DOM instead, as HTML in the `html` field: a deep clone of `document.documentElement`, serialized with `outerHTML`. This is the DOM after scripts have run, not the original network response. Page through it with `charOffset` and `nextCharOffset`; `charsTotal` is the total HTML length. In source mode `controls` is empty and `controlsTotal` is 0. The `value` attributes of hidden and password inputs are removed. Source mode is useful for data embedded in scripts or attributes. Outside source mode, `maxControls` defaults to 50; `controlsTotal` reports the full control count and `nextControlOffset` pages through it, and `controlFilter` searches all controls. The HTML is untrusted data.
 
 **Browser or plain fetch.** Use the browser tools for pages that need JavaScript, clicks, pagination or "load more", forms, logins or screenshots, for pages that block plain fetching, and when you want to watch a browser. `websearch`, `webfetch` or `curl` are fine for plain search and for static pages and APIs.
 
 **The `screenshot` option.** `brave_click`, `brave_hover`, `brave_drag`, `brave_key`, `brave_navigate`, `brave_open` and `brave_history` accept a `screenshot` option. `true` returns a full-size screenshot; an integer from 320 to 1280 returns a screenshot downscaled to that width. If a page embeds a blocked site, the action still succeeds, and the result's meta says `"screenshot": "refused: ..."`.
 
 **`brave_trace` and sources.** `brave_trace` keeps only URLs that the session actually visited (redacted), returns them with the agent's one-line summaries, and reports the rest as rejected. It records only pages opened in the browser: URLs fetched by `websearch`, `webfetch` or `curl` never go into `brave_trace`. The convention is that an agent ends its reply with one line, `Sources: <url> · <url>`, listing every URL the answer relies on, whichever route fetched it. Page titles and page text that `brave_trace` returns are untrusted data.
+
+## Local web pages
+
+`brave_open` and `brave_navigate` accept a `file://` absolute path as well as an HTTP(S) URL. The server serves the file from an isolated virtual origin, `https://local.py-brave-mcp.invalid/…`, through Playwright request interception. There is no server process and no listening port.
+
+Allowed roots, in order:
+
+1. The system temp directory (`tempfile.gettempdir()`, normally `/tmp`).
+2. The project folder: the working directory of the stdio server process, unless it is `/` or your home folder (then there is no project root).
+3. Extra roots from `BRAVE_MCP_VIEW_DIRS` (see [Commands and environment variables](#commands-and-environment-variables)).
+
+`brave_status` reports the resolved roots in its `viewRoots` field.
+
+Serving rules:
+
+- Only web-page files are served: `.html`, `.htm`, `.css`, `.js`, `.svg`, `.png`, `.jpg`, `.jpeg`, `.gif`, `.webp`, `.ico`, `.woff` and `.woff2`. `Content-Type` is set from the extension.
+- No path segment may start with `.`.
+- Symlinks are never followed.
+- Files from the system temp directory must be owned by the current user.
+- A file is capped at 20 MB.
+- Scripts on a local page run on the virtual origin and can fetch any allowed web-page file in the session's roots (including third-party scripts the page loads). Don't load untrusted scripts in pages you view; keep sensitive `.html`/`.js` files out of the roots (e.g. start the server from a different folder).
+
+The virtual origin is served only to the page that owns it. Requests from another site (for example an internet page that embeds the virtual origin in an `<img>`, an iframe or a fetch) are refused. Every refusal is the same generic 404, and the response contains no path.
 
 ## Commands and environment variables
 
@@ -104,6 +127,7 @@ Environment variables:
 | `BRAVE_BIN` | `brave-browser` found on `PATH` | Path to the Brave executable. |
 | `BRAVE_MCP_ZOOM` | `0.8` | Device scale factor for browser contexts. Valid range `0.5` to `1.0`; an invalid value is an error at launch. See [Zoom](#zoom). |
 | `BRAVE_MCP_SCREENSHOT_DIRS` | unset | Colon-separated list of **absolute** folders that screenshots may be saved into. Empty and relative entries are ignored. If none remain, the default folder is used. |
+| `BRAVE_MCP_VIEW_DIRS` | unset | Colon-separated list of **absolute** folders that local `file://` pages may be served from, in addition to the system temp directory and the project folder. Empty and relative entries are ignored. See [Local web pages](#local-web-pages). |
 | `BRAVE_MCP_SCREENSHOT_LOG` | unset | Set to `1` to enable the opt-in audit trail of screenshots. See [Screenshots and saving](#screenshots-and-saving). |
 
 ## Zoom
@@ -216,6 +240,7 @@ It needs Brave for Linux on your `PATH` (or `BRAVE_BIN`), Xvfb, and network acce
 
 - The daemon handles all browser calls through one queue, so only one browser call runs at a time, across all sessions.
 - Screenshots saved with `brave_save_screenshot`, and the audit trail, are written on the machine that runs the server.
+- Local pages are served only to the server's own navigation and to same-tab links/reloads between local pages. `brave_history` back/forward into a local (`file://`) page from a normal http(s) page, and opening a local page in a new tab (`window.open` or a `target="_blank"` link), are refused — the new tab shows an error/404 page instead of the local content. Use `brave_open` or `brave_navigate` with a `file://` URL to reach a local page.
 
 ## CI and releases
 

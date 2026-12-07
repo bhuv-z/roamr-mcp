@@ -41,6 +41,8 @@ class FakeBrowser:
         self.methods: list[str] = []
         self.sessions: list[str] = []
         self.dirs: list[list[str]] = []
+        self.cwds: list[str | None] = []
+        self.view_dirs_list: list[list[str]] = []
         self.closed = False
         self.active = 0
         self.max_active = 0
@@ -54,12 +56,16 @@ class FakeBrowser:
         *,
         session: str = "default",
         screenshot_dirs: list[str] | None = None,
+        cwd: str | None = None,
+        view_dirs: list[str] | None = None,
     ) -> Any:
         self.active += 1
         self.max_active = max(self.max_active, self.active)
         self.methods.append(method)
         self.sessions.append(session)
         self.dirs.append(list(screenshot_dirs) if screenshot_dirs else [])
+        self.cwds.append(cwd)
+        self.view_dirs_list.append(list(view_dirs) if view_dirs else [])
         self.started.set()
         try:
             if self.sleep:
@@ -203,6 +209,8 @@ async def test_missing_session_field_maps_to_default(runtime: Path) -> None:
             assert await session.request("tabs") == {"method": "tabs"}
             assert browser.sessions == ["default"]
             assert browser.dirs == [[]]
+            assert browser.cwds == [None]
+            assert browser.view_dirs_list == [[]]
         finally:
             await session.close()
     finally:
@@ -215,9 +223,14 @@ async def test_session_and_screenshot_dirs_pass_through(runtime: Path) -> None:
     try:
         session = await Session.connect(headless=False, api_version=2, spawn=False)
         try:
-            assert await session.request("tabs", session="sess-abc", screenshot_dirs=["/a", "/b"]) == {"method": "tabs"}
+            result = await session.request(
+                "tabs", session="sess-abc", screenshot_dirs=["/a", "/b"], cwd="/w", view_dirs=["/v"]
+            )
+            assert result == {"method": "tabs"}
             assert browser.sessions == ["sess-abc"]
             assert browser.dirs == [["/a", "/b"]]
+            assert browser.cwds == ["/w"]
+            assert browser.view_dirs_list == [["/v"]]
         finally:
             await session.close()
     finally:
@@ -468,7 +481,7 @@ import os
 from py_brave_mcp import bridge
 
 class Fake:
-    async def call(self, method, args, *, session=None, screenshot_dirs=None):
+    async def call(self, method, args, *, session=None, screenshot_dirs=None, cwd=None, view_dirs=None):
         return {"pid": os.getpid(), "method": method}
     async def close(self):
         pass

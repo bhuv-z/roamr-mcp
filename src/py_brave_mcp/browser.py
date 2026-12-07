@@ -20,7 +20,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal, Protocol, cast
-from urllib.parse import urlsplit
+from urllib.parse import urlsplit, urlunsplit
 from uuid import uuid4
 from weakref import WeakKeyDictionary
 
@@ -37,6 +37,7 @@ from playwright.async_api import (
     Playwright,
     Request,
     Response,
+    Route,
     async_playwright,
 )
 
@@ -53,12 +54,24 @@ from py_brave_mcp.helpers import (
     valid_key,
     write_screenshot,
 )
+from py_brave_mcp.local_view import (
+    MAX_BODY_BYTES,
+    VIRTUAL_HOST,
+    ViewError,
+    file_url,
+    file_url_to_path,
+    is_virtual_origin,
+    resolve_and_open,
+    view_roots,
+    virtual_path,
+    virtual_url,
+)
 from py_brave_mcp.page_scripts import COLLECT, DESCRIBE, SOURCE
 from py_brave_mcp.settings import Settings, agent_visible, load_settings
 
 _log = logging.getLogger(__name__)
 
-API_VERSION = 2
+API_VERSION = 3
 
 HIDDEN = "This page is not available to agents (blocked by the user or not an http(s) page)."
 CHANGED = "The page changed while it was being read; call brave_tabs and brave_read again."
@@ -101,6 +114,18 @@ def _zoom() -> float:
     if not 0.5 <= value <= 1.0:
         raise BrowserError("BRAVE_MCP_ZOOM must be a number between 0.5 and 1.0.")
     return value
+
+
+def _visit_key(url: str) -> str:
+    """Visited-map key: redacted URL with the fragment stripped."""
+    url = redact_url(url)
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return url
+    if not parts.fragment:
+        return url
+    return urlunsplit((parts.scheme, parts.netloc, parts.path, parts.query, ""))
 
 
 def _session_hash(key: str) -> str:
@@ -149,6 +174,8 @@ class _Session:
     last_used: float = 0.0  # time.monotonic()
     tab_use: dict[Page, float] = field(default_factory=dict)  # Page -> last-used monotonic ts (plain dict)
     visited: dict[str, dict[str, str]] = field(default_factory=dict)  # redacted url -> {"url", "title"}
+    cwd: str | None = None
+    view_dirs: list[str] = field(default_factory=list)
 
 
 class Brave:
@@ -163,6 +190,83 @@ class Brave:
         self._expired: set[str] = set()
         self._zoom: float = 0.8  # set from BRAVE_MCP_ZOOM in _launch (error at launch)
         self._idle_task: asyncio.Task[None] | None = None
+        self._pending_nav: WeakKeyDictionary[Page, str] = WeakKeyDictionary()
+
+    async def _route_local(self, sess: _Session, route: Route) -> None:
+        abs_path = virtual_path(route.request.url)
+        if abs_path is None or not await self._allow_local_request(route.request):
+            await route.fulfill(status=404, body=b"", content_type="text/plain")
+            return
+        try:
+            fd, content_type = resolve_and_open(abs_path, view_roots(sess.cwd, sess.view_dirs))
+        except ViewError:
+            await route.fulfill(status=404, body=b"", content_type="text/plain")
+            return
+        body = bytearray()
+        try:
+            while True:
+                chunk = os.read(fd, 65536)
+                if not chunk:
+                    break
+                body.extend(chunk)
+                if len(body) > MAX_BODY_BYTES:
+                    await route.fulfill(status=404, body=b"", content_type="text/plain")
+                    return
+        finally:
+            os.close(fd)
+        await route.fulfill(status=200, body=bytes(body), content_type=content_type)
+
+    async def _allow_local_request(self, request: Request) -> bool:
+        """Initiator gate: serve only requests the virtual origin itself makes.
+
+        Playwright's route interception does not expose the browser's Sec-Fetch-Site
+        header, so the gate relies on the request's frame origin and on a per-page
+        navigation token that the server sets just before its own page.goto.
+        """
+        is_nav = request.is_navigation_request()
+        try:
+            frame = request.frame
+        except Exception:
+            return False  # request.frame may throw (service workers / early navigations)
+        if frame is None:
+            return False
+        if is_nav:
+            parent = frame.parent_frame
+            if parent is None:
+                # Top-level navigation: file->file links and reloads (the frame is
+                # already on the virtual origin), or the server's own goto (token).
+                if is_virtual_origin(frame.url):
+                    return True
+                try:
+                    page = frame.page
+                except Exception:
+                    return False
+                return self._pending_nav.get(page) == request.url
+            while parent is not None:
+                if not is_virtual_origin(parent.url):
+                    return False  # iframe navigation with a foreign ancestor
+                parent = parent.parent_frame
+            return True
+        return is_virtual_origin(frame.url)  # subresource: requesting frame must be virtual
+
+    async def _goto(self, page: Page, href: str) -> None:
+        self._pending_nav[page] = href
+        try:
+            await page.goto(href, wait_until="domcontentloaded", timeout=15000)
+        finally:
+            self._pending_nav.pop(page, None)
+
+    def _open_target(self, url: str, *, cwd: str | None, view_dirs: list[str]) -> str:
+        """Map a file:// URL to the virtual URL (pre-checking it), else validate http(s)."""
+        path = file_url_to_path(url)
+        if path is None:
+            return self._http_url(url)
+        try:
+            fd, _ = resolve_and_open(path, view_roots(cwd, view_dirs))
+        except ViewError as error:
+            raise BrowserError(str(error)) from None  # VIEW_DENIED: path-free
+        os.close(fd)
+        return virtual_url(path)
 
     async def _launch(self) -> Browser:
         if self.browser is not None:
@@ -250,7 +354,11 @@ class Brave:
 
         def on_framenavigated(frame: Frame) -> None:
             if frame is page.main_frame:
-                self._record_visit(sess, page, redact_url(frame.url))
+                url = frame.url
+                path = virtual_path(url)
+                if path is not None:
+                    url = file_url(path)
+                self._record_visit(sess, page, url)
 
         page.on("console", on_console)
         page.on("pageerror", on_pageerror)
@@ -259,7 +367,7 @@ class Brave:
         page.on("framenavigated", on_framenavigated)
 
     def _record_visit(self, sess: _Session, page: Page, url: str) -> None:
-        url = redact_url(url)
+        url = _visit_key(url)
         sess.visited[url] = {"url": url, "title": ""}
         while len(sess.visited) > _VISITED_CAP:
             del sess.visited[next(iter(sess.visited))]
@@ -330,6 +438,11 @@ class Brave:
             device_scale_factor=self._zoom,
         )
         sess = _Session(context=context, last_used=time.monotonic())
+
+        async def route_local(route: Route) -> None:
+            await self._route_local(sess, route)
+
+        await context.route(f"https://{VIRTUAL_HOST}/**", route_local)
 
         def on_page(page: Page) -> None:
             self._watch(sess, page)
@@ -421,7 +534,7 @@ class Brave:
         max_chars: int = args.get("maxChars", 6000)
         char_offset: int = args.get("charOffset", 0)
         control_offset: int = args.get("controlOffset", 0)
-        max_controls: int = args.get("maxControls", 200)
+        max_controls: int = args.get("maxControls", 50)
         control_filter: str | None = args.get("controlFilter")
         source: bool = args.get("source", False)
         page, frame, settings = await self.frame(sess, tab_id, frame_id)
@@ -803,8 +916,11 @@ class Brave:
         *,
         session: str = "default",
         screenshot_dirs: list[str] | None = None,
+        cwd: str | None = None,
+        view_dirs: list[str] | None = None,
     ) -> Any:
         args = args or {}
+        view_dirs = view_dirs or []
         if method == "status":
             try:
                 settings = load_settings()
@@ -825,13 +941,17 @@ class Brave:
                 "debugTools": debug,
                 "session": _session_hash(session),
                 "tabs": tabs,
+                "viewRoots": [str(root) for root in view_roots(cwd, view_dirs)],
             }
         # navigate/open reject bad or blocked URLs before any session (and launch) is needed.
-        if method in ("navigate", "open") and not agent_visible(
-            self._http_url(args["url"]), load_settings().blocked, None
-        ):
-            raise BrowserError(HIDDEN)
+        href: str | None = None
+        if method in ("navigate", "open"):
+            href = self._open_target(args["url"], cwd=cwd, view_dirs=view_dirs)
+            if not agent_visible(href, load_settings().blocked, None):
+                raise BrowserError(HIDDEN)
         sess = await self._session_context(session)
+        sess.cwd = cwd
+        sess.view_dirs = view_dirs
         if method == "tabs":
             return await self.tabs(sess)
         if method == "read":
@@ -1046,7 +1166,8 @@ class Brave:
             final = write_screenshot(root, parts, filename, data, overwrite=overwrite)
             return {"saved": str(final), "bytes": len(data), "width": image_w, "height": image_h}
         if method in ("navigate", "open"):
-            href = self._http_url(args["url"])
+            if href is None:  # unreachable: computed above for these methods
+                raise BrowserError(HIDDEN)
             settings = load_settings()
             before = set(sess.visited)
             failed: BaseException | None = None
@@ -1056,14 +1177,14 @@ class Brave:
                 first = sess.first_navigation
                 sess.first_navigation = False
                 try:
-                    await page.goto(href, wait_until="domcontentloaded", timeout=15000)
+                    await self._goto(page, href)
                 except TargetClosedError as error:
                     if first:
                         sess.opened.discard(page)
                         page = await sess.context.new_page()
                         sess.opened.add(page)
                         try:
-                            await page.goto(href, wait_until="domcontentloaded", timeout=15000)
+                            await self._goto(page, href)
                         except Exception as retry_error:
                             failed = retry_error
                     else:
@@ -1073,7 +1194,7 @@ class Brave:
             else:
                 page = await self.page(sess, args["tabId"])
                 try:
-                    await page.goto(href, wait_until="domcontentloaded", timeout=15000)
+                    await self._goto(page, href)
                 except Exception as error:
                     failed = error
             if failed is None:
@@ -1136,7 +1257,7 @@ class Brave:
             for entry in entries:
                 if not isinstance(entry, dict):
                     continue
-                url = redact_url(str(entry.get("url") or ""))
+                url = _visit_key(str(entry.get("url") or ""))
                 if url in sess.visited:
                     accepted.append(
                         {

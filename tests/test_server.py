@@ -6,6 +6,7 @@ so no real Brave or daemon runs. The CLI tests set ``BRAVE_MCP_SETTINGS`` and
 """
 
 import json
+import os
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -16,7 +17,15 @@ from mcp.server.mcpserver import Context
 from mcp_types import CallToolResult, ImageContent, TextContent
 
 from py_brave_mcp import admin, bridge
-from py_brave_mcp.server import _FALLBACK_SESSION, _INSTRUCTIONS, _screenshot_dirs, build_server, main, session_key
+from py_brave_mcp.server import (
+    _FALLBACK_SESSION,
+    _INSTRUCTIONS,
+    _screenshot_dirs,
+    _view_dirs,
+    build_server,
+    main,
+    session_key,
+)
 
 _EXPECTED_NAMES = [
     "brave_status",
@@ -60,6 +69,8 @@ class FakeSession:
 
     def __init__(self, result: Any, error: Exception | None) -> None:
         self.requests: list[tuple[str, dict[str, Any]]] = []
+        self.cwds: list[str | None] = []
+        self.view_dirs_list: list[list[str] | None] = []
         self.result = result
         self.error = error
         self.closed = False
@@ -87,8 +98,12 @@ class FakeSession:
         *,
         session: str | None = None,
         screenshot_dirs: list[str] | None = None,
+        cwd: str | None = None,
+        view_dirs: list[str] | None = None,
     ) -> Any:
         self.requests.append((method, args or {}))
+        self.cwds.append(cwd)
+        self.view_dirs_list.append(view_dirs)
         if self.error is not None:
             raise self.error
         return self.result
@@ -181,6 +196,28 @@ def test_screenshot_dirs_filters_empty_and_relative(monkeypatch: pytest.MonkeyPa
     assert _screenshot_dirs() == []
 
 
+def test_view_dirs_filters_empty_and_relative(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("BRAVE_MCP_VIEW_DIRS", "a::b")
+    assert _view_dirs() == []
+    monkeypatch.setenv("BRAVE_MCP_VIEW_DIRS", "/x:")
+    assert _view_dirs() == ["/x"]
+    monkeypatch.setenv("BRAVE_MCP_VIEW_DIRS", "relative:/abs")
+    assert _view_dirs() == ["/abs"]
+    monkeypatch.setenv("BRAVE_MCP_VIEW_DIRS", "")
+    assert _view_dirs() == []
+
+
+async def test_build_server_forwards_cwd_and_view_dirs(
+    fake_session: type[FakeSession], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("BRAVE_MCP_VIEW_DIRS", "/x:")
+    fake_session.results = [{"ok": True}]
+    await build_server(headless=True).call_tool("brave_status", {})
+    assert len(fake_session.created) == 1
+    assert fake_session.created[0].cwds == [os.getcwd()]  # noqa: PTH109
+    assert fake_session.created[0].view_dirs_list == [["/x"]]
+
+
 # --- list_tools ---------------------------------------------------------------
 
 
@@ -208,6 +245,7 @@ async def test_brave_read_schema(fake_session: type[FakeSession]) -> None:
     assert schema["properties"]["maxChars"]["default"] == 6000
     assert schema["properties"]["maxChars"]["minimum"] == 100
     assert schema["properties"]["maxChars"]["maximum"] == 12000
+    assert schema["properties"]["maxControls"]["default"] == 50
     assert "source" in schema["properties"]
     assert schema["properties"]["source"]["type"] == "boolean"
     assert schema["properties"]["source"]["default"] is False
@@ -285,7 +323,7 @@ async def test_call_tool_forwards_and_drops_none(fake_session: type[FakeSession]
     assert session.requests == [
         (
             "read",
-            {"tabId": "t1", "maxChars": 6000, "charOffset": 5, "controlOffset": 0, "maxControls": 200, "source": False},
+            {"tabId": "t1", "maxChars": 6000, "charOffset": 5, "controlOffset": 0, "maxControls": 50, "source": False},
         )
     ]
     assert result.is_error is False

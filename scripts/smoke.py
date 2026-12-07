@@ -24,10 +24,13 @@ import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from typing import Any, cast
+from urllib.parse import quote
 
 from mcp import ClientSession, StdioServerParameters, types
 from mcp.client.stdio import stdio_client
 from mcp.types import RequestParamsMeta
+
+from py_brave_mcp.local_view import virtual_url
 
 REPO = Path(__file__).resolve().parent.parent
 
@@ -162,6 +165,8 @@ def _build_env(tmp: Path) -> dict[str, str]:
     (uploads / "hello.txt").write_text("hello from the smoke test\n", encoding="utf-8")
     (tmp / "home").mkdir()
     (tmp / "screenshots").mkdir()
+    view = tmp / "view"
+    view.mkdir()
     settings = tmp / "settings.json"
     settings.write_text(json.dumps({"blocked": ["wikipedia.org"], "debug": False}), encoding="utf-8")
     return {
@@ -174,7 +179,39 @@ def _build_env(tmp: Path) -> dict[str, str]:
         "BRAVE_MCP_SETTINGS": str(settings),
         "BRAVE_MCP_RUNTIME_DIR": str(runtime),
         "BRAVE_MCP_UPLOAD_DIR": str(uploads),
+        "BRAVE_MCP_VIEW_DIRS": str(view),
     }
+
+
+def _has_root(roots: object, view: Path) -> bool:
+    """True if ``view`` (compared by real path) is among the reported view roots."""
+    if not isinstance(roots, list):
+        return False
+    return view.resolve() in [Path(str(r)).resolve() for r in roots]
+
+
+def _write_view_fixtures(view: Path) -> None:
+    """Write the local-view fixtures: a two-page site plus refusal cases."""
+    (view / "page1.html").write_text(
+        '<html><body>PAGE ONE <a href="page2.html">next</a></body></html>', encoding="utf-8"
+    )
+    (view / "page2.html").write_text(
+        '<html><head><link rel="stylesheet" href="style.css"></head><body>PAGE TWO'
+        '<div id="out"></div><script src="script.js"></script></body></html>',
+        encoding="utf-8",
+    )
+    (view / "style.css").write_text("body { background-color: rgb(1, 2, 3); }", encoding="utf-8")
+    (view / "script.js").write_text(
+        'document.getElementById("out").textContent = "SCRIPT_OK"; window.__js = "ok";',
+        encoding="utf-8",
+    )
+    (view / "secret.env").write_text("SECRET=1", encoding="utf-8")
+    (view / "data.json").write_text("{}", encoding="utf-8")
+    (view / ".hidden").mkdir(parents=True)
+    (view / ".hidden" / "x.html").write_text("<html><body>HIDDEN</body></html>", encoding="utf-8")
+    outside = view.parent / "escape.html"
+    outside.write_text("<html><body>ESCAPE</body></html>", encoding="utf-8")
+    (view / "link.html").symlink_to(outside)
 
 
 def _start_http_server() -> tuple[HTTPServer, str]:
@@ -494,6 +531,132 @@ async def _run_checks(env: dict[str, str], http_url: str, checker: Checker, tmp:
                 )
         checker.check("brave_read source:true returns live DOM, strips hidden value", src_ok)
 
+        # (k3) local page viewing through the virtual origin
+        view = tmp / "view"
+        view_status = _json(await session.call_tool("brave_status", {}))
+        roots = view_status.get("viewRoots")
+        roots_ok = _has_root(roots, view)
+        checker.check("brave_status reports the view root", roots_ok, f"viewRoots={roots}")
+
+        page1_url = "file://" + quote(str(view / "page1.html"), safe="/")
+        page2_url = "file://" + quote(str(view / "page2.html"), safe="/")
+        view_open = await session.call_tool("brave_open", {"url": page1_url})
+        view_tab = _tab_id(view_open)
+        text1 = ""
+        for _ in range(READ_ATTEMPTS):
+            if not view_tab:
+                break
+            read1 = await session.call_tool("brave_read", {"tabId": view_tab})
+            if not read1.is_error:
+                value1 = _json(read1).get("text")
+                text1 = value1 if isinstance(value1, str) else ""
+                if "PAGE ONE" in text1:
+                    break
+            await asyncio.sleep(READ_RETRY_SECONDS)
+        checker.check("file:// open shows page one", "PAGE ONE" in text1, f"text={text1!r}")
+
+        view_nav = await session.call_tool("brave_navigate", {"tabId": view_tab, "url": page2_url})
+        text2 = ""
+        for _ in range(READ_ATTEMPTS):
+            if view_nav.is_error:
+                break
+            read2 = await session.call_tool("brave_read", {"tabId": view_tab})
+            if not read2.is_error:
+                value = _json(read2).get("text")
+                text2 = value if isinstance(value, str) else ""
+                if "PAGE TWO" in text2 and "SCRIPT_OK" in text2:
+                    break
+            await asyncio.sleep(READ_RETRY_SECONDS)
+        checker.check(
+            "file:// navigate shows page two with script subresource",
+            "PAGE TWO" in text2 and "SCRIPT_OK" in text2,
+            f"text={text2!r}",
+        )
+
+        rc, _ = await _run_cli(env, "debug", "on")
+        checker.check("debug on (local view)", rc == 0, f"rc={rc}")
+        bg = await session.call_tool(
+            "brave_eval", {"tabId": view_tab, "expression": "getComputedStyle(document.body).backgroundColor"}
+        )
+        checker.check(
+            "style.css subresource loaded",
+            not bg.is_error and json.loads(_json(bg).get("result", "null")) == "rgb(1, 2, 3)",
+            _text(bg),
+        )
+        js = await session.call_tool("brave_eval", {"tabId": view_tab, "expression": "window.__js"})
+        checker.check(
+            "script.js subresource ran",
+            not js.is_error and json.loads(_json(js).get("result", "null")) == "ok",
+            _text(js),
+        )
+
+        refusal_urls = [
+            "file://" + quote(str(view / rel), safe="/")
+            for rel in ("secret.env", "data.json", ".hidden/x.html", "link.html")
+        ] + ["file:///etc/passwd"]
+        for refusal_url in refusal_urls:
+            refused_res = await session.call_tool("brave_open", {"url": refusal_url})
+            message = _text(refused_res)
+            leaked = any(part in message for part in ("secret.env", "data.json", ".hidden", "link.html", "passwd"))
+            checker.check(
+                f"local view refused: {refusal_url.rsplit('/', 1)[-1]}",
+                refused_res.is_error is True and message == "File not available for viewing." and not leaked,
+                message,
+            )
+
+        probe_open = await session.call_tool("brave_open", {"url": http_url + "probe"})
+        probe_ok = False
+        probe_value: Any = ""
+        if not probe_open.is_error:
+            for _ in range(READ_ATTEMPTS):
+                probe_res = await session.call_tool(
+                    "brave_eval", {"tabId": _tab_id(probe_open), "expression": "window.__probe"}
+                )
+                probe_value = json.loads(_json(probe_res).get("result", "null")) if not probe_res.is_error else None
+                if probe_value in ("error", "loaded"):
+                    break
+                await asyncio.sleep(READ_RETRY_SECONDS)
+            probe_ok = probe_value == "error"
+        checker.check("internet-origin page cannot load the virtual origin", probe_ok, f"probe={probe_value!r}")
+
+        popup_url = virtual_url(str(view / "page1.html"))
+        popup_detail = "no probe tab"
+        popup_ok = False
+        probe_tab = _tab_id(probe_open)
+        if probe_tab:
+            popup_expr = (
+                f"(() => {{ window.__popup = window.open({json.dumps(popup_url)}); "
+                "return window.__popup === null ? 'null' : 'nonnull'; })()"
+            )
+            opened = await session.call_tool("brave_eval", {"tabId": probe_tab, "expression": popup_expr})
+            if opened.is_error or json.loads(_json(opened).get("result", "null")) != "nonnull":
+                popup_detail = f"window.open failed: {_text(opened)}"
+            else:
+                leaked = False
+                for _ in range(READ_ATTEMPTS):
+                    tabs_res = await session.call_tool("brave_tabs", {})
+                    tabs_list = json.loads(_text(tabs_res)) if not tabs_res.is_error else []
+                    for tab in tabs_list if isinstance(tabs_list, list) else []:
+                        if isinstance(tab, dict) and tab.get("url") == popup_url:
+                            leaked = True
+                            break
+                    if leaked:
+                        break
+                    await asyncio.sleep(READ_RETRY_SECONDS)
+                popup_ok = not leaked
+                popup_detail = f"popup_url_visible={leaked}"
+            await session.call_tool(
+                "brave_eval",
+                {
+                    "tabId": probe_tab,
+                    "expression": "(() => { if (window.__popup) { window.__popup.close(); } return 'closed'; })()",
+                },
+            )
+        checker.check("window.open popup gets no local content", popup_ok, popup_detail)
+
+        rc, _ = await _run_cli(env, "debug", "off")
+        checker.check("debug off (local view)", rc == 0, f"rc={rc}")
+
         # (l) trace accepts visited / rejects unvisited
         trace_open = await session.call_tool("brave_open", {"url": http_url + "a"})
         trace_tab = _tab_id(trace_open)
@@ -754,6 +917,12 @@ async def main() -> None:
     daemon_pid: int | None = None
     try:
         env = _build_env(tmp)
+        _write_view_fixtures(tmp / "view")
+        _ROUTES["/probe"] = (
+            '<html><body><img id="probe" src="'
+            + virtual_url(str(tmp / "view" / "page1.html"))
+            + '" onload="window.__probe=\'loaded\'" onerror="window.__probe=\'error\'"></body></html>'
+        ).encode()
         server, http_url = _start_http_server()
 
         daemon_pid, desc = await _run_checks(env, http_url, checker, tmp)

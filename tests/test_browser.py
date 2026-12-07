@@ -14,6 +14,7 @@ import time
 from datetime import UTC, datetime
 from types import SimpleNamespace
 from typing import Any
+from urllib.parse import quote
 
 import pytest
 
@@ -26,9 +27,12 @@ from py_brave_mcp.browser import (
     _point_factor,
     _Session,
     _session_hash,
+    _visit_key,
     _zoom,
 )
+from py_brave_mcp.local_view import VIEW_DENIED, VIRTUAL_ORIGIN, file_url, virtual_url
 from py_brave_mcp.page_scripts import COLLECT, CONTROLS, SOURCE
+from py_brave_mcp.settings import agent_visible
 
 
 def _stub_page_sess(result: Any) -> Any:
@@ -235,6 +239,8 @@ async def test_status_does_not_launch_and_reports_mode(monkeypatch: pytest.Monke
     assert "session" in result
     assert "tabs" in result
     assert result["tabs"] == 0
+    assert "viewRoots" in result
+    assert isinstance(result["viewRoots"], list)
 
 
 # --- open / navigate URL rejection without launching -------------------------
@@ -765,3 +771,329 @@ def test_audit_screenshot_failure_is_swallowed(monkeypatch: pytest.MonkeyPatch, 
     monkeypatch.setattr("py_brave_mcp.browser.write_screenshot", boom)
     page: Any = _AuditPage()
     brave._audit_screenshot("sess-key", page, b"x")
+
+
+# --- local view: initiator gate, route handler, file:// open ------------------
+
+_VIRTUAL_PAGE = virtual_url("/tmp/x.html")  # noqa: S108 - string literal only, never opened
+
+
+class FakeFrame:
+    def __init__(self, url: str, parent_frame: "FakeFrame | None" = None, page: FakePage | None = None) -> None:
+        self.url = url
+        self.parent_frame = parent_frame
+        self.page = page if page is not None else FakePage()
+
+
+class FakeRequest:
+    def __init__(
+        self,
+        *,
+        url: str = _VIRTUAL_PAGE,
+        nav: bool = False,
+        frame: Any = None,
+        frame_raises: bool = False,
+    ) -> None:
+        self.url = url
+        self._nav = nav
+        self._frame = frame
+        self._frame_raises = frame_raises
+
+    def is_navigation_request(self) -> bool:
+        return self._nav
+
+    @property
+    def frame(self) -> Any:
+        if self._frame_raises:
+            raise RuntimeError("no frame")
+        return self._frame
+
+
+_INTERNET = FakeFrame("https://evil.example/")
+_VIRTUAL_FRAME = FakeFrame(_VIRTUAL_PAGE)
+
+
+def _token_case(url: str, token_url: str) -> tuple[FakeRequest, tuple[FakePage, str]]:
+    page = FakePage()
+    frame = FakeFrame("about:blank", page=page)
+    return FakeRequest(url=url, nav=True, frame=frame), (page, token_url)
+
+
+def _gate(brave: Brave, request_: FakeRequest, *, token: tuple[FakePage, str] | None = None) -> Any:
+    if token is not None:
+        brave._pending_nav[token[0]] = token[1]  # type: ignore[index]
+    return brave._allow_local_request(request_)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize(
+    ("request_", "token"),
+    [
+        (FakeRequest(nav=True, frame=FakeFrame("about:blank")), None),
+        (FakeRequest(nav=True, frame=FakeFrame("https://evil.example/")), None),
+        (FakeRequest(nav=True, frame=None), None),
+        (FakeRequest(nav=True, frame_raises=True), None),
+        (FakeRequest(nav=False, frame=FakeFrame("https://evil.example/")), None),
+        (FakeRequest(nav=True, frame=FakeFrame("about:blank", parent_frame=FakeFrame("https://evil.example/"))), None),
+        _token_case(_VIRTUAL_PAGE, virtual_url("/tmp/a.html")),  # noqa: S108 - string literal only
+    ],
+)
+async def test_allow_local_request_refuses(request_: FakeRequest, token: tuple[FakePage, str] | None) -> None:
+    assert await _gate(Brave(headless=True), request_, token=token) is False
+
+
+@pytest.mark.parametrize(
+    ("request_", "token"),
+    [
+        _token_case(_VIRTUAL_PAGE, _VIRTUAL_PAGE),
+        (FakeRequest(url=_VIRTUAL_PAGE, nav=True, frame=FakeFrame(_VIRTUAL_PAGE)), None),
+        (FakeRequest(url=_VIRTUAL_PAGE, nav=False, frame=FakeFrame(_VIRTUAL_PAGE)), None),
+        (
+            FakeRequest(
+                url=_VIRTUAL_PAGE, nav=True, frame=FakeFrame("about:blank", parent_frame=FakeFrame(_VIRTUAL_PAGE))
+            ),
+            None,
+        ),
+    ],
+)
+async def test_allow_local_request_allows(request_: FakeRequest, token: tuple[FakePage, str] | None) -> None:
+    assert await _gate(Brave(headless=True), request_, token=token) is True
+
+
+class _FakeGotoPage:
+    def __init__(self, *, fail: bool) -> None:
+        self._fail = fail
+        self.calls = 0
+
+    async def goto(self, *args: Any, **kwargs: Any) -> None:
+        self.calls += 1
+        if self._fail:
+            raise RuntimeError("boom")
+
+
+async def test_goto_clears_token_on_success() -> None:
+    brave = Brave(headless=True)
+    page = _FakeGotoPage(fail=False)
+    await brave._goto(page, "https://x")  # type: ignore[arg-type]
+    assert page not in brave._pending_nav  # type: ignore[comparison-overlap]
+    assert page.calls == 1
+
+
+async def test_goto_clears_token_on_raise() -> None:
+    brave = Brave(headless=True)
+    page = _FakeGotoPage(fail=True)
+    with pytest.raises(RuntimeError):
+        await brave._goto(page, "https://x")  # type: ignore[arg-type]
+    assert page not in brave._pending_nav  # type: ignore[comparison-overlap]
+
+
+class FakeRoute:
+    def __init__(self, url: str) -> None:
+        self.request = SimpleNamespace(url=url)
+        self.fulfilled: list[dict[str, Any]] = []
+
+    async def fulfill(self, **kwargs: Any) -> None:
+        self.fulfilled.append(kwargs)
+
+
+def _local_brave(monkeypatch: pytest.MonkeyPatch, root: Any, *, allow: bool = True) -> Brave:
+    brave = Brave(headless=True)
+    monkeypatch.setattr("py_brave_mcp.browser.view_roots", lambda cwd=None, view_dirs=None: [root.resolve()])
+
+    async def gate(_request: Any) -> bool:
+        return allow
+
+    monkeypatch.setattr(brave, "_allow_local_request", gate)
+    return brave
+
+
+def _open_brave(monkeypatch: pytest.MonkeyPatch, root: Any) -> Brave:
+    brave = Brave(headless=True)
+    monkeypatch.setattr("py_brave_mcp.browser.view_roots", lambda cwd=None, view_dirs=None: [root.resolve()])
+    return brave
+
+
+def _assert_404(route: FakeRoute) -> None:
+    assert route.fulfilled == [{"status": 404, "body": b"", "content_type": "text/plain"}]
+
+
+async def test_route_local_refuses_non_virtual_origin(monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> None:
+    brave = _local_brave(monkeypatch, tmp_path)
+    route = FakeRoute("https://example.com/a.html")
+    await brave._route_local(_fake_session(), route)  # type: ignore[arg-type]
+    _assert_404(route)
+
+
+async def test_route_local_gate_refusal(monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> None:
+    (tmp_path / "a.html").write_bytes(b"<p>x</p>")
+    brave = _local_brave(monkeypatch, tmp_path, allow=False)
+    route = FakeRoute(virtual_url(str(tmp_path.resolve() / "a.html")))
+    await brave._route_local(_fake_session(), route)  # type: ignore[arg-type]
+    _assert_404(route)
+
+
+async def test_route_local_refuses_wrong_extension(monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> None:
+    (tmp_path / "secret.env").write_bytes(b"KEY=1")
+    brave = _local_brave(monkeypatch, tmp_path)
+    route = FakeRoute(virtual_url(str(tmp_path.resolve() / "secret.env")))
+    await brave._route_local(_fake_session(), route)  # type: ignore[arg-type]
+    _assert_404(route)
+
+
+async def test_route_local_refuses_outside_roots(monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> None:
+    root = tmp_path / "root"
+    root.mkdir()
+    (tmp_path / "out.html").write_bytes(b"x")
+    brave = _local_brave(monkeypatch, root)
+    route = FakeRoute(virtual_url(str(tmp_path.resolve() / "out.html")))
+    await brave._route_local(_fake_session(), route)  # type: ignore[arg-type]
+    _assert_404(route)
+
+
+async def test_route_local_serves_html(monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> None:
+    (tmp_path / "a.html").write_bytes(b"<p>hi</p>")
+    brave = _local_brave(monkeypatch, tmp_path)
+    route = FakeRoute(virtual_url(str(tmp_path.resolve() / "a.html")))
+    await brave._route_local(_fake_session(), route)  # type: ignore[arg-type]
+    assert route.fulfilled == [{"status": 200, "body": b"<p>hi</p>", "content_type": "text/html"}]
+
+
+async def test_route_local_oversize_body_is_404(monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> None:
+    (tmp_path / "a.html").write_bytes(b"x" * 200_000)
+    monkeypatch.setattr("py_brave_mcp.browser.MAX_BODY_BYTES", 100_000)
+    brave = _local_brave(monkeypatch, tmp_path)
+    route = FakeRoute(virtual_url(str(tmp_path.resolve() / "a.html")))
+    await brave._route_local(_fake_session(), route)  # type: ignore[arg-type]
+    _assert_404(route)
+
+
+def test_open_target_maps_file_url_and_http(monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> None:
+    brave = _open_brave(monkeypatch, tmp_path)
+    page = str(tmp_path.resolve() / "p.html")
+    (tmp_path / "p.html").write_bytes(b"x")
+    assert brave._open_target("file://" + quote(page, safe="/"), cwd=None, view_dirs=[]) == virtual_url(page)
+    assert brave._open_target("https://example.com/", cwd=None, view_dirs=[]) == "https://example.com/"
+
+
+def test_open_target_refusals_are_path_free(monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> None:
+    brave = _open_brave(monkeypatch, tmp_path)
+    env = str(tmp_path.resolve() / ".env")
+    (tmp_path / ".env").write_bytes(b"K=1")
+    for target in ("/etc/passwd", env, str(tmp_path.resolve() / "missing.html")):
+        with pytest.raises(BrowserError) as exc:
+            brave._open_target(file_url(target), cwd=None, view_dirs=[])
+        assert str(exc.value) == VIEW_DENIED
+        assert target not in str(exc.value)
+
+
+def test_open_target_roots_are_per_session(monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> None:
+    monkeypatch.setattr("py_brave_mcp.local_view.TEMP_ROOT", tmp_path / "temp")
+    dir_a = tmp_path / "a"
+    dir_a.mkdir()
+    dir_b = tmp_path / "b"
+    dir_b.mkdir()
+    (dir_a / "p.html").write_bytes(b"x")
+    url = file_url(str(dir_a / "p.html"))
+    brave = Brave(headless=True)
+    assert brave._open_target(url, cwd=str(dir_a), view_dirs=[]) == virtual_url(str(dir_a / "p.html"))
+    with pytest.raises(BrowserError) as exc:
+        brave._open_target(url, cwd=str(dir_b), view_dirs=[])
+    assert str(exc.value) == VIEW_DENIED
+
+
+async def test_route_local_roots_are_per_session(monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> None:
+    monkeypatch.setattr("py_brave_mcp.local_view.TEMP_ROOT", tmp_path / "temp")
+
+    async def gate(_request: Any) -> bool:
+        return True
+
+    brave = Brave(headless=True)
+    monkeypatch.setattr(brave, "_allow_local_request", gate)
+    dir_a = tmp_path / "a"
+    dir_a.mkdir()
+    dir_b = tmp_path / "b"
+    dir_b.mkdir()
+    (dir_a / "p.html").write_bytes(b"<p>hi</p>")
+    url = virtual_url(str(dir_a / "p.html"))
+    route_a = FakeRoute(url)
+    await brave._route_local(_fake_session(cwd=str(dir_a)), route_a)  # type: ignore[arg-type]
+    assert route_a.fulfilled == [{"status": 200, "body": b"<p>hi</p>", "content_type": "text/html"}]
+    route_b = FakeRoute(url)
+    await brave._route_local(_fake_session(cwd=str(dir_b)), route_b)  # type: ignore[arg-type]
+    _assert_404(route_b)
+
+
+async def test_request_updates_only_its_own_session(monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> None:
+    _settings(monkeypatch, tmp_path, "{}")
+    brave = Brave(headless=True)
+    sess_a = _fake_session()
+    sess_b = _fake_session()
+    brave.contexts["A"] = sess_a
+    brave.contexts["B"] = sess_b
+
+    async def fake_tabs(sess: Any) -> list[Any]:
+        return []
+
+    monkeypatch.setattr(brave, "tabs", fake_tabs)
+    await brave.call("tabs", {}, session="A", cwd="/dir/a", view_dirs=["/va"])
+    await brave.call("tabs", {}, session="B", cwd="/dir/b", view_dirs=["/vb"])
+    assert sess_a.cwd == "/dir/a" and sess_a.view_dirs == ["/va"]
+    assert sess_b.cwd == "/dir/b" and sess_b.view_dirs == ["/vb"]
+
+
+async def test_open_file_url_refused_without_launching(monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> None:
+    _settings(monkeypatch, tmp_path, "{}")
+    brave = _open_brave(monkeypatch, tmp_path)
+    (tmp_path / "x.env").write_bytes(b"K=1")
+    with pytest.raises(BrowserError, match=VIEW_DENIED):
+        await brave.call("open", {"url": file_url(str(tmp_path.resolve() / "x.env"))})
+    assert brave.launches == 0
+
+
+# --- visited key / file:// form -----------------------------------------------
+
+
+def test_visit_key_strips_fragment_and_redacts() -> None:
+    assert _visit_key("https://x/p#a") == _visit_key("https://x/p#b") == "https://x/p"
+    assert _visit_key("https://x/p?token=s#frag") == "https://x/p?token=REDACTED"
+    assert _visit_key("file:///tmp/a.html") == "file:///tmp/a.html"
+
+
+async def test_record_visit_ignores_fragment() -> None:
+    brave = Brave(headless=True)
+    sess = _fake_session()
+    page: Any = _FakeTab("https://x", "t")
+    brave._record_visit(sess, page, "https://x/p#a")
+    brave._record_visit(sess, page, "https://x/p#b")
+    await asyncio.sleep(0)
+    assert len(sess.visited) == 1
+    assert "https://x/p" in sess.visited
+
+
+async def test_watch_records_file_form_for_virtual_origin() -> None:
+    brave = Brave(headless=True)
+    sess = _fake_session()
+    handlers: dict[str, Any] = {}
+    main = FakeFrame(virtual_url("/tmp/x.html"))  # noqa: S108 - string literal only
+
+    class WatchedPage:
+        main_frame = main
+
+        def on(self, event: str, handler: Any) -> None:
+            handlers[event] = handler
+
+        def is_closed(self) -> bool:
+            return False
+
+        async def title(self) -> str:
+            return "t"
+
+    page: Any = WatchedPage()
+    brave._watch(sess, page)
+    handlers["framenavigated"](main)
+    await asyncio.sleep(0)
+    assert "file:///tmp/x.html" in sess.visited
+    assert not any(k.startswith(VIRTUAL_ORIGIN) for k in sess.visited)
+
+
+def test_virtual_origin_is_agent_visible() -> None:
+    assert agent_visible(virtual_url("/tmp/x.html"), [], None) is True  # noqa: S108

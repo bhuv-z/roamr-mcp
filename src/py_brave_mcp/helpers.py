@@ -143,9 +143,9 @@ _SECRET_PARAM = re.compile(r"token|key|secret|auth|session|sig|pass|code|jwt|cre
 
 
 def redact_url(raw: str) -> str:
-    """Drop user/password, blacken secret-looking query values and the fragment.
+    """Drop user/password, blacken secret-looking query values and secret-looking fragment pairs.
 
-    Non-secret parameters keep their order; unparsable input is returned truncated.
+    Non-secret parameters keep their order; ordinary fragments stay verbatim; unparsable input is returned truncated.
     """
     try:
         parts = urlsplit(raw)
@@ -159,7 +159,16 @@ def redact_url(raw: str) -> str:
         (name, "REDACTED" if _SECRET_PARAM.search(name) else value)
         for name, value in parse_qsl(parts.query, keep_blank_values=True)
     ]
-    fragment = "REDACTED" if parts.fragment else ""
+    if not parts.fragment:
+        fragment = ""
+    elif "=" in parts.fragment:
+        frag_pairs = [
+            (name, "REDACTED" if _SECRET_PARAM.search(name) else value)
+            for name, value in parse_qsl(parts.fragment, keep_blank_values=True)
+        ]
+        fragment = urlencode(frag_pairs)
+    else:
+        fragment = parts.fragment  # ordinary fragment like "#api": no key=value, keep verbatim
     return urlunsplit((parts.scheme, netloc, parts.path, urlencode(pairs), fragment))
 
 

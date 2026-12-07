@@ -39,7 +39,7 @@ The repository has no branch protection (GitHub Free, private repository). **The
 
 ## 4. Tests
 
-- Unit tests (231 tests) use mocks. They **never start a real browser**.
+- Unit tests (294 tests) use mocks. They **never start a real browser**.
 - CI does **not** run a browser, so it cannot prove that the browser behaviour works.
 - Real-browser checks are done locally, against an installed Brave. `scripts/smoke.py` drives a real Brave and verifies all 19 `brave_*` tools; run `uv run python scripts/smoke.py` for a local end-to-end check. It needs Brave, Xvfb and network access to `search.brave.com` (see the README [Development](README.md#development) section).
 
