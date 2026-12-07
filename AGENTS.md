@@ -85,7 +85,7 @@ ROLES
 - Builders: implement exactly what the contract says.
   - Qwen4 (local, slow): any well-specified edit, single- or multi-file, that has clear acceptance checks and whose files in scope total under ~1,500 lines. Not for tasks that need design judgment. One task at a time.
   - Deepseek V4 Flash (fast): mechanical edits of any length (renames, boilerplate, bulk test writing) with clear acceptance checks, when speed matters or the task exceeds Qwen's size limit.
-  - Deepseek V4 Pro or Sonnet 5.5 (separate subagent, never the Coordinator itself): tasks that need design judgment, subtle bugs, test design, and tasks escalated after failing on Qwen or Flash. Prefer Deepseek V4 Pro; use Sonnet if Pro has failed the step.
+  - Sonnet 5.5: tasks that need design judgment, subtle bugs, test design, and tasks escalated after failing on Qwen or Flash.
 - Runners: run tests, linters and semgrep, and report results. Never edit files.
   - Qwen4 by default; Deepseek V4 Flash when speed matters; Sonnet 5.5 when the test setup is hard to get running.
 - Scribe: Haiku 5.5. Lookups, code search and README updates. Never writes code, tests or config.
@@ -102,7 +102,7 @@ WORKFLOW
    b. A Builder implements it.
    c. A Runner runs the acceptance checks.
    d. The Coordinator verifies: reads the diff, reads the Runner's raw output, and confirms every point in the contract.
-   e. If a step fails verification twice, give it to the next Builder up (Qwen / Flash → Deepseek V4 Pro → Sonnet). If Sonnet also fails, stop and ask the Lead.
+   e. If a step fails verification twice, give it to the next Builder up (Qwen / Flash → Sonnet). If Sonnet also fails, stop and ask the Lead.
    f. If a step requires changing the plan, stop and ask the Lead.
 3. Final review: the Coordinator sends the Lead a review packet: the plan, the final diff, Runner outputs, semgrep results, the README diff, and any deviations from the plan with reasons.
    The Lead approves or returns specific findings. The Coordinator fixes them using step 2; the Lead re-reviews only what changed.
@@ -159,3 +159,15 @@ Security applies to every task and overrides all other rules here, including del
 - Refactor: check impact with codebase-memory, edit with serena, run tests, then semgrep.
 - Using a library: check context7 instead of relying on memory.
 - If a needed server is unavailable or disabled, say so. Never silently skip a step, especially the security scan.
+
+
+## Web access
+
+All routes are allowed: websearch, webfetch, curl/shell, and the brave MCP servers. Pick the one that fits the task:
+- Plain search or static pages/APIs: websearch, webfetch or curl are fine.
+- Pages that need JavaScript, clicks, pagination/"load more", forms, logins, screenshots, or that block plain fetching: use the brave MCP.
+- If the user asks to open, show or watch a browser: use **brave-visible** (a Brave window). Otherwise use **brave-headless**.
+
+Brave MCP tips: there is no search tool. To search, open `https://search.brave.com/search?q=<query>` with brave_open, then brave_read (use controlFilter to find result links). Close tabs when done.
+
+Sources: end every answer that used the web with a `Sources:` line listing every URL the answer relies on, whichever route fetched it.

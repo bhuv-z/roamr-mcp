@@ -22,3 +22,6 @@ reports/
 
 # Local OpenCode config (machine-specific model/provider settings)
 .opencode/opencode.jsonc
+
+# Exported agent session traces (local analysis only)
+session-traces/
