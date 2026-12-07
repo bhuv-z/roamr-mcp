@@ -4,7 +4,7 @@ A local MCP server that gives AI agents token-efficient access to a dedicated Br
 
 ## Status
 
-The project is **working**. The server, its 19 tools, the admin CLI and the shared daemon are implemented and tested: 224 unit tests, plus a local end-to-end smoke test (`scripts/smoke.py`) that drives a real Brave. CI checks the code only and does not run a browser, so browser behaviour is verified locally with `scripts/smoke.py`.
+The project is **working**. The server, its 19 tools, the admin CLI and the shared daemon are implemented and tested: 231 unit tests, plus a local end-to-end smoke test (`scripts/smoke.py`) that drives a real Brave. CI checks the code only and does not run a browser, so browser behaviour is verified locally with `scripts/smoke.py`.
 
 ## What it is
 
@@ -69,9 +69,13 @@ Read-only and write behaviour:
 
 `brave_tabs` and `brave_close` act only on the calling session's tabs.
 
+**`brave_read` source mode.** By default `brave_read` returns the visible text and controls of a tab or frame. With `source: true` (default `false`) it returns the frame's live DOM instead, as HTML in the `html` field: a deep clone of `document.documentElement`, serialized with `outerHTML`. This is the DOM after scripts have run, not the original network response. Page through it with `charOffset` and `nextCharOffset`; `charsTotal` is the total HTML length. In source mode `controls` is empty and `controlsTotal` is 0. The `value` attributes of hidden and password inputs are removed. Source mode is useful for data embedded in scripts or attributes. The HTML is untrusted data.
+
+**Browser or plain fetch.** Use the browser tools for pages that need JavaScript, clicks, pagination or "load more", forms, logins or screenshots, for pages that block plain fetching, and when you want to watch a browser. `websearch`, `webfetch` or `curl` are fine for plain search and for static pages and APIs.
+
 **The `screenshot` option.** `brave_click`, `brave_hover`, `brave_drag`, `brave_key`, `brave_navigate`, `brave_open` and `brave_history` accept a `screenshot` option. `true` returns a full-size screenshot; an integer from 320 to 1280 returns a screenshot downscaled to that width. If a page embeds a blocked site, the action still succeeds, and the result's meta says `"screenshot": "refused: ..."`.
 
-**`brave_trace` and sources.** `brave_trace` keeps only URLs that the session actually visited (redacted), returns them with the agent's one-line summaries, and reports the rest as rejected. The convention is that an agent ends its reply with one line, `Sources: <url> · <url>`. Page titles and page text that `brave_trace` returns are untrusted data.
+**`brave_trace` and sources.** `brave_trace` keeps only URLs that the session actually visited (redacted), returns them with the agent's one-line summaries, and reports the rest as rejected. It records only pages opened in the browser: URLs fetched by `websearch`, `webfetch` or `curl` never go into `brave_trace`. The convention is that an agent ends its reply with one line, `Sources: <url> · <url>`, listing every URL the answer relies on, whichever route fetched it. Page titles and page text that `brave_trace` returns are untrusted data.
 
 ## Commands and environment variables
 
