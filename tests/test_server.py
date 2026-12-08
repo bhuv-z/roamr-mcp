@@ -308,7 +308,11 @@ def test_server_instructions_mention_all_tools_and_phrases() -> None:
         assert name in _INSTRUCTIONS
     assert "https://search.brave.com/search?q=" in _INSTRUCTIONS
     assert "Sources: <url> · <url>" in _INSTRUCTIONS
-    assert "one at a time" in _INSTRUCTIONS
+    assert "spaces out search-page loads" in _INSTRUCTIONS
+    assert "cooling down" in _INSTRUCTIONS
+    assert "botCheck" in _INSTRUCTIONS
+    assert "sourcesLine" in _INSTRUCTIONS
+    assert "Search engines in order: Brave" in _INSTRUCTIONS
     assert "is a lead, not a source" in _INSTRUCTIONS
     assert "never vendor names" in _INSTRUCTIONS
 
@@ -320,6 +324,8 @@ async def test_brave_open_description_mentions_search(fake_session: type[FakeSes
     assert description is not None
     assert "https://search.brave.com/search?q=" in description
     assert "controlFilter" in description
+    assert "spaced out" in description
+    assert "cooling down" in description
 
 
 async def test_brave_trace_description_mentions_sources_rule(fake_session: type[FakeSession]) -> None:
@@ -329,6 +335,7 @@ async def test_brave_trace_description_mentions_sources_rule(fake_session: type[
     assert description is not None
     assert "websearch, webfetch or curl never" in description
     assert "whichever route fetched it" in description
+    assert "sourcesLine" in description
     assert "Sources: <url> · <url>" in description
 
 

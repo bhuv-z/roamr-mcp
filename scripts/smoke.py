@@ -33,6 +33,7 @@ from mcp.client.stdio import stdio_client
 from mcp.types import RequestParamsMeta
 
 from py_brave_mcp.local_view import virtual_url
+from py_brave_mcp.search_engines import SEARCH_NOTE
 
 REPO = Path(__file__).resolve().parent.parent
 
@@ -549,6 +550,30 @@ async def _run_checks(env: dict[str, str], http_url: str, checker: Checker, tmp:
             chars_ok and captcha_ok,
             f"charsTotal={read_data.get('charsTotal')}",
         )
+
+        note_ok = read_data.get("note") == SEARCH_NOTE
+        botcheck_ok = read_data.get("botCheck") is not True
+        checker.check(
+            "brave search read has note and no botCheck",
+            note_ok and botcheck_ok,
+            f"note={read_data.get('note')!r} botCheck={read_data.get('botCheck')!r}",
+        )
+
+        throttle_start = time.monotonic()
+        throttle_tabs: list[str] = []
+        for i in range(3):
+            opened = await session.call_tool("brave_open", {"url": f"https://search.brave.com/search?q=throttle{i}"})
+            throttle_tabs.append(_tab_id(opened))
+        throttle_elapsed = time.monotonic() - throttle_start
+        throttle_ok = all(tab for tab in throttle_tabs) and throttle_elapsed >= 3.0
+        checker.check(
+            "three rapid Brave opens throttled",
+            throttle_ok,
+            f"elapsed={throttle_elapsed:.1f}s tabs={throttle_tabs}",
+        )
+        for tab in throttle_tabs:
+            if tab:
+                await session.call_tool("brave_close", {"tabId": tab})
 
         filter_res = await session.call_tool("brave_read", {"tabId": search_tab, "controlFilter": CONTROL_FILTER_TERM})
         filter_ok = False

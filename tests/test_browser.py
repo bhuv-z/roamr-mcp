@@ -13,7 +13,7 @@ import shutil
 import time
 from datetime import UTC, datetime
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, cast
 from urllib.parse import quote
 
 import pytest
@@ -30,6 +30,7 @@ from py_brave_mcp.browser import (
 )
 from py_brave_mcp.local_view import VIEW_DENIED, VIRTUAL_ORIGIN, file_url, virtual_url
 from py_brave_mcp.page_scripts import COLLECT, CONTROLS, SOURCE
+from py_brave_mcp.search_engines import SEARCH_NOTE
 from py_brave_mcp.settings import agent_visible
 
 
@@ -772,6 +773,7 @@ class _FakeMouse:
 class _FakePointPage:
     def __init__(self) -> None:
         self.mouse = _FakeMouse()
+        self.url = "https://example.com/"
 
 
 async def test_click_with_screenshot_returns_image(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1279,3 +1281,194 @@ async def test_watch_records_file_form_for_virtual_origin() -> None:
 
 def test_virtual_origin_is_agent_visible() -> None:
     assert agent_visible(virtual_url("/tmp/x.html"), [], None) is True  # noqa: S108
+
+
+# --- search throttle, cool-down, bot-check flag, note, sourcesLine ------------
+
+_BRAVE_SEARCH = "https://search.brave.com/search?q=x"
+
+
+class _NavPage:
+    """A page whose goto succeeds and whose url is fixed."""
+
+    def __init__(self, url: str) -> None:
+        self.url = url
+
+    async def goto(self, *args: Any, **kwargs: Any) -> None:
+        pass
+
+
+class _NavContext:
+    def __init__(self, page: _NavPage) -> None:
+        self.pages: list[Any] = [page]
+        self._page = page
+
+    async def new_page(self) -> _NavPage:
+        return self._page
+
+
+def _record_gap(monkeypatch: pytest.MonkeyPatch, brave: Brave) -> list[int]:
+    calls: list[int] = []
+
+    async def wait_gap() -> None:
+        calls.append(1)
+
+    monkeypatch.setattr(brave._search, "wait_gap", wait_gap)
+    return calls
+
+
+async def test_open_throttles_search_results_only(monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> None:
+    _settings(monkeypatch, tmp_path, "{}")
+    brave = Brave(headless=True)
+    calls = _record_gap(monkeypatch, brave)
+    for url, expected in ((_BRAVE_SEARCH, 1), ("https://example.com/", 1)):
+        sess = _fake_session(context=_NavContext(_NavPage(url)))
+        monkeypatch.setattr(brave, "_session_context", _stub_session(sess))
+        await brave.call("open", {"url": url}, session="s")
+        assert len(calls) == expected
+
+
+async def test_cooling_engine_refuses_search_without_launching(monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> None:
+    _settings(monkeypatch, tmp_path, "{}")
+    brave = Brave(headless=True)
+    brave._search.record_bot_check("Brave")
+    for method in ("open", "navigate"):
+        with pytest.raises(BrowserError) as exc:
+            await brave.call(method, {"url": _BRAVE_SEARCH, "tabId": "t"})
+        assert str(exc.value) == brave._search.refusal("Brave")
+    assert brave.launches == 0
+    sess = _fake_session(context=_NavContext(_NavPage("https://example.com/")))
+    monkeypatch.setattr(brave, "_session_context", _stub_session(sess))
+    result = await brave.call("open", {"url": "https://example.com/"}, session="s")
+    assert result["url"] == "https://example.com/"
+
+
+async def test_open_flags_google_sorry_redirect(monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> None:
+    _settings(monkeypatch, tmp_path, "{}")
+    brave = Brave(headless=True)
+    _record_gap(monkeypatch, brave)
+    sess = _fake_session(context=_NavContext(_NavPage("https://www.google.com/sorry/index")))
+    monkeypatch.setattr(brave, "_session_context", _stub_session(sess))
+    result = await brave.call("open", {"url": "https://www.google.com/search?q=x"}, session="s")
+    assert result["botCheck"] is True
+    assert result["hint"]
+    assert brave._search.cooling("Google") is True
+
+
+async def test_history_flags_bot_check_from_url(monkeypatch: pytest.MonkeyPatch) -> None:
+    brave = Brave(headless=True)
+    page = _FakeHistoryPage({"currentIndex": 0, "entries": [{}]}, url="https://consent.google.com/x")
+    monkeypatch.setattr(brave, "_session_context", _stub_session(_fake_session()))
+    monkeypatch.setattr(brave, "page", _stub_page_sess(page))
+    result = await brave.call("history", {"tabId": "t", "action": "reload"}, session="s")
+    assert result["botCheck"] is True
+    assert brave._search.cooling("Google") is True
+
+
+async def _empty_properties() -> dict[str, Any]:
+    return {}
+
+
+class _ReadResult:
+    def __init__(self, href: str, text: str) -> None:
+        self._data = {"href": href, "text": text, "items": []}
+
+    async def evaluate(self, expr: str) -> dict[str, Any]:
+        return self._data
+
+    async def get_property(self, name: str) -> Any:
+        return SimpleNamespace(get_properties=_empty_properties)
+
+    async def dispose(self) -> None:
+        pass
+
+
+class _ReadFrame:
+    def __init__(self, href: str, text: str) -> None:
+        self.result = _ReadResult(href, text)
+
+    async def evaluate_handle(self, expr: str) -> _ReadResult:
+        return self.result
+
+
+async def _read(monkeypatch: pytest.MonkeyPatch, brave: Brave, href: str, text: str) -> dict[str, Any]:
+    fake_page = _SourcePage()
+    fake_frame = _ReadFrame(href, text)
+
+    async def frame(sess: Any, tab_id: str, frame_id: str | None) -> tuple[Any, Any, Any]:
+        return fake_page, fake_frame, SimpleNamespace(blocked=[])
+
+    monkeypatch.setattr(brave, "frame", frame)
+    monkeypatch.setattr(brave, "_visible", lambda url, settings: True)
+    monkeypatch.setattr(brave, "unchanged", lambda page, frame, settings: True)
+    return await brave.read(_fake_session(), {"tabId": "t"})
+
+
+async def test_read_adds_note_only_on_search_results(monkeypatch: pytest.MonkeyPatch) -> None:
+    brave = Brave(headless=True)
+    search = await _read(monkeypatch, brave, _BRAVE_SEARCH, "results")
+    assert search["note"] == SEARCH_NOTE
+    assert "botCheck" not in search
+    other = await _read(monkeypatch, brave, "https://example.com/", "hello")
+    assert "note" not in other
+    assert brave._search.cooling("Brave") is False
+
+
+async def test_read_flags_bot_check_text(monkeypatch: pytest.MonkeyPatch) -> None:
+    brave = Brave(headless=True)
+    result = await _read(monkeypatch, brave, _BRAVE_SEARCH, "Verifying you're not a bot")
+    assert result["botCheck"] is True
+    assert result["hint"]
+    assert result["note"] == SEARCH_NOTE
+    assert brave._search.cooling("Brave") is True
+
+
+async def test_read_source_adds_note_and_flags_bot_check(monkeypatch: pytest.MonkeyPatch) -> None:
+    brave = Brave(headless=True)
+    html = "<p>Verifying you're not a bot</p>"
+
+    class _Frame(_SourceFrame):
+        async def evaluate(self, expr: str) -> dict[str, str]:
+            return {"href": _BRAVE_SEARCH, "html": html}
+
+    async def frame(sess: Any, tab_id: str, frame_id: str | None) -> tuple[Any, Any, Any]:
+        return _SourcePage(), _Frame(), SimpleNamespace(blocked=[])
+
+    monkeypatch.setattr(brave, "frame", frame)
+    monkeypatch.setattr(brave, "_visible", lambda url, settings: True)
+    monkeypatch.setattr(brave, "unchanged", lambda page, frame, settings: True)
+    result = await brave.read(_fake_session(), {"tabId": "t", "source": True})
+    assert result["note"] == SEARCH_NOTE
+    assert result["botCheck"] is True
+    assert brave._search.cooling("Brave") is True
+
+
+async def _trace(monkeypatch: pytest.MonkeyPatch, urls: list[str], entries: list[str]) -> dict[str, Any]:
+    brave = Brave(headless=True)
+    sess = _fake_session()
+    for url in urls:
+        sess.visited[url] = {"url": url, "title": ""}
+    monkeypatch.setattr(brave, "_session_context", _stub_session(sess))
+    payload = {"entries": [{"url": url, "summary": "s"} for url in entries]}
+    return cast(dict[str, Any], await brave.call("trace", payload, session="s"))
+
+
+async def test_sources_line_joins_in_visit_order_and_dedupes(monkeypatch: pytest.MonkeyPatch) -> None:
+    a, b = "https://example.com/a", "https://example.com/b"
+    result = await _trace(monkeypatch, [a, b], [b, a, b])
+    assert result["sourcesLine"] == f"Sources: {a} · {b}"
+    assert (await _trace(monkeypatch, [a], ["https://example.com/nope"]))["sourcesLine"] == "Sources: "
+
+
+async def test_sources_line_caps_at_eight_urls(monkeypatch: pytest.MonkeyPatch) -> None:
+    urls = [f"https://example.com/{i}" for i in range(10)]
+    result = await _trace(monkeypatch, urls, urls)
+    assert result["sourcesLine"] == "Sources: " + " · ".join(urls[:8])
+
+
+async def test_sources_line_caps_at_600_chars(monkeypatch: pytest.MonkeyPatch) -> None:
+    urls = [f"https://example.com/{i}/" + "x" * 190 for i in range(5)]
+    result = await _trace(monkeypatch, urls, urls)
+    line = result["sourcesLine"]
+    assert len(line) <= 600
+    assert line == "Sources: " + " · ".join(urls[:2])

@@ -68,6 +68,7 @@ from py_brave_mcp.local_view import (
     virtual_url,
 )
 from py_brave_mcp.page_scripts import COLLECT, DESCRIBE, SOURCE
+from py_brave_mcp.search_engines import SEARCH_NOTE, SearchState, bot_check_engine, engine_for
 from py_brave_mcp.settings import Settings, agent_visible, load_settings
 
 _log = logging.getLogger(__name__)
@@ -88,6 +89,8 @@ _MAX_CONTEXTS = 8
 _TAB_CAP = 10
 _VISITED_CAP = 40
 _SESSION_EXPIRED = "Session expired; its tabs were closed. Open a page again."
+_SOURCES_MAX_URLS = 8
+_SOURCES_MAX_CHARS = 600
 _NO_BACK = "No page to go back to."
 _NO_FORWARD = "No page to go forward to."
 
@@ -180,6 +183,31 @@ class Brave:
         self._pending_nav: WeakKeyDictionary[Page, str] = WeakKeyDictionary()
         # Last returned screenshot per tab: {"scale", "cssWidth", "cssHeight"}; drives x/y conversion.
         self._shot_scale: WeakKeyDictionary[Page, dict[str, float]] = WeakKeyDictionary()
+        self._search = SearchState()  # daemon-wide search throttle and bot-check cool-down
+
+    def _bot_check_fields(self, url: str, text: str = "") -> dict[str, Any]:
+        """Result fields flagging a bot check (and recording the cool-down), or ``{}``."""
+        engine = bot_check_engine(url, text)
+        if engine is None:
+            return {}
+        self._search.record_bot_check(engine)
+        return {"botCheck": True, "hint": self._search.botcheck_hint(engine)}
+
+    @staticmethod
+    def _sources_line(sess: _Session, accepted: list[dict[str, str]]) -> str:
+        """``Sources: a · b`` of accepted URLs in visit order: deduplicated, at most 8, at most 600 chars."""
+        wanted = {item["url"] for item in accepted}
+        line = "Sources: "
+        count = 0
+        for url in sess.visited:
+            if url not in wanted:
+                continue
+            candidate = line + (" · " if count else "") + url
+            if count >= _SOURCES_MAX_URLS or len(candidate) > _SOURCES_MAX_CHARS:
+                break
+            line = candidate
+            count += 1
+        return line
 
     async def _route_local(self, sess: _Session, route: Route) -> None:
         abs_path = virtual_path(route.request.url)
@@ -583,7 +611,7 @@ class Brave:
                 for f in page.frames
                 if frame_visible(f, settings.blocked, None)
             ]
-            return {
+            source_result: dict[str, Any] = {
                 "tabId": tab_id,
                 "frameId": self._id(sess.frames, frame, "frame"),
                 "url": source_href,
@@ -596,7 +624,11 @@ class Brave:
                 "nextControlOffset": None,
                 "controls": [],
                 "frames": frames,
+                **self._bot_check_fields(source_href, html),
             }
+            if engine_for(source_href) is not None:
+                source_result["note"] = SEARCH_NOTE
+            return source_result
         try:
             result = await frame.evaluate_handle(COLLECT)
         except Exception:
@@ -662,7 +694,7 @@ class Brave:
                     del sess.refs[ref]
                     with contextlib.suppress(Exception):
                         await item["element"].dispose()
-            return {
+            read_result: dict[str, Any] = {
                 "tabId": tab_id,
                 "frameId": self._id(sess.frames, frame, "frame"),
                 "url": href,
@@ -675,7 +707,11 @@ class Brave:
                 "nextControlOffset": next_control_offset,
                 "controls": listed,
                 "frames": frames,
+                **self._bot_check_fields(href, raw),
             }
+            if engine_for(href) is not None:
+                read_result["note"] = SEARCH_NOTE
+            return read_result
         finally:
             for control in controls:
                 with contextlib.suppress(Exception):
@@ -991,6 +1027,9 @@ class Brave:
             href = self._open_target(args["url"], cwd=cwd, view_dirs=view_dirs)
             if not agent_visible(href, load_settings().blocked, None):
                 raise BrowserError(HIDDEN)
+            engine = engine_for(href)
+            if engine is not None and self._search.cooling(engine):
+                raise BrowserError(self._search.refusal(engine))
         sess = await self._session_context(session)
         sess.cwd = cwd
         sess.view_dirs = view_dirs
@@ -1016,6 +1055,7 @@ class Brave:
                     "x": math.floor(target["x"] + 0.5),
                     "y": math.floor(target["y"] + 0.5),
                     "visited": self._new_visits(sess, before),
+                    **self._bot_check_fields(target["page"].url),
                 },
                 args.get("screenshot"),
                 session=session,
@@ -1050,6 +1090,7 @@ class Brave:
                 if after is not None and "checked" in after:
                     result["checked"] = after["checked"]
                 result["visited"] = self._new_visits(sess, before)
+                result.update(self._bot_check_fields(page.url))
                 return await self._attach_screenshot(page, result, args.get("screenshot"), session=session)
             await element.click(
                 timeout=8000,
@@ -1059,7 +1100,7 @@ class Brave:
             await self.settle(page, args.get("wait") or 0)
             return await self._attach_screenshot(
                 page,
-                {"clicked": True, "visited": self._new_visits(sess, before)},
+                {"clicked": True, "visited": self._new_visits(sess, before), **self._bot_check_fields(page.url)},
                 args.get("screenshot"),
                 session=session,
             )
@@ -1209,6 +1250,8 @@ class Brave:
             settings = load_settings()
             before = set(sess.visited)
             failed: BaseException | None = None
+            if engine_for(href) is not None:
+                await self._search.wait_gap()
             if method == "open":
                 page = await sess.context.new_page()
                 sess.opened.add(page)
@@ -1253,6 +1296,7 @@ class Brave:
                 "tabId": self._id(sess.pages, page, "tab"),
                 "url": page.url,
                 "visited": self._new_visits(sess, before),
+                **self._bot_check_fields(page.url),
             }
             if closed is not None:
                 nav_result["closedTab"] = closed
@@ -1285,7 +1329,12 @@ class Brave:
             await self.settle(page, args.get("wait") or 0)
             return await self._attach_screenshot(
                 page,
-                {"tabId": tab_id, "url": page.url, "visited": self._new_visits(sess, before)},
+                {
+                    "tabId": tab_id,
+                    "url": page.url,
+                    "visited": self._new_visits(sess, before),
+                    **self._bot_check_fields(page.url),
+                },
                 args.get("screenshot"),
                 session=session,
             )
@@ -1307,5 +1356,5 @@ class Brave:
                     )
                 else:
                     rejected.append(url)
-            return {"accepted": accepted, "rejected": rejected}
+            return {"accepted": accepted, "rejected": rejected, "sourcesLine": self._sources_line(sess, accepted)}
         raise BrowserError("Unknown browser function.")
