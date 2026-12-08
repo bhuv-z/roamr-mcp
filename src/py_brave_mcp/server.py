@@ -107,14 +107,12 @@ _ControlOffset = Annotated[
     ),
 ]
 _Coord = Annotated[float, Field(ge=0, le=10000)]
-_ScreenshotWidth = Annotated[
+_SaveWidth = Annotated[
     int,
     Field(
         ge=320,
         le=1280,
-        description=(
-            "If x/y come from a screenshot taken with width, pass that width; coordinates are scaled to CSS pixels."
-        ),
+        description=("Target width in pixels; downscales the saved image, aspect kept."),
     ),
 ]
 _Button = Literal["left", "right", "middle"]
@@ -122,8 +120,8 @@ _Screenshot = Annotated[
     bool | int,
     Field(
         description=(
-            "Also take a screenshot after the action. true = full size (1280 wide); an integer "
-            "320-1280 downscales to that width. Omitted: no screenshot."
+            "Also take a screenshot after the action. true = budget-sized screenshot (fits 1280×720 px, aspect "  # noqa: RUF001
+            "kept); an integer 320-1280 sets the exact width as JPEG. Omitted: no screenshot."
         ),
     ),
 ]
@@ -304,7 +302,6 @@ def build_server(headless: bool) -> MCPServer:
         ref: _Ref | None = None,
         x: _Coord | None = None,
         y: _Coord | None = None,
-        screenshotWidth: _ScreenshotWidth | None = None,
         button: _Button | None = None,
         clickCount: Annotated[int, Field(ge=1, le=2, description="2 = double click.")] | None = None,
         wait: _Wait | None = None,
@@ -319,7 +316,6 @@ def build_server(headless: bool) -> MCPServer:
                 "ref": ref,
                 "x": x,
                 "y": y,
-                "screenshotWidth": screenshotWidth,
                 "button": button,
                 "clickCount": clickCount,
                 "wait": wait,
@@ -332,8 +328,10 @@ def build_server(headless: bool) -> MCPServer:
         "brave_click",
         "click",
         (
-            "Clicks a previously read element reference (preferred), or a point x/y in CSS pixels of the visible "
-            "area for canvas apps, maps and charts. If the element changed, read again; never retry blindly. wait "
+            "Clicks a previously read element reference (preferred), or a point x/y for canvas apps, maps and "
+            "charts. x/y are in the pixel space of the last brave_screenshot of that tab (the server converts them "
+            "using that screenshot's scale), or CSS pixels if no screenshot was taken for the tab. "
+            "If the element changed, read again; never retry blindly. wait "
             "then waits for navigation and settling before returning. For checkboxes, radio buttons and switches, an "
             "overlaying icon is bypassed and the new state is reported as checked."
         ),
@@ -346,7 +344,6 @@ def build_server(headless: bool) -> MCPServer:
         ref: _Ref | None = None,
         x: _Coord | None = None,
         y: _Coord | None = None,
-        screenshotWidth: _ScreenshotWidth | None = None,
         wait: _Wait | None = None,
         screenshot: _Screenshot | None = None,
         *,
@@ -359,7 +356,6 @@ def build_server(headless: bool) -> MCPServer:
                 "ref": ref,
                 "x": x,
                 "y": y,
-                "screenshotWidth": screenshotWidth,
                 "wait": wait,
                 "screenshot": screenshot,
             },
@@ -370,7 +366,8 @@ def build_server(headless: bool) -> MCPServer:
         "brave_hover",
         "hover",
         "Moves the mouse over an element reference or a point x/y, for menus and tooltips that open on hover. "
-        "Read again afterwards.",
+        "Read again afterwards. x/y are in the pixel space of the last brave_screenshot of that tab, or CSS "
+        "pixels if no screenshot was taken for the tab.",
         False,
         brave_hover,
     )
@@ -383,7 +380,6 @@ def build_server(headless: bool) -> MCPServer:
         toRef: _Ref | None = None,
         toX: _Coord | None = None,
         toY: _Coord | None = None,
-        screenshotWidth: _ScreenshotWidth | None = None,
         wait: _Wait | None = None,
         screenshot: _Screenshot | None = None,
         *,
@@ -399,7 +395,6 @@ def build_server(headless: bool) -> MCPServer:
                 "toRef": toRef,
                 "toX": toX,
                 "toY": toY,
-                "screenshotWidth": screenshotWidth,
                 "wait": wait,
                 "screenshot": screenshot,
             },
@@ -410,7 +405,8 @@ def build_server(headless: bool) -> MCPServer:
         "brave_drag",
         "drag",
         "Drags with the mouse from an element or point to an element or point (sliders, sortable lists, canvas). "
-        "Each end takes a reference or x/y.",
+        "Each end takes a reference or x/y. x/y are in the pixel space of the last brave_screenshot of that tab, "
+        "or CSS pixels if no screenshot was taken for the tab.",
         False,
         brave_drag,
     )
@@ -546,8 +542,8 @@ def build_server(headless: bool) -> MCPServer:
                 ge=320,
                 le=1280,
                 description=(
-                    "Target width in pixels (320–1280); further downscales the image as JPEG. 320–512 matches the "  # noqa: RUF001
-                    "token level of OpenAI detail:low. Omit: full CSS width as PNG."
+                    "Target width in pixels (320–1280); returns a JPEG exactly that wide (aspect kept). "  # noqa: RUF001
+                    "Omit: budget-sized PNG."
                 ),
             ),
         ]
@@ -561,9 +557,13 @@ def build_server(headless: bool) -> MCPServer:
         "brave_screenshot",
         "screenshot",
         (
-            "Shows a screenshot of the given tab at CSS pixel resolution instead of device resolution (far fewer "
-            "image tokens on Retina displays). Image tokens depend on pixel dimensions, not file size. Also returns "
-            "the visible area in CSS pixels for coordinate clicks."
+            "Shows a screenshot of the given tab. The page fills the real browser window (no fixed viewport). The "
+            "returned screenshot fits a 1280×720 = 921,600 px budget, keeps the window's aspect ratio and never "  # noqa: RUF001
+            "upscales beyond native resolution. Also returns scale (output px per CSS px), viewport (CSS "
+            "width/height) and the actual imageWidth/imageHeight. x/y for brave_click, brave_hover and brave_drag "
+            "are taken from this screenshot's pixel space; the server converts them using its scale. "
+            "Screenshots are reliable for layout, prose and numbers; random codes with look-alike characters "
+            "(0/O, 1/l/I, 5/S, 8/B, rn/m) can be misread — use brave_read for exact strings."
         ),
         True,
         brave_screenshot,
@@ -673,7 +673,7 @@ def build_server(headless: bool) -> MCPServer:
             ),
         ],
         fullPage: bool = False,
-        width: _ScreenshotWidth | None = None,
+        width: _SaveWidth | None = None,
         overwrite: bool = False,
         *,
         ctx: Context,

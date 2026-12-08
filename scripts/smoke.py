@@ -13,6 +13,8 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import ctypes
+import ctypes.util
 import json
 import os
 import shutil
@@ -151,6 +153,140 @@ async def _read_text(session: ClientSession, tab_id: str, meta: RequestParamsMet
     return ""
 
 
+def _shot_meta(result: types.CallToolResult) -> dict[str, Any] | None:
+    """The JSON meta block (scale, viewport, imageWidth, imageHeight) of a screenshot result."""
+    if len(result.content) >= 2 and isinstance(result.content[1], types.TextContent):
+        data = json.loads(result.content[1].text)
+        if isinstance(data, dict) and {"scale", "viewport", "imageWidth", "imageHeight"} <= data.keys():
+            return cast(dict[str, Any], data)
+    return None
+
+
+def _is_default_headless_shot(meta: dict[str, Any]) -> bool:
+    """True for the default headless window: 1600x900 CSS, scale 0.8, a 1280x720 image."""
+    return bool(
+        meta["imageWidth"] == 1280
+        and meta["imageHeight"] == 720
+        and abs(meta["scale"] - 0.8) < 0.01
+        and meta["viewport"] == {"width": 1600, "height": 900}
+    )
+
+
+async def _eval_json(session: ClientSession, tab_id: str, expression: str) -> Any:
+    """Evaluate ``expression`` (debug must be on); the decoded JSON result, or None on error."""
+    res = await session.call_tool("brave_eval", {"tabId": tab_id, "expression": expression})
+    if res.is_error:
+        return None
+    return json.loads(_json(res).get("result", "null"))
+
+
+_TARGET_CENTER_JS = (
+    "(() => { const r = document.getElementById('target').getBoundingClientRect();"
+    " return {cx: r.left + r.width/2, cy: r.top + r.height/2}; })()"
+)
+
+
+async def _click_roundtrip(session: ClientSession, tab_id: str) -> bool:
+    """Click the /click page's button at a screenshot coordinate; True if it got the click.
+
+    Debug must be on. ``scale`` comes from the screenshot meta, never a constant.
+    """
+    await _eval_json(session, tab_id, "(window.__clicked = false, 1)")
+    shot = await session.call_tool("brave_screenshot", {"tabId": tab_id})
+    meta = _shot_meta(shot)
+    center = await _eval_json(session, tab_id, _TARGET_CENTER_JS)
+    if meta is None or not isinstance(center, dict):
+        return False
+    scale = meta["scale"]
+    clicked = await session.call_tool(
+        "brave_click",
+        {"tabId": tab_id, "x": round(center["cx"] * scale), "y": round(center["cy"] * scale)},
+    )
+    return not clicked.is_error and await _eval_json(session, tab_id, "window.__clicked === true") is True
+
+
+def _xserver_env(daemon_pid: int) -> tuple[str, str] | None:
+    """(DISPLAY, XAUTHORITY) of the daemon's private Xvfb, read from a descendant's environment."""
+    for pid in _descendant_pids(daemon_pid):
+        try:
+            raw = Path(f"/proc/{pid}/environ").read_bytes()
+        except OSError:
+            continue
+        env = dict(item.split(b"=", 1) for item in raw.split(b"\0") if b"=" in item)
+        if b"DISPLAY" in env and b"XAUTHORITY" in env:
+            return env[b"DISPLAY"].decode(), env[b"XAUTHORITY"].decode()
+    return None
+
+
+def _resize_x_windows(display: str, xauthority: str, width: int, height: int) -> bool:
+    """Resize every top-level window on the private Xvfb to ``width`` x ``height`` (libX11).
+
+    The only top-level window there is Brave's, and Brave re-lays out the page when
+    it is resized, which changes the page's CSS viewport exactly as a user resizing
+    or maximising the window would. No window manager runs on that display.
+    """
+    lib = ctypes.util.find_library("X11")
+    if lib is None:
+        return False
+    xlib = ctypes.CDLL(lib)
+    xlib.XOpenDisplay.restype = ctypes.c_void_p
+    xlib.XOpenDisplay.argtypes = [ctypes.c_char_p]
+    xlib.XDefaultRootWindow.restype = ctypes.c_ulong
+    xlib.XDefaultRootWindow.argtypes = [ctypes.c_void_p]
+    xlib.XQueryTree.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_ulong,
+        ctypes.POINTER(ctypes.c_ulong),
+        ctypes.POINTER(ctypes.c_ulong),
+        ctypes.POINTER(ctypes.POINTER(ctypes.c_ulong)),
+        ctypes.POINTER(ctypes.c_uint),
+    ]
+    xlib.XResizeWindow.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_uint, ctypes.c_uint]
+    xlib.XFlush.argtypes = [ctypes.c_void_p]
+    xlib.XCloseDisplay.argtypes = [ctypes.c_void_p]
+    previous = os.environ.get("XAUTHORITY")
+    os.environ["XAUTHORITY"] = xauthority
+    try:
+        dpy = xlib.XOpenDisplay(display.encode())
+        if not dpy:
+            return False
+        root_out, parent_out = ctypes.c_ulong(), ctypes.c_ulong()
+        kids = ctypes.POINTER(ctypes.c_ulong)()
+        count = ctypes.c_uint()
+        xlib.XQueryTree(
+            dpy,
+            xlib.XDefaultRootWindow(dpy),
+            ctypes.byref(root_out),
+            ctypes.byref(parent_out),
+            ctypes.byref(kids),
+            ctypes.byref(count),
+        )
+        for i in range(count.value):
+            xlib.XResizeWindow(dpy, kids[i], width, height)
+        xlib.XFlush(dpy)
+        xlib.XCloseDisplay(dpy)
+        return count.value > 0
+    finally:
+        if previous is None:
+            os.environ.pop("XAUTHORITY", None)
+        else:
+            os.environ["XAUTHORITY"] = previous
+
+
+async def _resize_and_shoot(
+    session: ClientSession, tab_id: str, xenv: tuple[str, str], width: int, height: int, old_width: int
+) -> dict[str, Any] | None:
+    """Resize the window to ``width`` x ``height``, wait for the page to follow, return a fresh screenshot meta."""
+    if not _resize_x_windows(xenv[0], xenv[1], width, height):
+        return None
+    for _ in range(10):
+        await asyncio.sleep(0.5)
+        inner = await _eval_json(session, tab_id, "document.documentElement.clientWidth")
+        if isinstance(inner, int) and inner != old_width:
+            break
+    return _shot_meta(await session.call_tool("brave_screenshot", {"tabId": tab_id}))
+
+
 def _meta(session_id: str) -> RequestParamsMeta:
     """Request meta carrying the session id under the ``ai.opencode`` key."""
     return cast(RequestParamsMeta, {"ai.opencode/sessionID": session_id})
@@ -175,7 +311,6 @@ def _build_env(tmp: Path) -> dict[str, str]:
         "BRAVE_MCP_HEADLESS": "1",
         "BRAVE_MCP_SCREENSHOT_DIRS": str(tmp / "screenshots"),
         "BRAVE_MCP_SCREENSHOT_LOG": "1",
-        "BRAVE_MCP_ZOOM": "0.8",
         "BRAVE_MCP_SETTINGS": str(settings),
         "BRAVE_MCP_RUNTIME_DIR": str(runtime),
         "BRAVE_MCP_UPLOAD_DIR": str(uploads),
@@ -442,10 +577,15 @@ async def _run_checks(env: dict[str, str], http_url: str, checker: Checker, tmp:
         meta_ok = False
         if shot.content and isinstance(shot.content[0], types.ImageContent):
             image_ok = shot.content[0].mime_type == "image/jpeg"
-        if len(shot.content) >= 2 and isinstance(shot.content[1], types.TextContent):
-            meta = json.loads(shot.content[1].text)
-            meta_ok = meta.get("imageWidth") == 640
-        checker.check("screenshot width 640", image_ok and meta_ok)
+        meta_detail = ""
+        meta = _shot_meta(shot)
+        if meta is not None:
+            meta_detail = str(meta)
+            meta_ok = (
+                meta.get("imageWidth") == 640
+                and abs(meta["imageHeight"] - round(meta["viewport"]["height"] * meta["scale"])) <= 1
+            )
+        checker.check("screenshot width 640", image_ok and meta_ok, meta_detail)
 
         # (g) eval refused when debug off
         eval_off = await session.call_tool("brave_eval", {"tabId": search_tab, "expression": "1+1"})
@@ -696,43 +836,22 @@ async def _run_checks(env: dict[str, str], http_url: str, checker: Checker, tmp:
             "brave_navigate", {"tabId": trace_tab, "url": http_url + "b", "screenshot": True}
         )
         action_image_ok = bool(shot_action.content) and isinstance(shot_action.content[0], types.ImageContent)
-        action_meta_ok = False
-        if len(shot_action.content) >= 2 and isinstance(shot_action.content[1], types.TextContent):
-            action_meta = json.loads(shot_action.content[1].text)
-            action_meta_ok = action_meta.get("imageWidth") == 1280
-        checker.check("screenshot-on-action returns 1280-wide image", action_image_ok and action_meta_ok)
+        action_meta = _shot_meta(shot_action)
+        checker.check(
+            "screenshot-on-action returns 1280-wide image",
+            action_image_ok and action_meta is not None and _is_default_headless_shot(action_meta),
+            str(action_meta),
+        )
 
-        # (o) coordinate click round-trip at zoom 0.8
+        # (o) screenshot-coordinate click round-trip (scale read from the screenshot meta)
         rc, out = await _run_cli(env, "debug", "on")
         checker.check("debug on (coordinate click)", rc == 0 and "Debug tools ON" in out, f"rc={rc}")
         click_open = await session.call_tool("brave_open", {"url": http_url + "click"})
         click_tab = _tab_id(click_open)
         roundtrip_ok = False
         if click_tab:
-            eval_center = await session.call_tool(
-                "brave_eval",
-                {
-                    "tabId": click_tab,
-                    "expression": (
-                        "(() => { const r = document.getElementById('target').getBoundingClientRect();"
-                        " return {cx: r.left + r.width/2, cy: r.top + r.height/2}; })()"
-                    ),
-                },
-            )
-            if not eval_center.is_error:
-                center = json.loads(_json(eval_center).get("result", "{}"))
-                if isinstance(center, dict):
-                    cx = center.get("cx")
-                    cy = center.get("cy")
-                    if isinstance(cx, (int, float)) and isinstance(cy, (int, float)):
-                        await session.call_tool(
-                            "brave_click", {"tabId": click_tab, "x": round(cx * 0.8), "y": round(cy * 0.8)}
-                        )
-                        verify = await session.call_tool(
-                            "brave_eval", {"tabId": click_tab, "expression": "window.__clicked === true"}
-                        )
-                        roundtrip_ok = not verify.is_error and _json(verify).get("result") == "true"
-        checker.check("coordinate click round-trip at zoom 0.8", roundtrip_ok)
+            roundtrip_ok = await _click_roundtrip(session, click_tab)
+        checker.check("coordinate click round-trip at the screenshot's scale", roundtrip_ok)
         rc, _ = await _run_cli(env, "debug", "off")
         checker.check("debug off (coordinate click)", rc == 0, f"rc={rc}")
 
@@ -758,6 +877,94 @@ async def _run_checks(env: dict[str, str], http_url: str, checker: Checker, tmp:
             bool(pngs) and bool(indexes),
             f"pngs={len(pngs)} indexes={len(indexes)}",
         )
+
+        # --- Fluid viewport: screenshot sizing, coordinates and window resizes ---
+        # The browser tools cannot resize the window (window.resizeTo is ignored in a tab and
+        # window.open popups open at the default size), so the smoke resizes Brave's window on
+        # the private Xvfb display directly through libX11, like a user maximising the window.
+        # This section runs last in Part A: the window stays resized afterwards.
+        rc, out = await _run_cli(env, "debug", "on")
+        checker.check("debug on (viewport)", rc == 0 and "Debug tools ON" in out, f"rc={rc}")
+        vp_tab = _tab_id(await session.call_tool("brave_open", {"url": http_url + "click"}))
+
+        # (a) default headless screenshot is exactly 1280x720 at scale 0.8 of a 1600x900 viewport
+        default_meta = _shot_meta(await session.call_tool("brave_screenshot", {"tabId": vp_tab}))
+        checker.check(
+            "headless default screenshot is 1280x720 (scale 0.8, viewport 1600x900)",
+            default_meta is not None and _is_default_headless_shot(default_meta),
+            str(default_meta),
+        )
+
+        # (e) saved file is native size (dpr 1) while the window is still the default size
+        native_res = await session.call_tool("brave_save_screenshot", {"tabId": vp_tab, "path": "native.png"})
+        native_data = _json(native_res) if not native_res.is_error else {}
+        checker.check(
+            "saved screenshot is native 1600x900",
+            native_data.get("width") == 1600 and native_data.get("height") == 900,
+            str(native_data) if native_data else _text(native_res),
+        )
+
+        # (c0) the round trip at the default size, scale from the meta
+        checker.check("click at screenshot coordinate (default window)", await _click_roundtrip(session, vp_tab))
+
+        xenv = _xserver_env(daemon_pid) if daemon_pid is not None else None
+        checker.check("found the Xvfb display to resize", xenv is not None)
+        if xenv is not None:
+            old_width = default_meta["viewport"]["width"] if default_meta else 1600
+            # (b) resized windows: the floor (0.75) binds when sqrt(921600/area) < 0.75,
+            # the budget when above, and never an upscale at dpr 1. The assertions use the
+            # viewport measured by the screenshot, not the resize target.
+            for target_w, target_h in ((1900, 1050), (1700, 1000), (1200, 800)):
+                meta_r = await _resize_and_shoot(session, vp_tab, xenv, target_w, target_h, old_width)
+                label = f"resized window ~{target_w}x{target_h}"
+                if meta_r is None:
+                    checker.check(f"{label}: screenshot sized to budget/floor, aspect preserved", False, "no meta")
+                    continue
+                css_w, css_h = meta_r["viewport"]["width"], meta_r["viewport"]["height"]
+                scale = meta_r["scale"]
+                expected = min(1.0, max(0.75, (921600 / (css_w * css_h)) ** 0.5))
+                floor_binds = (921600 / (css_w * css_h)) ** 0.5 < 0.75
+                ok = (
+                    (css_w, css_h) != (1600, 900)
+                    and abs(scale - expected) < 0.01
+                    and (not floor_binds or abs(scale - 0.75) < 0.01)
+                    and meta_r["imageWidth"] == round(css_w * scale)
+                    and meta_r["imageHeight"] == round(css_h * scale)
+                    and abs(meta_r["imageWidth"] / css_w - meta_r["imageHeight"] / css_h) < 0.01
+                )
+                checker.check(f"{label}: screenshot sized to budget/floor, aspect preserved", ok, str(meta_r))
+                old_width = css_w
+
+                if (target_w, target_h) == (1900, 1050):
+                    # (c) a click at a screenshot coordinate hits the target in the resized window
+                    checker.check(
+                        f"{label}: click at screenshot coordinate hits the target",
+                        await _click_roundtrip(session, vp_tab),
+                    )
+
+            # (d) a click after the window changed since the last screenshot is refused
+            before = _shot_meta(await session.call_tool("brave_screenshot", {"tabId": vp_tab}))
+            if before is not None:
+                _resize_x_windows(xenv[0], xenv[1], 1500, 900)
+                for _ in range(10):
+                    await asyncio.sleep(0.5)
+                    inner = await _eval_json(session, vp_tab, "document.documentElement.clientWidth")
+                    if inner != before["viewport"]["width"]:
+                        break
+                stale = await session.call_tool(
+                    "brave_click",
+                    {"tabId": vp_tab, "x": round(300 * before["scale"]), "y": round(200 * before["scale"])},
+                )
+                checker.check(
+                    "click after window resize -> error",
+                    stale.is_error is True and _text(stale) == "The window was resized; take a new screenshot.",
+                    _text(stale),
+                )
+                resync = await session.call_tool("brave_screenshot", {"tabId": vp_tab})
+                checker.check("fresh screenshot after resize re-syncs", not resync.is_error)
+
+        rc, _ = await _run_cli(env, "debug", "off")
+        checker.check("debug off (viewport)", rc == 0, f"rc={rc}")
 
     if daemon_pid is not None:
         desc = _descendant_pids(daemon_pid)

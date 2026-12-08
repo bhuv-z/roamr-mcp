@@ -15,6 +15,7 @@ import logging
 import math
 import os
 import shutil
+import sys
 import time
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -90,6 +91,30 @@ _SESSION_EXPIRED = "Session expired; its tabs were closed. Open a page again."
 _NO_BACK = "No page to go back to."
 _NO_FORWARD = "No page to go forward to."
 
+_PIXEL_BUDGET = 1280 * 720  # soft target for returned screenshots (used by the capture step)
+MIN_SCALE = 0.75  # readability floor: output px per CSS px
+
+_HEADLESS_CSS_WIDTH = 1600  # headless page content area, CSS px
+_HEADLESS_CSS_HEIGHT = 900
+_ZOOM_REMOVED = "BRAVE_MCP_ZOOM is ignored (removed); the page now follows the window."
+_MEASURE_VIEWPORT = """() => {
+  const vv = window.visualViewport;
+  return {
+    width: document.documentElement.clientWidth,
+    height: document.documentElement.clientHeight,
+    dpr: window.devicePixelRatio,
+    x: vv ? vv.pageLeft : window.scrollX,
+    y: vv ? vv.pageTop : window.scrollY,
+  };
+}"""
+
+
+def _effective_scale(width: int | None, css_width: float, css_height: float, dpr: float) -> float:
+    """Output px per CSS px for a returned screenshot (soft budget; readability floor wins)."""
+    if width is not None:
+        return min(dpr, width / css_width)
+    return min(dpr, max(MIN_SCALE, math.sqrt(_PIXEL_BUDGET / (css_width * css_height))))
+
 
 class BrowserError(Exception):
     """User-facing error raised for every rejected browser operation."""
@@ -100,20 +125,6 @@ class _SettlablePage(Protocol):
 
     async def wait_for_load_state(self, state: Any, *, timeout: Any = None) -> None: ...  # noqa: ASYNC109
     async def wait_for_timeout(self, timeout: Any) -> None: ...  # noqa: ASYNC109
-
-
-def _zoom() -> float:
-    """Device scale factor for every session context (BRAVE_MCP_ZOOM, default 0.8)."""
-    raw = os.environ.get("BRAVE_MCP_ZOOM")
-    if raw is None:
-        return 0.8
-    try:
-        value = float(raw)
-    except ValueError:
-        raise BrowserError("BRAVE_MCP_ZOOM must be a number between 0.5 and 1.0.") from None
-    if not 0.5 <= value <= 1.0:
-        raise BrowserError("BRAVE_MCP_ZOOM must be a number between 0.5 and 1.0.")
-    return value
 
 
 def _visit_key(url: str) -> str:
@@ -136,30 +147,6 @@ def _next_audit_number(directory: Path) -> int:
     """Next zero-padded audit screenshot number in ``directory`` (000, 001, ...)."""
     numbers = [int(path.stem) for path in directory.glob("*.png") if path.stem.isdigit()]
     return max(numbers, default=-1) + 1
-
-
-def _point_factor(*, screenshot_width: int | None, view_width: int, zoom: float) -> float:
-    """Scale a screenshot pixel coordinate to CSS pixels.
-
-    Default screenshots are captured at device pixels, so css = px / zoom. When a
-    screenshot was taken with `width` (downscaled from the full viewport), the pixel
-    space is that image, so css = px * (view_width / width).
-    """
-    if screenshot_width:
-        return view_width / screenshot_width
-    return 1 / zoom
-
-
-def _capture_scale(*, width: int | None, css_width: int, zoom: float) -> float:
-    """CDP clip scale for Page.captureScreenshot.
-
-    CDP output width = clip.width * clip.scale * zoom (deviceScaleFactor), so the
-    default scale of 1 yields exactly 1280 device pixels (css_width * zoom), and a
-    requested `width` yields exactly that many device pixels.
-    """
-    if width:
-        return width / (css_width * zoom)
-    return 1.0
 
 
 @dataclass
@@ -188,9 +175,11 @@ class Brave:
         self.launches = 0
         self.contexts: dict[str, _Session] = {}
         self._expired: set[str] = set()
-        self._zoom: float = 0.8  # set from BRAVE_MCP_ZOOM in _launch (error at launch)
+        self._zoom_warned = False
         self._idle_task: asyncio.Task[None] | None = None
         self._pending_nav: WeakKeyDictionary[Page, str] = WeakKeyDictionary()
+        # Last returned screenshot per tab: {"scale", "cssWidth", "cssHeight"}; drives x/y conversion.
+        self._shot_scale: WeakKeyDictionary[Page, dict[str, float]] = WeakKeyDictionary()
 
     async def _route_local(self, sess: _Session, route: Route) -> None:
         abs_path = virtual_path(route.request.url)
@@ -255,6 +244,7 @@ class Brave:
             await page.goto(href, wait_until="domcontentloaded", timeout=15000)
         finally:
             self._pending_nav.pop(page, None)
+            self._shot_scale.pop(page, None)
 
     def _open_target(self, url: str, *, cwd: str | None, view_dirs: list[str]) -> str:
         """Map a file:// URL to the virtual URL (pre-checking it), else validate http(s)."""
@@ -282,7 +272,7 @@ class Brave:
         if display is not None:
             await display.stop()
         env = None
-        args = ["--window-size=1280,720", "--no-first-run"]
+        args = [f"--window-size={_HEADLESS_CSS_WIDTH},{_HEADLESS_CSS_HEIGHT}", "--no-first-run"]
         if self.headless:
             self.display = VirtualDisplay()
             display_name = await self.display.start()
@@ -291,7 +281,9 @@ class Brave:
                 dict[str, str | float | bool],
                 {**os.environ, "DISPLAY": display_name, "XAUTHORITY": xauthority},
             )
-        self._zoom = _zoom()
+        if os.environ.get("BRAVE_MCP_ZOOM") is not None and not self._zoom_warned:
+            self._zoom_warned = True
+            sys.stderr.write(f"{_ZOOM_REMOVED}\n")
         self.playwright = await async_playwright().start()
         browser = await self.playwright.chromium.launch(
             executable_path=binary,
@@ -306,6 +298,35 @@ class Brave:
         if self._idle_task is None:
             self._idle_task = asyncio.create_task(self._idle_sweeper())
         return browser
+
+    async def _size_headless_window(self, context: BrowserContext) -> None:
+        """Size this context's own window so its content area is 1600x900 CSS px (headless only).
+
+        The blank page it opens is kept as the session's anchor tab so later tabs inherit the size.
+        """
+        page = await context.new_page()
+        cdp = await context.new_cdp_session(page)
+        try:
+            for _ in range(4):
+                view = await self._measure_viewport(page)
+                dw = _HEADLESS_CSS_WIDTH - round(view["width"])
+                dh = _HEADLESS_CSS_HEIGHT - round(view["height"])
+                if abs(dw) <= 1 and abs(dh) <= 1:
+                    return
+                target = await cdp.send("Target.getTargetInfo")
+                window = await cdp.send("Browser.getWindowForTarget", {"targetId": target["targetInfo"]["targetId"]})
+                bounds = window["bounds"]
+                await cdp.send(
+                    "Browser.setWindowBounds",
+                    {
+                        "windowId": window["windowId"],
+                        "bounds": {"width": bounds["width"] + dw, "height": bounds["height"] + dh},
+                    },
+                )
+                await page.wait_for_timeout(100)
+        finally:
+            with contextlib.suppress(Exception):
+                await cdp.detach()
 
     def _on_browser_disconnected(self, _browser: Browser) -> None:
         self.browser = None
@@ -433,10 +454,7 @@ class Brave:
 
     async def _create_session(self, session: str) -> _Session:
         browser = await self._launch()
-        context = await browser.new_context(
-            viewport={"width": round(1280 / self._zoom), "height": round(720 / self._zoom)},
-            device_scale_factor=self._zoom,
-        )
+        context = await browser.new_context(no_viewport=True)
         sess = _Session(context=context, last_used=time.monotonic())
 
         async def route_local(route: Route) -> None:
@@ -450,6 +468,11 @@ class Brave:
         context.on("page", on_page)
         for page in context.pages:
             self._watch(sess, page)
+        if self.headless:
+            try:
+                await self._size_headless_window(context)
+            except Exception:
+                _log.exception("headless window sizing failed")
         return sess
 
     async def _session_context(self, session: str) -> _Session:
@@ -671,20 +694,18 @@ class Brave:
             with contextlib.suppress(Exception):
                 await page.wait_for_timeout(left)
 
-    async def _capture(self, session: CDPSession, width: int | None, *, fmt: str = "png") -> str:
-        metrics = await session.send("Page.getLayoutMetrics")
-        view = metrics["cssVisualViewport"]
-        # Full CSS viewport (what new_context set), NOT the visual viewport (which
-        # excludes the scrollbar), so the default image is exactly 1280x720 device px.
-        css_width = round(1280 / self._zoom)
-        css_height = round(720 / self._zoom)
-        scale = _capture_scale(width=width, css_width=css_width, zoom=self._zoom)
+    async def _capture(
+        self, page: Page, session: CDPSession, view: dict[str, float], e: float, *, fmt: str = "png"
+    ) -> str:
+        # `view` is a measured viewport; `e` is the effective scale (output px per CSS px).
+        # Visible viewport (scrollbar excluded) at the visual-viewport offset. CDP output
+        # width = clip.width * clip.scale * dpr, so clip.scale = e / dpr.
         clip = {
-            "x": view["pageX"],
-            "y": view["pageY"],
-            "width": css_width,
-            "height": css_height,
-            "scale": scale,
+            "x": view["x"],
+            "y": view["y"],
+            "width": view["width"],
+            "height": view["height"],
+            "scale": e / view["dpr"],
         }
         if fmt == "jpeg":
             result = await session.send("Page.captureScreenshot", {"format": "jpeg", "quality": 85, "clip": clip})
@@ -692,9 +713,11 @@ class Brave:
             result = await session.send("Page.captureScreenshot", {"format": "png", "clip": clip})
         return cast(str, result["data"])
 
-    async def _capture_timed(self, session: CDPSession, width: int | None, *, fmt: str = "png") -> str:
+    async def _capture_timed(
+        self, page: Page, session: CDPSession, view: dict[str, float], e: float, *, fmt: str = "png"
+    ) -> str:
         try:
-            return await asyncio.wait_for(self._capture(session, width, fmt=fmt), timeout=8)
+            return await asyncio.wait_for(self._capture(page, session, view, e, fmt=fmt), timeout=8)
         except TimeoutError:
             raise BrowserError("Screenshot timed out.") from None
         finally:
@@ -723,14 +746,25 @@ class Brave:
         settings = load_settings()
         if embeds_forbidden(page, settings.blocked, None):
             raise BrowserError("This page embeds a site blocked for agents; screenshots are disabled on it.")
+        view = await self._measure_viewport(page)
+        css_width, css_height = view["width"], view["height"]
+        e = _effective_scale(width, css_width, css_height, view["dpr"])
         cdp = await page.context.new_cdp_session(page)
-        data = await self._capture_timed(cdp, width, fmt="jpeg" if width else "png")
+        data = await self._capture_timed(page, cdp, view, e, fmt="jpeg" if width else "png")
         if page.is_closed() or not self._visible(page.url, settings) or embeds_forbidden(page, settings.blocked, None):
             raise BrowserError(CHANGED)
         buffer = base64.b64decode(data)
         if self._screenshot_log:
             self._audit_screenshot(session, page, buffer)
-        return {"buffer": buffer, "mimeType": "image/jpeg" if width else "image/png"}
+        self._shot_scale[page] = {"scale": e, "cssWidth": round(css_width), "cssHeight": round(css_height)}
+        return {
+            "buffer": buffer,
+            "mimeType": "image/jpeg" if width else "image/png",
+            "scale": e,
+            "viewport": {"width": round(css_width), "height": round(css_height)},
+            "imageWidth": round(css_width * e),
+            "imageHeight": round(css_height * e),
+        }
 
     async def _attach_screenshot(
         self, page: Page, result: dict[str, Any], screenshot: object, *, session: str
@@ -748,13 +782,12 @@ class Brave:
             return result
         try:
             shot = await self.shot(page, width, session=session)
-            view = self.viewport()
-            image_width = width or 1280
             result["image"] = base64.b64encode(shot["buffer"]).decode("ascii")
             result["mimeType"] = shot["mimeType"]
-            result["viewport"] = view
-            result["imageWidth"] = image_width
-            result["imageHeight"] = round(720 * image_width / 1280)
+            result["scale"] = shot["scale"]
+            result["viewport"] = shot["viewport"]
+            result["imageWidth"] = shot["imageWidth"]
+            result["imageHeight"] = shot["imageHeight"]
         except BrowserError as error:
             result["screenshot"] = f"refused: {error}"
         return result
@@ -768,18 +801,20 @@ class Brave:
             dims = await page.evaluate(
                 "() => ({w: document.documentElement.scrollWidth, h: document.documentElement.scrollHeight})"
             )
-            return data, round(dims["w"] * self._zoom), round(dims["h"] * self._zoom)
+            dpr = (await self._measure_viewport(page))["dpr"]
+            return data, round(dims["w"] * dpr), round(dims["h"] * dpr)
+        view = await self._measure_viewport(page)
+        # Native resolution by default (e = dpr); an explicit width never upscales past native.
+        e = view["dpr"] if width is None else min(view["dpr"], width / view["width"])
         session = await page.context.new_cdp_session(page)
         try:
-            raw = await asyncio.wait_for(self._capture(session, width, fmt=fmt), timeout=8)
+            raw = await asyncio.wait_for(self._capture(page, session, view, e, fmt=fmt), timeout=8)
         except TimeoutError:
             raise BrowserError("Screenshot timed out.") from None
         finally:
             with contextlib.suppress(Exception):
                 await session.detach()
-        image_width = width or 1280
-        image_height = round(720 * image_width / 1280)
-        return base64.b64decode(raw), image_width, image_height
+        return base64.b64decode(raw), round(view["width"] * e), round(view["height"] * e)
 
     async def element(self, sess: _Session, tab_id: str, ref: str, upload: bool = False) -> ElementHandle:
         await self.page(sess, tab_id)
@@ -800,9 +835,14 @@ class Brave:
             raise BrowserError("Element has changed; call brave_read again.")
         return element
 
-    def viewport(self) -> dict[str, int]:
-        """CSS viewport size of the session contexts (1280x720 device pixels at `zoom`)."""
-        return {"width": round(1280 / self._zoom), "height": round(720 / self._zoom)}
+    async def _measure_viewport(self, page: Page) -> dict[str, float]:
+        """Measured page viewport: CSS width/height (scrollbar excluded), dpr, visual-viewport x/y."""
+        return cast(dict[str, float], await page.evaluate(_MEASURE_VIEWPORT))
+
+    async def viewport(self, page: Page) -> dict[str, int]:
+        """Measured CSS viewport size of the page."""
+        view = await self._measure_viewport(page)
+        return {"width": round(view["width"]), "height": round(view["height"])}
 
     async def point(self, sess: _Session, tab_id: str, args: dict[str, Any]) -> dict[str, Any]:
         page = await self.page(sess, tab_id)
@@ -829,13 +869,14 @@ class Brave:
             raise BrowserError(
                 "This page embeds a site blocked for agents; use element references instead of coordinates."
             )
-        view = self.viewport()
-        screenshot_width = args.get("screenshotWidth")
-        # Default: the screenshot is at device pixels, css = px / zoom.
-        # With screenshotWidth: the image was downscaled, css = px * (viewWidth / width).
-        factor = _point_factor(screenshot_width=screenshot_width, view_width=view["width"], zoom=self._zoom)
-        px = x * factor
-        py = y * factor
+        view = await self.viewport(page)
+        stored = self._shot_scale.get(page)
+        if stored is None:
+            px, py = float(x), float(y)
+        else:
+            if stored["cssWidth"] != view["width"] or stored["cssHeight"] != view["height"]:
+                raise BrowserError("The window was resized; take a new screenshot.")
+            px, py = float(x) / stored["scale"], float(y) / stored["scale"]
         if px < 0 or py < 0 or px > view["width"] or py > view["height"]:
             raise BrowserError(
                 f"Point outside the visible area ({view['width']}×{view['height']} CSS pixels)."  # noqa: RUF001
@@ -868,6 +909,7 @@ class Brave:
     async def _forget_page(self, sess: _Session, page: Page, tab_id: str | None) -> None:
         sess.opened.discard(page)
         sess.tab_use.pop(page, None)
+        self._shot_scale.pop(page, None)
         for key, candidate in list(sess.pages.items()):
             if candidate is page:
                 del sess.pages[key]
@@ -1041,7 +1083,6 @@ class Brave:
                     "ref": args.get("fromRef"),
                     "x": args.get("fromX"),
                     "y": args.get("fromY"),
-                    "screenshotWidth": args.get("screenshotWidth"),
                 },
             )
             to_target = await self.point(
@@ -1051,7 +1092,6 @@ class Brave:
                     "ref": args.get("toRef"),
                     "x": args.get("toX"),
                     "y": args.get("toY"),
-                    "screenshotWidth": args.get("screenshotWidth"),
                 },
             )
             mouse = from_target["page"].mouse
@@ -1144,16 +1184,14 @@ class Brave:
         if method == "screenshot":
             page = await self.page(sess, args["tabId"])
             shot = await self.shot(page, args.get("width"), session=session)
-            view = self.viewport()
-            image_width = args.get("width") or 1280
-            result = {
+            return {
                 "image": base64.b64encode(shot["buffer"]).decode("ascii"),
                 "mimeType": shot["mimeType"],
-                "viewport": view,
-                "imageWidth": image_width,
-                "imageHeight": round(720 * image_width / 1280),
+                "scale": shot["scale"],
+                "viewport": shot["viewport"],
+                "imageWidth": shot["imageWidth"],
+                "imageHeight": shot["imageHeight"],
             }
-            return result
         if method == "save_screenshot":
             page = await self.page(sess, args["tabId"])
             path = args["path"]
@@ -1243,6 +1281,7 @@ class Brave:
                 await page.go_forward(wait_until="domcontentloaded", timeout=15000)
             else:
                 await page.reload(wait_until="domcontentloaded", timeout=15000)
+            self._shot_scale.pop(page, None)
             await self.settle(page, args.get("wait") or 0)
             return await self._attach_screenshot(
                 page,

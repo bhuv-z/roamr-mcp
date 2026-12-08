@@ -4,7 +4,7 @@ Ports the applicable Node tests of brave-mcp/test/browser.test.mjs (element
 references, settle, closing user tabs, debug tools) and adds contract tests for
 status, URL rejection, key names, unknown methods, the missing-binary hint, the
 per-session contexts (idle and cap eviction), the visited map and tab cap, the
-history action, zoom and the page scripts. No real browser is used; the
+history action, the measured viewport and the page scripts. No real browser is used; the
 Playwright layer is replaced with small fakes.
 """
 
@@ -23,12 +23,10 @@ from py_brave_mcp.browser import (
     HIDDEN,
     Brave,
     BrowserError,
-    _capture_scale,
-    _point_factor,
+    _effective_scale,
     _Session,
     _session_hash,
     _visit_key,
-    _zoom,
 )
 from py_brave_mcp.local_view import VIEW_DENIED, VIRTUAL_ORIGIN, file_url, virtual_url
 from py_brave_mcp.page_scripts import COLLECT, CONTROLS, SOURCE
@@ -485,61 +483,157 @@ async def test_cap_eviction_marks_session_expired(monkeypatch: pytest.MonkeyPatc
         await brave._session_context("a")
 
 
-# --- zoom --------------------------------------------------------------------
+# --- viewport / removed zoom ---------------------------------------------------
 
 
-def test_zoom_default_and_env(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.delenv("BRAVE_MCP_ZOOM", raising=False)
-    assert _zoom() == 0.8
-    monkeypatch.setenv("BRAVE_MCP_ZOOM", "0.5")
-    assert _zoom() == 0.5
-    monkeypatch.setenv("BRAVE_MCP_ZOOM", "1.0")
-    assert _zoom() == 1.0
-    for bad in ("0.4", "1.1", "abc"):
-        monkeypatch.setenv("BRAVE_MCP_ZOOM", bad)
-        with pytest.raises(BrowserError, match="BRAVE_MCP_ZOOM"):
-            _zoom()
+class _FakeEvalPage:
+    def __init__(self, result: dict[str, float]) -> None:
+        self.result = result
+        self.calls = 0
+
+    async def evaluate(self, expression: str) -> dict[str, float]:
+        self.calls += 1
+        return self.result
 
 
-# --- capture/zoom math -------------------------------------------------------
+async def test_measure_viewport_and_viewport_use_one_evaluate() -> None:
+    brave = Brave(headless=True)
+    page = _FakeEvalPage({"width": 1585, "height": 900, "dpr": 1.5, "x": 0, "y": 40})
+    assert await brave._measure_viewport(page) == {"width": 1585, "height": 900, "dpr": 1.5, "x": 0, "y": 40}  # type: ignore[arg-type]
+    assert await brave.viewport(page) == {"width": 1585, "height": 900}  # type: ignore[arg-type]
+    assert page.calls == 2
 
 
-def test_point_factor_default_uses_zoom() -> None:
-    assert _point_factor(screenshot_width=None, view_width=1600, zoom=0.8) == pytest.approx(1.25)
+@pytest.mark.parametrize(
+    ("width", "css_w", "css_h", "dpr", "expected", "image"),
+    [
+        (None, 1600, 900, 1.0, 0.8, (1280, 720)),
+        (None, 1600, 900, 1.5, 0.8, (1280, 720)),
+        (None, 2560, 1440, 1.0, 0.75, (1920, 1080)),
+        (None, 1920, 1080, 1.0, 0.75, (1440, 810)),
+        (None, 800, 600, 1.0, 1.0, (800, 600)),
+        (640, 1600, 900, 1.0, 0.4, (640, 360)),
+        (1280, 800, 600, 1.0, 1.0, (800, 600)),
+    ],
+)
+def test_effective_scale_reference_values(
+    width: int | None, css_w: int, css_h: int, dpr: float, expected: float, image: tuple[int, int]
+) -> None:
+    e = _effective_scale(width, css_w, css_h, dpr)
+    assert e == pytest.approx(expected)
+    assert (round(css_w * e), round(css_h * e)) == image
 
 
-def test_point_factor_screenshot_width() -> None:
-    assert _point_factor(screenshot_width=640, view_width=1600, zoom=0.8) == pytest.approx(2.5)
+class _FakeShotCDP:
+    def __init__(self) -> None:
+        self.clips: list[dict[str, Any]] = []
+        self.formats: list[str] = []
+
+    async def send(self, method: str, params: dict[str, Any] | None = None) -> Any:
+        assert method == "Page.captureScreenshot" and params is not None
+        self.clips.append(params["clip"])
+        self.formats.append(params["format"])
+        return {"data": "UE5H"}
+
+    async def detach(self) -> None:
+        pass
 
 
-def test_point_factor_zoom_1_0() -> None:
-    assert _point_factor(screenshot_width=None, view_width=1280, zoom=1.0) == pytest.approx(1.0)
+class _FakeShotPage:
+    """Answers the viewport measurement and hands out a recording CDP session."""
+
+    def __init__(self, width: float, height: float, dpr: float) -> None:
+        self.view = {"width": width, "height": height, "dpr": dpr, "x": 3.0, "y": 4.0}
+        self.cdp = _FakeShotCDP()
+        self.context = self
+        self.url = "https://example.com"
+
+    async def evaluate(self, expression: str) -> dict[str, float]:
+        return self.view
+
+    async def new_cdp_session(self, page: Any) -> _FakeShotCDP:
+        return self.cdp
+
+    def is_closed(self) -> bool:
+        return False
 
 
-def test_capture_scale_default_is_device() -> None:
-    assert _capture_scale(width=None, css_width=1600, zoom=0.8) == 1.0
+async def test_capture_clip_scale_is_effective_scale_over_dpr() -> None:
+    brave = Brave(headless=True)
+    page = _FakeShotPage(1600, 900, 1.5)
+    e = _effective_scale(None, 1600, 900, 1.5)
+    await brave._capture(page, page.cdp, page.view, e, fmt="png")  # type: ignore[arg-type]
+    assert page.cdp.clips == [{"x": 3.0, "y": 4.0, "width": 1600, "height": 900, "scale": pytest.approx(0.8 / 1.5)}]
 
 
-def test_capture_scale_downscale() -> None:
-    assert _capture_scale(width=640, css_width=1600, zoom=0.8) == pytest.approx(0.5)
+async def test_shot_reports_measured_scale_and_size(monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> None:
+    _settings(monkeypatch, tmp_path, "{}")
+    monkeypatch.setattr("py_brave_mcp.browser.embeds_forbidden", lambda *a, **k: False)
+    brave = Brave(headless=True)
+    monkeypatch.setattr(brave, "_visible", lambda url, settings: True)
+    page = _FakeShotPage(2560, 1440, 1.0)
+    result = await brave.shot(page, None, session="s")  # type: ignore[arg-type]
+    assert result["buffer"] == b"PNG"
+    assert result["mimeType"] == "image/png"
+    assert result["scale"] == pytest.approx(0.75)
+    assert result["viewport"] == {"width": 2560, "height": 1440}
+    assert (result["imageWidth"], result["imageHeight"]) == (1920, 1080)
+    assert page.cdp.clips[0]["scale"] == pytest.approx(0.75)
+
+    narrow = await brave.shot(page, 640, session="s")  # type: ignore[arg-type]
+    assert narrow["mimeType"] == "image/jpeg"
+    assert narrow["scale"] == pytest.approx(0.25)
+    assert (narrow["imageWidth"], narrow["imageHeight"]) == (640, 360)
 
 
-def test_capture_scale_zoom_1_0() -> None:
-    assert _capture_scale(width=640, css_width=1280, zoom=1.0) == pytest.approx(0.5)
+async def test_save_shot_native_by_default_and_width_capped(monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> None:
+    _settings(monkeypatch, tmp_path, "{}")
+    monkeypatch.setattr("py_brave_mcp.browser.embeds_forbidden", lambda *a, **k: False)
+    brave = Brave(headless=True)
+    page = _FakeShotPage(1600, 900, 1.0)
+    _, w, h = await brave._save_shot(page, full_page=False, width=None, fmt="png")  # type: ignore[arg-type]
+    assert page.cdp.clips[-1]["scale"] == 1.0
+    assert (w, h) == (1600, 900)
+    _, w, h = await brave._save_shot(page, full_page=False, width=640, fmt="png")  # type: ignore[arg-type]
+    assert page.cdp.clips[-1]["scale"] == pytest.approx(0.4)
+    assert (w, h) == (640, 360)
+    _, w, h = await brave._save_shot(page, full_page=False, width=1280, fmt="png")  # type: ignore[arg-type]
+    assert page.cdp.clips[-1]["scale"] == pytest.approx(0.8)
+    assert (w, h) == (1280, 720)
+    hi = _FakeShotPage(1600, 900, 2.0)
+    _, w, h = await brave._save_shot(hi, full_page=False, width=None, fmt="png")  # type: ignore[arg-type]
+    assert hi.cdp.clips[-1]["scale"] == 1.0
+    assert (w, h) == (3200, 1800)
 
 
-def test_brave_init_does_not_validate_zoom(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_zoom_env_is_ignored_with_one_warning(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
     monkeypatch.setenv("BRAVE_MCP_ZOOM", "abc")
-    brave = Brave(headless=True)
-    assert brave._zoom == 0.8
+    monkeypatch.delenv("BRAVE_BIN", raising=False)
+    monkeypatch.setattr(shutil, "which", lambda name: "/usr/bin/brave-browser")
+    brave = Brave(headless=False)
+
+    class _Boom(Exception):
+        pass
+
+    def fail_start() -> Any:
+        raise _Boom
+
+    monkeypatch.setattr("py_brave_mcp.browser.async_playwright", fail_start)
+    for _ in range(2):
+        with pytest.raises(_Boom):
+            await brave._launch()
+    err = capsys.readouterr().err
+    assert err.count("BRAVE_MCP_ZOOM is ignored") == 1
 
 
-def test_viewport_size_from_zoom() -> None:
-    brave = Brave(headless=True)
-    brave._zoom = 0.8
-    assert brave.viewport() == {"width": 1600, "height": 900}
-    brave._zoom = 0.5
-    assert brave.viewport() == {"width": 2560, "height": 1440}
+async def test_zoom_env_never_raises_zoom_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("BRAVE_MCP_ZOOM", "abc")
+    monkeypatch.delenv("BRAVE_BIN", raising=False)
+    monkeypatch.setattr(shutil, "which", lambda name: None)
+    with pytest.raises(BrowserError, match="brave-browser not found"):
+        await Brave(headless=True)._launch()
 
 
 # --- page scripts ------------------------------------------------------------
@@ -692,16 +786,24 @@ async def test_click_with_screenshot_returns_image(monkeypatch: pytest.MonkeyPat
     monkeypatch.setattr(brave, "point", point)
 
     async def shot(page: Any, width: int | None, *, session: str = "default") -> dict[str, Any]:
-        return {"buffer": b"\x89PNG", "mimeType": "image/png"}
+        return {
+            "buffer": b"\x89PNG",
+            "mimeType": "image/png",
+            "scale": 0.75,
+            "viewport": {"width": 2560, "height": 1440},
+            "imageWidth": 1920,
+            "imageHeight": 1080,
+        }
 
     monkeypatch.setattr(brave, "shot", shot)
-    monkeypatch.setattr(brave, "viewport", lambda: {"width": 1600, "height": 900})
 
     result = await brave.call("click", {"tabId": "t", "x": 10, "y": 20, "screenshot": True}, session="s")
     assert "image" in result
     assert result["mimeType"] == "image/png"
-    assert result["imageWidth"] == 1280
-    assert result["imageHeight"] == 720
+    assert result["scale"] == 0.75
+    assert result["viewport"] == {"width": 2560, "height": 1440}
+    assert result["imageWidth"] == 1920
+    assert result["imageHeight"] == 1080
 
 
 async def test_action_screenshot_refused_meta(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -884,6 +986,86 @@ async def test_goto_clears_token_on_raise() -> None:
     with pytest.raises(RuntimeError):
         await brave._goto(page, "https://x")  # type: ignore[arg-type]
     assert page not in brave._pending_nav  # type: ignore[comparison-overlap]
+
+
+# --- screenshot scale -> coordinate conversion ---------------------------------
+
+
+class _FakeCoordPage(_FakeEvalPage):
+    url = "https://example.com"
+
+
+def _coord_brave(monkeypatch: pytest.MonkeyPatch, page: Any) -> Brave:
+    brave = Brave(headless=True)
+    monkeypatch.setattr(brave, "page", _stub_page_sess(page))
+    monkeypatch.setattr("py_brave_mcp.browser.embeds_forbidden", lambda *a, **k: False)
+    return brave
+
+
+async def test_point_divides_xy_by_stored_scale(monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> None:
+    _settings(monkeypatch, tmp_path, "{}")
+    page = _FakeCoordPage({"width": 2560, "height": 1440, "dpr": 1.0, "x": 0, "y": 0})
+    brave = _coord_brave(monkeypatch, page)
+    brave._shot_scale[page] = {"scale": 0.75, "cssWidth": 2560, "cssHeight": 1440}  # type: ignore[index]
+    target = await brave.point(_fake_session(), "t", {"x": 960, "y": 540})
+    assert target["page"] is page
+    assert target["x"] == pytest.approx(1280.0)
+    assert target["y"] == pytest.approx(720.0)
+
+
+async def test_point_raises_when_window_resized(monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> None:
+    _settings(monkeypatch, tmp_path, "{}")
+    page = _FakeCoordPage({"width": 1920, "height": 1080, "dpr": 1.0, "x": 0, "y": 0})
+    brave = _coord_brave(monkeypatch, page)
+    brave._shot_scale[page] = {"scale": 0.8, "cssWidth": 1600, "cssHeight": 900}  # type: ignore[index]
+    with pytest.raises(BrowserError, match=r"The window was resized; take a new screenshot\."):
+        await brave.point(_fake_session(), "t", {"x": 10, "y": 10})
+
+
+async def test_point_without_screenshot_uses_css_pixels(monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> None:
+    _settings(monkeypatch, tmp_path, "{}")
+    page = _FakeCoordPage({"width": 1600, "height": 900, "dpr": 1.0, "x": 0, "y": 0})
+    brave = _coord_brave(monkeypatch, page)
+    target = await brave.point(_fake_session(), "t", {"x": 100, "y": 200})
+    assert (target["x"], target["y"]) == (100.0, 200.0)
+    with pytest.raises(BrowserError, match="Point outside the visible area"):
+        await brave.point(_fake_session(), "t", {"x": 1700, "y": 10})
+
+
+async def test_shot_stores_scale_and_save_shot_does_not(monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> None:
+    _settings(monkeypatch, tmp_path, "{}")
+    monkeypatch.setattr("py_brave_mcp.browser.embeds_forbidden", lambda *a, **k: False)
+    brave = Brave(headless=True)
+    monkeypatch.setattr(brave, "_visible", lambda url, settings: True)
+    page = _FakeShotPage(2560, 1440, 1.0)
+    await brave._save_shot(page, full_page=False, width=None, fmt="png")  # type: ignore[arg-type]
+    assert page not in brave._shot_scale  # type: ignore[comparison-overlap]
+    await brave.shot(page, None, session="s")  # type: ignore[arg-type]
+    stored = brave._shot_scale[page]  # type: ignore[index]
+    assert stored["scale"] == pytest.approx(0.75)
+    assert (stored["cssWidth"], stored["cssHeight"]) == (2560, 1440)
+
+
+async def test_goto_forget_page_and_history_clear_stored_scale(monkeypatch: pytest.MonkeyPatch) -> None:
+    entry = {"scale": 0.8, "cssWidth": 1600, "cssHeight": 900}
+    brave = Brave(headless=True)
+
+    goto_page = _FakeGotoPage(fail=False)
+    brave._shot_scale[goto_page] = dict(entry)  # type: ignore[index]
+    await brave._goto(goto_page, "https://x")  # type: ignore[arg-type]
+    assert goto_page not in brave._shot_scale  # type: ignore[comparison-overlap]
+
+    gone = FakePage()
+    brave._shot_scale[gone] = dict(entry)  # type: ignore[index]
+    await brave._forget_page(_fake_session(), gone, "t")  # type: ignore[arg-type]
+    assert gone not in brave._shot_scale  # type: ignore[comparison-overlap]
+
+    hist = _FakeHistoryPage({"currentIndex": 0, "entries": [{}]})
+    brave._shot_scale[hist] = dict(entry)  # type: ignore[index]
+    monkeypatch.setattr(brave, "_session_context", _stub_session(_fake_session()))
+    monkeypatch.setattr(brave, "page", _stub_page_sess(hist))
+    await brave.call("history", {"tabId": "t", "action": "reload"}, session="s")
+    assert hist not in brave._shot_scale  # type: ignore[comparison-overlap]
 
 
 class FakeRoute:

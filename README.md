@@ -4,7 +4,7 @@ A local MCP server that gives AI agents token-efficient access to a dedicated Br
 
 ## Status
 
-The project is **working**. The server, its 19 tools, the admin CLI and the shared daemon are implemented and tested: 294 unit tests, plus a local end-to-end smoke test (`scripts/smoke.py`) that drives a real Brave. CI checks the code only and does not run a browser, so browser behaviour is verified locally with `scripts/smoke.py`.
+The project is **working**. The server, its 19 tools, the admin CLI and the shared daemon are implemented and tested: 305 unit tests, plus a local end-to-end smoke test (`scripts/smoke.py`) that drives a real Brave. CI checks the code only and does not run a browser, so browser behaviour is verified locally with `scripts/smoke.py`.
 
 ## What it is
 
@@ -73,7 +73,7 @@ Read-only and write behaviour:
 
 **Browser or plain fetch.** Use the browser tools for pages that need JavaScript, clicks, pagination or "load more", forms, logins or screenshots, for pages that block plain fetching, and when you want to watch a browser. `websearch`, `webfetch` or `curl` are fine for plain search and for static pages and APIs.
 
-**The `screenshot` option.** `brave_click`, `brave_hover`, `brave_drag`, `brave_key`, `brave_navigate`, `brave_open` and `brave_history` accept a `screenshot` option. `true` returns a full-size screenshot; an integer from 320 to 1280 returns a screenshot downscaled to that width. If a page embeds a blocked site, the action still succeeds, and the result's meta says `"screenshot": "refused: ..."`.
+**The `screenshot` option.** `brave_click`, `brave_hover`, `brave_drag`, `brave_key`, `brave_navigate`, `brave_open` and `brave_history` accept a `screenshot` option. `true` returns a budget-sized screenshot (it fits 1280×720 = 921,600 px, aspect kept); an integer from 320 to 1280 returns a JPEG exactly that width. If a page embeds a blocked site, the action still succeeds, and the result's meta says `"screenshot": "refused: ..."`.
 
 **`brave_trace` and sources.** `brave_trace` keeps only URLs that the session actually visited (redacted), returns them with the agent's one-line summaries, and reports the rest as rejected. It records only pages opened in the browser: URLs fetched by `websearch`, `webfetch` or `curl` never go into `brave_trace`. The convention is that an agent ends its reply with one line, `Sources: <url> · <url>`, listing every URL the answer relies on, whichever route fetched it. Page titles and page text that `brave_trace` returns are untrusted data.
 
@@ -125,21 +125,18 @@ Environment variables:
 | `BRAVE_MCP_UPLOAD_DIR` | `~/.local/share/py-brave-mcp/uploads` | Folder that uploads are read from. You must create it; uploads fail until it exists. |
 | `BRAVE_MCP_RUNTIME_DIR` | `/tmp/py-brave-mcp-<uid>` | Runtime directory holding the daemon socket. |
 | `BRAVE_BIN` | `brave-browser` found on `PATH` | Path to the Brave executable. |
-| `BRAVE_MCP_ZOOM` | `0.8` | Device scale factor for browser contexts. Valid range `0.5` to `1.0`; an invalid value is an error at launch. See [Zoom](#zoom). |
 | `BRAVE_MCP_SCREENSHOT_DIRS` | unset | Colon-separated list of **absolute** folders that screenshots may be saved into. Empty and relative entries are ignored. If none remain, the default folder is used. |
 | `BRAVE_MCP_VIEW_DIRS` | unset | Colon-separated list of **absolute** folders that local `file://` pages may be served from, in addition to the system temp directory and the project folder. Empty and relative entries are ignored. See [Local web pages](#local-web-pages). |
 | `BRAVE_MCP_SCREENSHOT_LOG` | unset | Set to `1` to enable the opt-in audit trail of screenshots. See [Screenshots and saving](#screenshots-and-saving). |
 
-## Zoom
-
-`BRAVE_MCP_ZOOM` sets the device scale factor of every browser context. The default is `0.8`, and the valid range is `0.5` to `1.0`. An invalid value makes the server fail at launch.
-
-The default screenshot is always 1280×720 device pixels, whatever the zoom. Coordinates passed to coordinate-based tools map to the page with `css = px / zoom`.
-
 ## Screenshots and saving
 
-- **Default size.** `brave_screenshot` returns an image of 1280×720 device pixels. Its `width` option (320 to 1280) downscales it. The `screenshot` option on the action tools is described under [Tools](#tools).
-- **Saving to a file.** `brave_save_screenshot(tabId, path, fullPage=false, width?, overwrite=false)` writes a `.png`, `.jpg` or `.jpeg` file.
+- **The page follows the window.** Browser contexts are created with no fixed viewport, so the page fills the real Brave window. In headless mode the Xvfb screen is 1920×1080, and the Brave window is sized (measured and corrected over CDP) so the page content area is 1600×900 CSS pixels.
+- **Screenshots fit a pixel budget.** `brave_screenshot` and the `screenshot` option on the action tools fit a soft budget of 1280×720 = 921,600 px, keep the window's aspect ratio, and never upscale beyond native resolution. By default the effective scale is `e = min(dpr, max(0.75, sqrt(921600 / (cssW × cssH))))`, where `0.75` is the readability floor. With an explicit `width`, `e = min(dpr, width / cssW)`. The image is captured through CDP `clip.scale`, so Chromium re-renders at that scale and no bitmap is resampled. An integer `width` from 320 to 1280 makes the image exactly that width.
+- **Each result reports its size.** Results carry `scale` (output px per CSS px), `viewport` (CSS width/height), `imageWidth` and `imageHeight`.
+- **Coordinates use the last screenshot.** `brave_click`, `brave_hover` and `brave_drag` take `x` and `y` in the pixel space of the last `brave_screenshot` of that tab; the server divides by that screenshot's `scale`. If no screenshot was taken for the tab, `x` and `y` are CSS pixels. If the window was resized since that screenshot, the server returns "The window was resized; take a new screenshot." The old `screenshotWidth` option is removed.
+- **Reading text from an image.** Screenshots are reliable for layout, prose and numbers. Random codes containing look-alike characters (0/O, 1/l/I, 5/S, 8/B, rn/m) can be misread from an image at any size. Use brave_read for exact strings.
+- **Saving to a file.** `brave_save_screenshot(tabId, path, fullPage=false, width?, overwrite=false)` writes a `.png`, `.jpg` or `.jpeg` file at native resolution (device pixels); an explicit `width` still downscales it, and a full-page capture is native.
   - It writes only inside the screenshot folders. These are the folders in `BRAVE_MCP_SCREENSHOT_DIRS`, or the default folder `~/.local/share/py-brave-mcp/screenshots` (created with mode `0700`) if that variable is not set.
   - A relative `path` is placed under the first screenshot folder. An absolute `path` must be inside one of the folders.
   - Symlinks are never followed. Files are created with mode `0600`.

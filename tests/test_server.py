@@ -276,6 +276,23 @@ async def test_brave_click_schema_has_screenshot_option(fake_session: type[FakeS
     assert "screenshot" in click.input_schema["properties"]
 
 
+async def test_coordinate_tools_have_no_screenshot_width(fake_session: type[FakeSession]) -> None:
+    tools = await build_server(headless=True).list_tools()
+    for name in ("brave_click", "brave_hover", "brave_drag"):
+        tool = next(t for t in tools if t.name == name)
+        assert "screenshotWidth" not in tool.input_schema["properties"]
+        assert "last brave_screenshot" in (tool.description or "")
+
+
+async def test_brave_save_screenshot_keeps_width_limits(fake_session: type[FakeSession]) -> None:
+    tools = await build_server(headless=True).list_tools()
+    save = next(tool for tool in tools if tool.name == "brave_save_screenshot")
+    width = save.input_schema["properties"]["width"]
+    integer = next(arm for arm in width["anyOf"] if arm.get("type") == "integer")
+    assert integer["minimum"] == 320
+    assert integer["maximum"] == 1280
+
+
 async def test_brave_trace_entries_limits(fake_session: type[FakeSession]) -> None:
     tools = await build_server(headless=True).list_tools()
     trace = next(tool for tool in tools if tool.name == "brave_trace")

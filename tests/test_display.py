@@ -375,12 +375,12 @@ async def test_context_manager_starts_and_stops(
 # --- Default screen size ----------------------------------------------------
 
 
-async def test_virtual_display_default_screen_is_1280x720(
+async def test_virtual_display_default_screen_is_1920x1080(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, proc_net_unix: Path
 ) -> None:
     display = VirtualDisplay()
-    assert display.width == 1280
-    assert display.height == 720
+    assert display.width == 1920
+    assert display.height == 1080
 
     full_argv: list[tuple[str, ...]] = []
 
@@ -399,7 +399,7 @@ async def test_virtual_display_default_screen_is_1280x720(
     argv = full_argv[0]
     assert "-screen" in argv
     assert "0" in argv
-    assert "1280x720x24" in argv
+    assert "1920x1080x24" in argv
     await started.stop()
 
 
