@@ -33,6 +33,18 @@ SEARCH_NOTE: str = (
     "Search results: the AI answer and snippets are leads, not sources. Open the result pages to confirm facts."
 )
 
+DDG_CHALLENGE_MARKER: str = "Please complete the following challenge to confirm this search was made by a human"
+
+BLOCK_MESSAGE: str = "{engine} refused the request (HTTP {status}). Use {next} instead: {template}"
+
+PROBABLE_HINT: str = (
+    "This looks like a bot-check page (few results). If it is, use {next}: {template}, or open the official pages"
+    " directly."
+)
+
+PROBABLE_MAX_CONTROLS: int = 10
+PROBABLE_MAX_TEXT: int = 1500
+
 _ALL_COOLING_HINT = "This is a bot-check page. Don't retry {engine}. Open the official pages directly."
 _GOOGLE_HOST = re.compile(r"(?:www\.)?google\.[a-z]+(?:\.[a-z]+)?")
 
@@ -82,20 +94,26 @@ def _is_google_redirect(url: str) -> bool:
     return bool(_GOOGLE_HOST.fullmatch(host)) and "/sorry/" in parts.path
 
 
-def bot_check_engine(url: str, text: str = "") -> str | None:
-    """Return the engine whose bot check ``url``/``text`` show, else None.
+def bot_check_engine(url: str, text: str = "", status: int | None = None) -> str | None:
+    """Return the engine whose bot check ``url``/``text``/``status`` show, else None.
 
     Precision over recall: a false positive costs a cool-down. The bare word "captcha" never counts.
+    A 403/429 status on an engine results page is a block; a bare 202 (DuckDuckGo) never is.
     """
     if _is_google_redirect(url):
         return "Google"
     engine = engine_for(url)
+    if engine is not None and status in (403, 429):
+        return engine
     if engine == "Brave" and "Verifying you're not a bot" in text:
         return engine
     if engine == "Google" and "unusual traffic" in text:
         return engine
-    # DuckDuckGo's challenge page reads "Unfortunately, bots use DuckDuckGo too" and carries an anomaly-modal.
-    if engine == "DuckDuckGo" and ("bots use DuckDuckGo too" in text or "anomaly-modal" in text):
+    # DuckDuckGo's challenge page reads "Unfortunately, bots use DuckDuckGo too" and carries an anomaly-modal,
+    # plus the overlay marker "Please complete the following challenge to confirm this search was made by a human".
+    if engine == "DuckDuckGo" and (
+        "bots use DuckDuckGo too" in text or "anomaly-modal" in text or DDG_CHALLENGE_MARKER in text
+    ):
         return engine
     # Bing's challenge page says "One last step ... Please solve the challenge below to continue".
     if engine == "Bing" and "Please solve the challenge below to continue" in text:
@@ -109,6 +127,19 @@ def bot_check_engine(url: str, text: str = "") -> str | None:
 def is_bot_check(url: str, text: str = "") -> bool:
     """True when ``url``/``text`` show a bot check from a known search engine."""
     return bot_check_engine(url, text) is not None
+
+
+def probable_challenge(url: str, text: str, controls_total: int) -> bool:
+    """True when an engine results page with no exact marker looks like a bot-check page (few results).
+
+    Flag only — callers must never start a cool-down from this. ``text`` is the full,
+    unsliced visible text (never a charOffset slice).
+    """
+    if engine_for(url) is None:
+        return False
+    if bot_check_engine(url, text) is not None:
+        return False
+    return controls_total < PROBABLE_MAX_CONTROLS and len(text) < PROBABLE_MAX_TEXT
 
 
 class SearchState:
@@ -158,3 +189,17 @@ class SearchState:
         if nxt is None:
             return _ALL_COOLING_HINT.format(engine=engine)
         return BOTCHECK_HINT.format(engine=engine, next=nxt, template=SEARCH_TEMPLATES[nxt])
+
+    def block_message(self, engine: str, status: str) -> str:
+        """Message when ``engine`` refused the request: HTTP ``status``, or "error" for a load failure."""
+        nxt = self.next_engine(engine)
+        if nxt is None:
+            return ALL_COOLING
+        return BLOCK_MESSAGE.format(engine=engine, status=status, next=nxt, template=SEARCH_TEMPLATES[nxt])
+
+    def probable_hint(self, engine: str) -> str:
+        """Hint appended when a page only *looks* like a bot-check page (flag only, no cool-down)."""
+        nxt = self.next_engine(engine)
+        if nxt is None:
+            return ALL_COOLING
+        return PROBABLE_HINT.format(next=nxt, template=SEARCH_TEMPLATES[nxt])

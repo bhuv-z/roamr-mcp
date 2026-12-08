@@ -68,7 +68,7 @@ from py_brave_mcp.local_view import (
     virtual_url,
 )
 from py_brave_mcp.page_scripts import COLLECT, DESCRIBE, SOURCE
-from py_brave_mcp.search_engines import SEARCH_NOTE, SearchState, bot_check_engine, engine_for
+from py_brave_mcp.search_engines import SEARCH_NOTE, SearchState, bot_check_engine, engine_for, probable_challenge
 from py_brave_mcp.settings import Settings, agent_visible, load_settings
 
 _log = logging.getLogger(__name__)
@@ -185,13 +185,41 @@ class Brave:
         self._shot_scale: WeakKeyDictionary[Page, dict[str, float]] = WeakKeyDictionary()
         self._search = SearchState()  # daemon-wide search throttle and bot-check cool-down
 
-    def _bot_check_fields(self, url: str, text: str = "") -> dict[str, Any]:
+    def _bot_check_fields(self, url: str, text: str = "", status: int | None = None) -> dict[str, Any]:
         """Result fields flagging a bot check (and recording the cool-down), or ``{}``."""
-        engine = bot_check_engine(url, text)
+        engine = bot_check_engine(url, text, status)
         if engine is None:
             return {}
         self._search.record_bot_check(engine)
         return {"botCheck": True, "hint": self._search.botcheck_hint(engine)}
+
+    def _goto_failure(self, href: str, error: BaseException) -> BaseException:
+        """A goto error on an engine results page becomes a block ``BrowserError``; otherwise it re-raises unchanged."""
+        engine = engine_for(href)
+        if engine is not None and "ERR_HTTP_RESPONSE_CODE_FAILURE" in str(error):
+            self._search.record_bot_check(engine)
+            return BrowserError(self._search.block_message(engine, "error"))
+        return error
+
+    def _probable_fields(self, url: str, text: str, controls_total: int) -> dict[str, Any]:
+        """Probable-challenge fields (flag only, never a cool-down) when a page only *looks* like a bot check."""
+        if not probable_challenge(url, text, controls_total):
+            return {}
+        engine = engine_for(url)
+        if engine is None:
+            return {}
+        return {"botCheck": True, "probable": True, "hint": self._search.probable_hint(engine)}
+
+    async def _log_probable(self, page: Page, href: str) -> None:
+        """Log one warning (stderr) when the probable check fires: engine, title, redacted URL — no body text."""
+        engine = engine_for(href)
+        if engine is None:
+            return
+        try:
+            title = (await page.title())[:120]
+        except Exception:
+            title = ""
+        _log.warning("probable bot check on %s (%r): %s", engine, title, redact_url(page.url))
 
     @staticmethod
     def _sources_line(sess: _Session, accepted: list[dict[str, str]]) -> str:
@@ -266,13 +294,15 @@ class Brave:
             return True
         return is_virtual_origin(frame.url)  # subresource: requesting frame must be virtual
 
-    async def _goto(self, page: Page, href: str) -> None:
+    async def _goto(self, page: Page, href: str) -> int | None:
         self._pending_nav[page] = href
+        response: Response | None = None
         try:
-            await page.goto(href, wait_until="domcontentloaded", timeout=15000)
+            response = await page.goto(href, wait_until="domcontentloaded", timeout=15000)
         finally:
             self._pending_nav.pop(page, None)
             self._shot_scale.pop(page, None)
+        return response.status if response is not None else None
 
     def _open_target(self, url: str, *, cwd: str | None, view_dirs: list[str]) -> str:
         """Map a file:// URL to the virtual URL (pre-checking it), else validate http(s)."""
@@ -709,6 +739,11 @@ class Brave:
                 "frames": frames,
                 **self._bot_check_fields(href, raw),
             }
+            if "botCheck" not in read_result:
+                probable = self._probable_fields(href, full, len(items))
+                if probable:
+                    read_result.update(probable)
+                    await self._log_probable(page, href)
             if engine_for(href) is not None:
                 read_result["note"] = SEARCH_NOTE
             return read_result
@@ -1250,6 +1285,7 @@ class Brave:
             settings = load_settings()
             before = set(sess.visited)
             failed: BaseException | None = None
+            status: int | None = None
             if engine_for(href) is not None:
                 await self._search.wait_gap()
             if method == "open":
@@ -1258,14 +1294,14 @@ class Brave:
                 first = sess.first_navigation
                 sess.first_navigation = False
                 try:
-                    await self._goto(page, href)
+                    status = await self._goto(page, href)
                 except TargetClosedError as error:
                     if first:
                         sess.opened.discard(page)
                         page = await sess.context.new_page()
                         sess.opened.add(page)
                         try:
-                            await self._goto(page, href)
+                            status = await self._goto(page, href)
                         except Exception as retry_error:
                             failed = retry_error
                     else:
@@ -1275,7 +1311,7 @@ class Brave:
             else:
                 page = await self.page(sess, args["tabId"])
                 try:
-                    await self._goto(page, href)
+                    status = await self._goto(page, href)
                 except Exception as error:
                     failed = error
             if failed is None:
@@ -1286,7 +1322,7 @@ class Brave:
                     with contextlib.suppress(Exception):
                         await page.close()
                 if failed is not None:
-                    raise failed
+                    raise self._goto_failure(href, failed)
                 raise BrowserError(HIDDEN)
             closed: dict[str, str] | None = None
             if method == "open":
@@ -1296,7 +1332,7 @@ class Brave:
                 "tabId": self._id(sess.pages, page, "tab"),
                 "url": page.url,
                 "visited": self._new_visits(sess, before),
-                **self._bot_check_fields(page.url),
+                **self._bot_check_fields(page.url, "", status),
             }
             if closed is not None:
                 nav_result["closedTab"] = closed

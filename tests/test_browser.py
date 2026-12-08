@@ -9,6 +9,7 @@ Playwright layer is replaced with small fakes.
 """
 
 import asyncio
+import logging
 import shutil
 import time
 from datetime import UTC, datetime
@@ -653,6 +654,10 @@ _SOURCE_HTML = '<html><body><script id="embedded">{"marker":"SOURCE_OK"}</script
 class _SourcePage:
     def __init__(self) -> None:
         self.frames: list[Any] = []
+        self.url = "https://example.com"
+
+    async def title(self) -> str:
+        return "Page title"
 
 
 class _SourceFrame:
@@ -964,14 +969,16 @@ async def test_allow_local_request_allows(request_: FakeRequest, token: tuple[Fa
 
 
 class _FakeGotoPage:
-    def __init__(self, *, fail: bool) -> None:
+    def __init__(self, *, fail: bool = False, status: int | None = None) -> None:
         self._fail = fail
+        self._status = status
         self.calls = 0
 
-    async def goto(self, *args: Any, **kwargs: Any) -> None:
+    async def goto(self, *args: Any, **kwargs: Any) -> Any:
         self.calls += 1
         if self._fail:
             raise RuntimeError("boom")
+        return SimpleNamespace(status=self._status) if self._status is not None else None
 
 
 async def test_goto_clears_token_on_success() -> None:
@@ -988,6 +995,19 @@ async def test_goto_clears_token_on_raise() -> None:
     with pytest.raises(RuntimeError):
         await brave._goto(page, "https://x")  # type: ignore[arg-type]
     assert page not in brave._pending_nav  # type: ignore[comparison-overlap]
+
+
+async def test_goto_returns_response_status() -> None:
+    brave = Brave(headless=True)
+    page = _FakeGotoPage(status=403)
+    assert await brave._goto(page, "https://x") == 403  # type: ignore[arg-type]
+    assert page not in brave._pending_nav  # type: ignore[comparison-overlap]
+
+
+async def test_goto_returns_none_without_response() -> None:
+    brave = Brave(headless=True)
+    page = _FakeGotoPage()
+    assert await brave._goto(page, "https://x") is None  # type: ignore[arg-type]
 
 
 # --- screenshot scale -> coordinate conversion ---------------------------------
@@ -1289,13 +1309,17 @@ _BRAVE_SEARCH = "https://search.brave.com/search?q=x"
 
 
 class _NavPage:
-    """A page whose goto succeeds and whose url is fixed."""
+    """A page whose goto succeeds (optionally with a status) or raises (optionally an error)."""
 
-    def __init__(self, url: str) -> None:
+    def __init__(self, url: str, *, status: int | None = None, error: BaseException | None = None) -> None:
         self.url = url
+        self._status = status
+        self._error = error
 
-    async def goto(self, *args: Any, **kwargs: Any) -> None:
-        pass
+    async def goto(self, *args: Any, **kwargs: Any) -> Any:
+        if self._error is not None:
+            raise self._error
+        return SimpleNamespace(status=self._status) if self._status is not None else None
 
 
 class _NavContext:
@@ -1355,6 +1379,81 @@ async def test_open_flags_google_sorry_redirect(monkeypatch: pytest.MonkeyPatch,
     assert brave._search.cooling("Google") is True
 
 
+async def test_open_rendered_403_flags_bot_check_and_cools_down(monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> None:
+    _settings(monkeypatch, tmp_path, "{}")
+    brave = Brave(headless=True)
+    _record_gap(monkeypatch, brave)
+    sess = _fake_session(context=_NavContext(_NavPage(_BRAVE_SEARCH, status=403)))
+    monkeypatch.setattr(brave, "_session_context", _stub_session(sess))
+    result = await brave.call("open", {"url": _BRAVE_SEARCH}, session="s")
+    assert result["botCheck"] is True
+    assert result["hint"]
+    assert "probable" not in result
+    assert brave._search.cooling("Brave") is True
+
+
+async def test_open_rendered_429_flags_bot_check_and_cools_down(monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> None:
+    _settings(monkeypatch, tmp_path, "{}")
+    brave = Brave(headless=True)
+    _record_gap(monkeypatch, brave)
+    sess = _fake_session(context=_NavContext(_NavPage(_BRAVE_SEARCH, status=429)))
+    monkeypatch.setattr(brave, "_session_context", _stub_session(sess))
+    result = await brave.call("open", {"url": _BRAVE_SEARCH}, session="s")
+    assert result["botCheck"] is True
+    assert brave._search.cooling("Brave") is True
+
+
+async def test_open_rendered_403_on_non_engine_url_does_nothing(monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> None:
+    _settings(monkeypatch, tmp_path, "{}")
+    brave = Brave(headless=True)
+    sess = _fake_session(context=_NavContext(_NavPage("https://example.com/", status=403)))
+    monkeypatch.setattr(brave, "_session_context", _stub_session(sess))
+    result = await brave.call("open", {"url": "https://example.com/"}, session="s")
+    assert "botCheck" not in result
+    assert brave._search.cooling("Brave") is False
+
+
+async def test_open_goto_failure_on_engine_url_blocks(monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> None:
+    _settings(monkeypatch, tmp_path, "{}")
+    brave = Brave(headless=True)
+    _record_gap(monkeypatch, brave)
+    error = RuntimeError("net::ERR_HTTP_RESPONSE_CODE_FAILURE at https://search.brave.com/search?q=x")
+    sess = _fake_session(context=_NavContext(_NavPage(_BRAVE_SEARCH, error=error)))
+    monkeypatch.setattr(brave, "_session_context", _stub_session(sess))
+    with pytest.raises(BrowserError) as exc:
+        await brave.call("open", {"url": _BRAVE_SEARCH}, session="s")
+    assert str(exc.value) == brave._search.block_message("Brave", "error")
+    assert brave._search.cooling("Brave") is True
+
+
+async def test_navigate_goto_failure_on_non_engine_url_reraised(monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> None:
+    _settings(monkeypatch, tmp_path, "{}")
+    brave = Brave(headless=True)
+    error = RuntimeError("net::ERR_HTTP_RESPONSE_CODE_FAILURE at https://example.com/")
+    page = _NavPage("https://example.com/", error=error)
+    sess = _fake_session(context=_NavContext(page))
+    monkeypatch.setattr(brave, "_session_context", _stub_session(sess))
+    monkeypatch.setattr(brave, "page", _stub_page_sess(page))
+    with pytest.raises(RuntimeError) as exc:
+        await brave.call("navigate", {"url": "https://example.com/", "tabId": "t"}, session="s")
+    assert exc.value is error  # unchanged, not wrapped
+    assert brave._search.cooling("Brave") is False
+    assert brave._search.cooling("DuckDuckGo") is False
+
+
+async def test_open_goto_failure_plain_error_reraised(monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> None:
+    _settings(monkeypatch, tmp_path, "{}")
+    brave = Brave(headless=True)
+    _record_gap(monkeypatch, brave)
+    error = RuntimeError("boom")
+    sess = _fake_session(context=_NavContext(_NavPage(_BRAVE_SEARCH, error=error)))
+    monkeypatch.setattr(brave, "_session_context", _stub_session(sess))
+    with pytest.raises(RuntimeError) as exc:
+        await brave.call("open", {"url": _BRAVE_SEARCH}, session="s")
+    assert exc.value is error  # unchanged, not wrapped
+    assert brave._search.cooling("Brave") is False
+
+
 async def test_history_flags_bot_check_from_url(monkeypatch: pytest.MonkeyPatch) -> None:
     brave = Brave(headless=True)
     page = _FakeHistoryPage({"currentIndex": 0, "entries": [{}]}, url="https://consent.google.com/x")
@@ -1370,8 +1469,8 @@ async def _empty_properties() -> dict[str, Any]:
 
 
 class _ReadResult:
-    def __init__(self, href: str, text: str) -> None:
-        self._data = {"href": href, "text": text, "items": []}
+    def __init__(self, href: str, text: str, items: list[dict[str, Any]] | None = None) -> None:
+        self._data = {"href": href, "text": text, "items": items if items is not None else []}
 
     async def evaluate(self, expr: str) -> dict[str, Any]:
         return self._data
@@ -1384,16 +1483,24 @@ class _ReadResult:
 
 
 class _ReadFrame:
-    def __init__(self, href: str, text: str) -> None:
-        self.result = _ReadResult(href, text)
+    def __init__(self, href: str, text: str, items: list[dict[str, Any]] | None = None) -> None:
+        self.result = _ReadResult(href, text, items)
 
     async def evaluate_handle(self, expr: str) -> _ReadResult:
         return self.result
 
 
-async def _read(monkeypatch: pytest.MonkeyPatch, brave: Brave, href: str, text: str) -> dict[str, Any]:
+async def _read(
+    monkeypatch: pytest.MonkeyPatch,
+    brave: Brave,
+    href: str,
+    text: str,
+    items: list[dict[str, Any]] | None = None,
+    args: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     fake_page = _SourcePage()
-    fake_frame = _ReadFrame(href, text)
+    fake_page.url = href
+    fake_frame = _ReadFrame(href, text, items)
 
     async def frame(sess: Any, tab_id: str, frame_id: str | None) -> tuple[Any, Any, Any]:
         return fake_page, fake_frame, SimpleNamespace(blocked=[])
@@ -1401,12 +1508,15 @@ async def _read(monkeypatch: pytest.MonkeyPatch, brave: Brave, href: str, text: 
     monkeypatch.setattr(brave, "frame", frame)
     monkeypatch.setattr(brave, "_visible", lambda url, settings: True)
     monkeypatch.setattr(brave, "unchanged", lambda page, frame, settings: True)
-    return await brave.read(_fake_session(), {"tabId": "t"})
+    read_args: dict[str, Any] = {"tabId": "t"}
+    if args:
+        read_args.update(args)
+    return await brave.read(_fake_session(), read_args)
 
 
 async def test_read_adds_note_only_on_search_results(monkeypatch: pytest.MonkeyPatch) -> None:
     brave = Brave(headless=True)
-    search = await _read(monkeypatch, brave, _BRAVE_SEARCH, "results")
+    search = await _read(monkeypatch, brave, _BRAVE_SEARCH, "x" * 1500)
     assert search["note"] == SEARCH_NOTE
     assert "botCheck" not in search
     other = await _read(monkeypatch, brave, "https://example.com/", "hello")
@@ -1421,6 +1531,67 @@ async def test_read_flags_bot_check_text(monkeypatch: pytest.MonkeyPatch) -> Non
     assert result["hint"]
     assert result["note"] == SEARCH_NOTE
     assert brave._search.cooling("Brave") is True
+
+
+async def test_read_probable_flag_sets_probable_and_hint_no_cooldown(monkeypatch: pytest.MonkeyPatch) -> None:
+    brave = Brave(headless=True)
+    result = await _read(monkeypatch, brave, _BRAVE_SEARCH, "sparse")
+    assert result["botCheck"] is True
+    assert result["probable"] is True
+    assert result["hint"] == brave._search.probable_hint("Brave")
+    assert result["note"] == SEARCH_NOTE
+    assert brave._search.cooling("Brave") is False
+
+
+async def test_read_probable_uses_unfiltered_control_count(monkeypatch: pytest.MonkeyPatch) -> None:
+    brave = Brave(headless=True)
+    items = [{"label": f"link{i}"} for i in range(12)]
+    result = await _read(
+        monkeypatch,
+        brave,
+        _BRAVE_SEARCH,
+        "sparse",
+        items=items,
+        args={"controlFilter": "zzz_nomatch"},
+    )
+    assert result["controlsTotal"] == 0  # the filter matches nothing
+    assert "probable" not in result  # but the unfiltered count (12) suppresses the flag
+    assert "botCheck" not in result
+
+
+async def test_read_source_skips_probable(monkeypatch: pytest.MonkeyPatch) -> None:
+    brave = Brave(headless=True)
+
+    class _Frame(_SourceFrame):
+        async def evaluate(self, expr: str) -> dict[str, str]:
+            return {"href": _BRAVE_SEARCH, "html": "<p>sparse</p>"}
+
+    async def frame(sess: Any, tab_id: str, frame_id: str | None) -> tuple[Any, Any, Any]:
+        return _SourcePage(), _Frame(), SimpleNamespace(blocked=[])
+
+    monkeypatch.setattr(brave, "frame", frame)
+    monkeypatch.setattr(brave, "_visible", lambda url, settings: True)
+    monkeypatch.setattr(brave, "unchanged", lambda page, frame, settings: True)
+    result = await brave.read(_fake_session(), {"tabId": "t", "source": True})
+    assert "probable" not in result
+    assert "botCheck" not in result
+
+
+async def test_read_probable_logs_once_with_redacted_url_and_no_body(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    brave = Brave(headless=True)
+    url = "https://search.brave.com/search?q=cats&token=SECRETVALUE"
+    with caplog.at_level(logging.WARNING, logger="py_brave_mcp.browser"):
+        result = await _read(monkeypatch, brave, url, "sparse body text")
+    assert result["probable"] is True
+    warnings = [r for r in caplog.records if r.name == "py_brave_mcp.browser" and r.levelno >= logging.WARNING]
+    assert len(warnings) == 1
+    message = warnings[0].getMessage()
+    assert "Brave" in message
+    assert "token=REDACTED" in message
+    assert "SECRETVALUE" not in message
+    assert "sparse body text" not in message
 
 
 async def test_read_source_adds_note_and_flags_bot_check(monkeypatch: pytest.MonkeyPatch) -> None:

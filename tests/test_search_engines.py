@@ -5,16 +5,22 @@ import pytest
 from py_brave_mcp import search_engines as se
 from py_brave_mcp.search_engines import (
     ALL_COOLING,
+    BLOCK_MESSAGE,
     BOTCHECK_HINT,
     COOLDOWN_REFUSAL,
     COOLDOWN_SECONDS,
+    DDG_CHALLENGE_MARKER,
     ENGINES,
+    PROBABLE_HINT,
+    PROBABLE_MAX_CONTROLS,
+    PROBABLE_MAX_TEXT,
     SEARCH_NOTE,
     SEARCH_TEMPLATES,
     SearchState,
     bot_check_engine,
     engine_for,
     is_bot_check,
+    probable_challenge,
 )
 
 
@@ -61,6 +67,14 @@ def test_constants() -> None:
     assert SEARCH_NOTE == (
         "Search results: the AI answer and snippets are leads, not sources. Open the result pages to confirm facts."
     )
+    assert PROBABLE_MAX_CONTROLS == 10
+    assert PROBABLE_MAX_TEXT == 1500
+    assert BLOCK_MESSAGE == "{engine} refused the request (HTTP {status}). Use {next} instead: {template}"
+    assert PROBABLE_HINT == (
+        "This looks like a bot-check page (few results). If it is, use {next}: {template}, or open the official pages"
+        " directly."
+    )
+    assert DDG_CHALLENGE_MARKER == "Please complete the following challenge to confirm this search was made by a human"
 
 
 @pytest.mark.parametrize(
@@ -124,6 +138,7 @@ YAHOO = "https://search.yahoo.com/search?p=cats"
         ("https://www.google.co.uk/sorry/index", "", "Google"),
         ("https://consent.google.com/m?continue=x", "", "Google"),
         (DDG, "Unfortunately, bots use DuckDuckGo too.", "DuckDuckGo"),
+        (DDG, "Please complete the following challenge to confirm this search was made by a human", "DuckDuckGo"),
         (BING, "One last step. Please solve the challenge below to continue", "Bing"),
         (YAHOO, "Verify you are human", "Yahoo"),
     ],
@@ -152,6 +167,86 @@ def test_bot_check_positive(url: str, text: str, engine: str) -> None:
 def test_bot_check_negative(url: str, text: str) -> None:
     assert is_bot_check(url, text) is False
     assert bot_check_engine(url, text) is None
+
+
+def test_ddg_overlay_marker_fires_with_many_result_lines() -> None:
+    # DuckDuckGo's challenge OVERLAY sits on top of rendered results (many links still present).
+    text = "\n".join(f"result link {i}" for i in range(47)) + "\n" + DDG_CHALLENGE_MARKER
+    assert bot_check_engine(DDG, text) == "DuckDuckGo"
+
+
+def test_ddg_202_without_marker_is_probable_not_confirmed() -> None:
+    # HTTP 202 on a DDG results URL is NOT by itself a confirmed bot check (no cool-down);
+    # it is caught by the probable check instead.
+    assert bot_check_engine(DDG, "some sparse text", 202) is None
+    assert probable_challenge(DDG, "some sparse text", 3) is True
+
+
+def test_ddg_200_is_not_a_bot_check() -> None:
+    assert bot_check_engine(DDG, "", 200) is None
+
+
+@pytest.mark.parametrize("status", [403, 429])
+def test_http_block_on_engine_results_url(status: int) -> None:
+    for url, engine in [
+        (BRAVE, "Brave"),
+        (DDG, "DuckDuckGo"),
+        (GOOGLE, "Google"),
+        (BING, "Bing"),
+        (YAHOO, "Yahoo"),
+    ]:
+        assert bot_check_engine(url, "", status) == engine
+
+
+@pytest.mark.parametrize("status", [403, 429])
+def test_http_block_on_non_engine_url(status: int) -> None:
+    assert bot_check_engine("https://example.com/page", "", status) is None
+    assert bot_check_engine("https://example.com/page", "unusual traffic", status) is None
+
+
+def test_probable_challenge_positive() -> None:
+    assert probable_challenge(BRAVE, "sparse", 3) is True
+
+
+def test_probable_challenge_many_controls() -> None:
+    assert probable_challenge(BRAVE, "sparse", 10) is False  # threshold is strictly less-than
+
+
+def test_probable_challenge_long_text() -> None:
+    assert probable_challenge(BRAVE, "x" * 1500, 3) is False  # threshold is strictly less-than
+
+
+def test_probable_challenge_non_engine_url() -> None:
+    assert probable_challenge("https://example.com/page", "sparse", 3) is False
+
+
+def test_probable_challenge_with_exact_marker() -> None:
+    assert probable_challenge(BRAVE, "Verifying you're not a bot", 3) is False
+
+
+def test_block_message_normal() -> None:
+    state, _, _ = make_state()
+    assert state.block_message("Brave", "error") == (
+        "Brave refused the request (HTTP error). Use DuckDuckGo instead: https://duckduckgo.com/?q=<query>"
+    )
+    assert state.block_message("Brave", "403") == (
+        "Brave refused the request (HTTP 403). Use DuckDuckGo instead: https://duckduckgo.com/?q=<query>"
+    )
+
+
+def test_block_message_all_cooling() -> None:
+    state, _, _ = make_state()
+    for engine in ENGINES:
+        state.record_bot_check(engine)
+    assert state.block_message("Brave", "error") == ALL_COOLING
+
+
+def test_probable_hint_normal() -> None:
+    state, _, _ = make_state()
+    assert state.probable_hint("Brave") == (
+        "This looks like a bot-check page (few results). If it is, use DuckDuckGo: "
+        "https://duckduckgo.com/?q=<query>, or open the official pages directly."
+    )
 
 
 async def test_wait_gap_first_call_no_sleep() -> None:
