@@ -308,6 +308,9 @@ def test_server_instructions_mention_all_tools_and_phrases() -> None:
         assert name in _INSTRUCTIONS
     assert "https://search.brave.com/search?q=" in _INSTRUCTIONS
     assert "Sources: <url> · <url>" in _INSTRUCTIONS
+    assert "one at a time" in _INSTRUCTIONS
+    assert "is a lead, not a source" in _INSTRUCTIONS
+    assert "never vendor names" in _INSTRUCTIONS
 
 
 async def test_brave_open_description_mentions_search(fake_session: type[FakeSession]) -> None:
