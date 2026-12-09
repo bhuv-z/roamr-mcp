@@ -1,6 +1,6 @@
 # Comparison: py-brave-mcp and brave-session-mcp
 
-This document compares the Python port (`py-brave-mcp`) with the original Node.js server (`brave-session-mcp`, repository `brave-mcp`). It is based on reading the source, READMEs and CI files of both projects as they were on disk on 2026-12-05. The Python side was updated afterwards to match the current code: 19 tools, per-session isolated and ephemeral browser contexts, and 437 unit test cases. The 25-check live smoke result and the 158-test figure below come from an earlier run on an earlier revision; they are not re-verified for the current code. The Node project was not run; its side of the comparison is source-reading only. Where a point depends on runtime behaviour, the text says so. Citations are listed in [Sources](#sources).
+This document compares the Python port (`py-brave-mcp`) with the original Node.js server (`brave-session-mcp`, repository `brave-mcp`). It is based on reading the source, READMEs and CI files of both projects as they were on disk on 2026-12-05. The Python side was updated afterwards to match the current code: 19 tools, per-session isolated and ephemeral browser contexts, and 437 unit test cases. The 25-check live smoke result and the 158-test figure below come from an earlier run on an earlier revision; they are not re-verified for the current code. The Node project was not run; its side of the comparison is source-reading only. Where a point depends on runtime behaviour, the text says so. Citations are listed in [Sources](#9-sources).
 
 ## 1. Summary
 
@@ -49,7 +49,7 @@ This document compares the Python port (`py-brave-mcp`) with the original Node.j
 
 ## 3. Security differences in detail
 
-Only points verified in the source are listed here. Each point cites the code in [Sources](#sources).
+Only points verified in the source are listed here. Each point cites the code in [Sources](#9-sources).
 
 ### 3.1 What an agent can reach
 

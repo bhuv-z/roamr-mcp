@@ -19,7 +19,7 @@ This guide covers setup, checks, branches, tests, dependencies and releases for 
 
 ## 2. Checks before pushing
 
-Run these from the repository root (the same commands as in the README [Development](README.md#development) section):
+Run these from the repository root (the same commands CI runs):
 
 ```bash
 uv run ruff check . && uv run ruff format --check .
@@ -27,7 +27,15 @@ uv run mypy
 uv run pytest
 ```
 
-The pre-commit hooks run the same checks on each commit, plus `gitleaks` (secret scanning) and `semgrep` (Python and secrets rules). See `.pre-commit-config.yaml`.
+The pre-commit hooks (`.pre-commit-config.yaml`) run on each commit:
+
+- Basic file checks (YAML/TOML validity, end-of-file newline, trailing whitespace, large files, private-key detection)
+- `ruff` (lint and format)
+- `gitleaks` (secret scanning)
+- `semgrep` (Python and secrets rulesets)
+- `bandit` (security lint of `src/`)
+- `mypy` (strict mode)
+- `pytest`
 
 The repository has no branch protection (GitHub Free, private repository). **The hooks are the enforcement.** Nothing stops a push that skipped them, so do not use `--no-verify`. If a hook fails, fix the cause.
 
@@ -37,13 +45,21 @@ The repository has no branch protection (GitHub Free, private repository). **The
 
 - Do the work on a feature branch. The current development branch is `feat/dev`.
 - Merge into `main` through a pull request only.
-- CI must be green before merging. CI runs on every push and pull request (see the README [CI and releases](README.md#ci-and-releases) section).
+- CI must be green before merging. CI runs on every push and pull request:
+  - `ruff` (lint and format check), `mypy` and `pytest` on Python 3.13 and 3.14;
+  - `semgrep` (Python and secrets rulesets), `bandit` (`src/`), `pip-audit`, a license allowlist and `gitleaks`, in a separate security job on Python 3.13.
 
 ## 4. Tests
 
 - Unit tests (437 tests) use mocks. They **never start a real browser**.
 - CI does **not** run a browser, so it cannot prove that the browser behaviour works.
-- Real-browser checks are done locally, against an installed Brave. `scripts/smoke.py` drives a real Brave and runs its end-to-end checks over all 19 `brave_*` tools; run `uv run python scripts/smoke.py` for a local end-to-end check. It needs Brave, Xvfb and network access to `search.brave.com` (see the README [Development](README.md#development) section).
+- Real-browser checks are done locally, against an installed Brave. `scripts/smoke.py` drives a real Brave in headless mode (on Xvfb). It verifies all 19 tools, the daemon lifecycle, upload restrictions, debug gating and cleanup. Run it from the repository root:
+
+  ```bash
+  uv run python scripts/smoke.py
+  ```
+
+  It needs Brave for Linux on your `PATH` (or `BRAVE_BIN`), Xvfb and network access to `search.brave.com`. CI does not run it.
 
 ## 5. Dependency updates
 
