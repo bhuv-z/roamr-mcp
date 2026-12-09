@@ -182,11 +182,11 @@ Security applies to every task and overrides all other rules here, including del
 
 ## Web access
 
-All routes are allowed: websearch, webfetch, curl/shell, and the brave MCP servers. Pick the one that fits the task:
+All routes are allowed: websearch, webfetch, curl/shell, and the Roamr MCP servers. Pick the one that fits the task:
 - Plain search or static pages/APIs: websearch, webfetch or curl are fine.
-- Pages that need JavaScript, clicks, pagination/"load more", forms, logins, screenshots, or that block plain fetching: use the brave MCP.
-- If the user asks to open, show or watch a browser: use **brave-visible** (a Brave window). Otherwise use **brave-headless**.
+- Pages that need JavaScript, clicks, pagination/"load more", forms, logins, screenshots, or that block plain fetching: use the Roamr MCP.
+- If the user asks to open, show or watch a browser: use **roamr-visible** (a Brave window). Otherwise use **roamr-headless**.
 
-Brave MCP tips: there is no search tool. To search, open `https://search.brave.com/search?q=<query>` with brave_open, then brave_read (use controlFilter to find result links). Close tabs when done.
+Roamr MCP tips: there is no search tool. To search, open `https://search.brave.com/search?q=<query>` with brave_open, then brave_read (use controlFilter to find result links). Close tabs when done.
 
 Sources: end every answer that used the web with a `Sources:` line listing every URL the answer relies on, whichever route fetched it.

@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import secrets
 import shutil
@@ -47,6 +48,12 @@ _UNAVAILABLE = re.compile(
     r"|ECONN|ENOTFOUND|EAI_AGAIN|fetch failed|capacity",
     re.IGNORECASE,
 )
+
+
+def _redact(text: str) -> str:
+    """Mask the OpenCode API key in relayed output so it never reaches logs."""
+    key = os.environ.get("OPENCODE_API_KEY")
+    return text.replace(key, "***") if key else text
 
 
 def build_config() -> dict[str, Any]:
@@ -120,7 +127,7 @@ def extract_reply(text: str) -> dict[str, Any] | None:
 
 def run_model(model: str, tmp: Path, prompt: str, timeout: int) -> tuple[str, str]:
     """Run one model. Returns (outcome, detail); outcome is 'reply', 'unavailable' or 'fail'."""
-    cmd = ["opencode", "run", "--auto", "--format", "json", "--model", model, "--archived", prompt]
+    cmd = ["opencode", "--standalone", "run", "--auto", "--format", "json", "--model", model, "--archived", prompt]
     try:
         proc = subprocess.run(cmd, cwd=tmp, capture_output=True, text=True, timeout=timeout, check=False)  # noqa: S603
     except subprocess.TimeoutExpired:
@@ -134,11 +141,11 @@ def run_model(model: str, tmp: Path, prompt: str, timeout: int) -> tuple[str, st
         return "reply", texts[-1]
     if errors:
         kind = "unavailable" if any(_UNAVAILABLE.search(e) for e in errors) else "fail"
-        return kind, f"{model}: {errors[-1].strip()[:300]}"
+        return kind, _redact(f"{model}: {errors[-1].strip()[:300]}")
     if proc.returncode != 0:
         tail = proc.stderr.strip()[-300:]
         kind = "unavailable" if _UNAVAILABLE.search(tail) else "fail"
-        return kind, f"{model}: exit {proc.returncode}: {tail}"
+        return kind, _redact(f"{model}: exit {proc.returncode}: {tail}")
     return "fail", f"{model}: no model reply in output"
 
 

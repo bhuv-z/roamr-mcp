@@ -64,6 +64,8 @@ The pre-commit hooks (`.pre-commit-config.yaml`) run on each commit:
 
 `scripts/agent_check.py` proves the chain end to end: it writes a page with a random token into a temp dir, configures OpenCode to allow only the `roamr-headless` tools, and asks a free model (`deepseek-v4.1-flash-free`, `hy4-flash-free`, `nemotron-3.5-lightning-free`) to read the page and return the token. It exits 0 on a match, 1 on a real failure, and 78 when every free model is unavailable; the E2E workflow treats 78 as a neutral skip.
 
+In the E2E workflow, a "Sign in to OpenCode" step runs before the agent check. It signs in to OpenCode Console via GitHub OIDC token exchange, using the secret `OPENC_ROAMR_E2E_CLIENT_ID`. That secret holds the client id, an identifier; the exchanged short-lived access token is the sensitive part. `scripts/agent_check.py` runs `opencode --standalone` so that `OPENCODE_API_KEY` reaches the OpenCode server process, and it masks the key value (as `***`) in anything it relays.
+
 ## 5. Dependency updates
 
 - Dependabot opens weekly pull requests for uv dependencies and GitHub Actions. Minor and patch updates are grouped (see `.github/dependabot.yml`).
@@ -98,4 +100,14 @@ gh release delete v<version>
 git push origin :refs/tags/v<version>
 ```
 
-The E2E workflow (`.github/workflows/e2e.yml`) runs on push to `main`, weekly (`0 3 * * 1`) and manually; it runs the network-free smoke (`scripts/smoke.py --offline`) and the agent check (`scripts/agent_check.py`).
+The E2E workflow (`.github/workflows/e2e.yml`) runs on push to `main`, weekly (`0 3 * * 1`) and manually; it runs the network-free smoke (`scripts/smoke.py --offline`) and the agent check (`scripts/agent_check.py`). It never runs on `pull_request`.
+
+Outcomes:
+
+- A smoke failure fails the job.
+- A sign-in failure (empty secret, failed token fetch, or empty/null token) fails the job with `::error::OpenCode sign-in failed`.
+- Agent exit 0 is PASS (green).
+- Agent exit 78 is a neutral SKIPPED (green, with a `::warning::`): reported as "no free model" when `OPENCODE_API_KEY` is not set, or "free models unavailable with key" when it is set.
+- Any other agent exit fails the job.
+
+The result is written to the job step summary.

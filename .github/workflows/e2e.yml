@@ -19,6 +19,13 @@ jobs:
     name: e2e
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    # `id-token` is needed only for the OpenCode sign-in step below. No other
+    # workflow may grant id-token. Triggers stay push main / schedule /
+    # workflow_dispatch (never pull_request or pull_request_target), so the OIDC
+    # token can only be minted on main or an explicit dispatch.
+    permissions:
+      contents: read
+      id-token: write
     steps:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -70,15 +77,94 @@ jobs:
           echo "${RUNNER_TEMP}/opencode-bin" >> "${GITHUB_PATH}"
 
       - name: Network-free smoke
+        id: smoke
         run: uv run python scripts/smoke.py --offline
 
+      - name: Sign in to OpenCode
+        id: signin
+        env:
+          AUDIENCE: https://opencode.ai/console
+          CLIENT_ID: ${{ secrets.OPENC_ROAMR_E2E_CLIENT_ID }}
+        run: |
+          set -euo pipefail
+
+          if [ -z "${CLIENT_ID:-}" ]; then
+            echo "::error::OpenCode sign-in failed (empty client id secret)"
+            exit 1
+          fi
+
+          # Fetch the GitHub OIDC JWT. Never echo it; mask it immediately.
+          oidc="$(curl -sSf --oauth2-bearer "$ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+            "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=$AUDIENCE" | jq -er .value)" || {
+            echo "::error::OpenCode sign-in failed (fetching OIDC token)"
+            exit 1
+          }
+          echo "::add-mask::$oidc"
+
+          # Exchange the JWT for a short-lived OpenCode Console access token
+          # (RFC 8693 token exchange). Never echo it; mask it immediately.
+          token="$(curl -sSf https://opencode.ai/console/auth/oauth/token \
+            -d grant_type=urn:ietf:params:oauth:grant-type:token-exchange \
+            -d subject_token_type=urn:ietf:params:oauth:token-type:jwt \
+            -d "client_id=$CLIENT_ID" \
+            -d "subject_token=$oidc" | jq -er .access_token)" || {
+            echo "::error::OpenCode sign-in failed (token exchange)"
+            exit 1
+          }
+          echo "::add-mask::$token"
+
+          echo "OPENCODE_API_KEY=$token" >> "$GITHUB_ENV"
+
       - name: Agent check
+        id: agent
+        continue-on-error: true
         run: |
           set +e
           uv run python scripts/agent_check.py
           code=$?
-          if [ "$code" -eq 78 ]; then
-            echo "::warning::E2E agent check skipped: no free model available"
-            exit 0
+          echo "exit_code=$code" >> "$GITHUB_OUTPUT"
+          exit 0
+
+      - name: Summary
+        if: always()
+        run: |
+          smoke_outcome="${{ steps.smoke.outcome }}"
+          signin_outcome="${{ steps.signin.outcome }}"
+          agent_code="${{ steps.agent.outputs.exit_code }}"
+
+          {
+            echo "## E2E result"
+            echo ""
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          if [ "$smoke_outcome" != "success" ]; then
+            echo "FAIL — network-free smoke ($smoke_outcome)" >> "$GITHUB_STEP_SUMMARY"
+            exit 1
           fi
-          exit "$code"
+
+          if [ "$signin_outcome" != "success" ]; then
+            echo "FAIL — OpenCode sign-in ($signin_outcome)" >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+
+          case "$agent_code" in
+            0)
+              echo "PASS — agent check" >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+              ;;
+            78)
+              if [ -n "${OPENCODE_API_KEY:-}" ]; then
+                echo "::warning::E2E agent check skipped: free models unavailable with key"
+                echo "SKIPPED — free models unavailable with key" >> "$GITHUB_STEP_SUMMARY"
+              else
+                echo "::warning::E2E agent check skipped: no free model"
+                echo "SKIPPED — no free model" >> "$GITHUB_STEP_SUMMARY"
+              fi
+              exit 0
+              ;;
+            *)
+              echo "::error::E2E agent check failed (exit $agent_code)"
+              echo "FAIL — agent check (exit $agent_code)" >> "$GITHUB_STEP_SUMMARY"
+              exit 1
+              ;;
+          esac
