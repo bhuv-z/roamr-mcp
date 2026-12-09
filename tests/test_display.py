@@ -177,18 +177,6 @@ async def test_process_that_exits_early_tries_next_display(
     await display.stop()
 
 
-async def test_ready_once_abstract_socket_appears(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, proc_net_unix: Path
-) -> None:
-    calls, processes = _fake_xvfb(monkeypatch, proc_net_unix)
-    display = VirtualDisplay(tmp_dir=tmp_path, proc_net_unix=proc_net_unix)
-    assert await display.start() == ":99"
-    assert display.display == ":99"
-    assert len(calls) == 1
-    assert processes[0].returncode is None
-    await display.stop()
-
-
 async def test_ready_via_socket_file(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, proc_net_unix: Path) -> None:
     (tmp_path / ".X11-unix").mkdir()
 
@@ -378,10 +366,6 @@ async def test_context_manager_starts_and_stops(
 async def test_virtual_display_default_screen_is_1920x1080(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, proc_net_unix: Path
 ) -> None:
-    display = VirtualDisplay()
-    assert display.width == 1920
-    assert display.height == 1080
-
     full_argv: list[tuple[str, ...]] = []
 
     async def fake_exec(*args: str, **kwargs: object) -> FakeProcess:

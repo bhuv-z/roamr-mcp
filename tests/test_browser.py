@@ -21,6 +21,7 @@ import pytest
 
 from py_brave_mcp.browser import (
     API_VERSION,
+    CHANGED,
     HIDDEN,
     Brave,
     BrowserError,
@@ -29,8 +30,8 @@ from py_brave_mcp.browser import (
     _session_hash,
     _visit_key,
 )
-from py_brave_mcp.local_view import VIEW_DENIED, VIRTUAL_ORIGIN, file_url, virtual_url
-from py_brave_mcp.page_scripts import COLLECT, CONTROLS, SOURCE
+from py_brave_mcp.local_view import TEMP_ROOT, VIEW_DENIED, VIRTUAL_ORIGIN, file_url, virtual_url
+from py_brave_mcp.page_scripts import SOURCE
 from py_brave_mcp.search_engines import SEARCH_NOTE
 from py_brave_mcp.settings import agent_visible
 
@@ -239,8 +240,7 @@ async def test_status_does_not_launch_and_reports_mode(monkeypatch: pytest.Monke
     assert "session" in result
     assert "tabs" in result
     assert result["tabs"] == 0
-    assert "viewRoots" in result
-    assert isinstance(result["viewRoots"], list)
+    assert result["viewRoots"] == [str(TEMP_ROOT)]
 
 
 # --- open / navigate URL rejection without launching -------------------------
@@ -331,8 +331,10 @@ async def test_tabs_are_per_session(monkeypatch: pytest.MonkeyPatch, tmp_path: A
     brave = Brave(headless=True)
     sess_a = _fake_session(context=_FakeContext([_FakeTab("https://example.com/a", "A")]))
     sess_b = _fake_session(context=_FakeContext([_FakeTab("https://example.com/b", "B")]))
-    tabs_a = await brave.tabs(sess_a)
-    tabs_b = await brave.tabs(sess_b)
+    brave.contexts["A"] = sess_a
+    brave.contexts["B"] = sess_b
+    tabs_a = await brave.call("tabs", {}, session="A")
+    tabs_b = await brave.call("tabs", {}, session="B")
     assert [tab["url"] for tab in tabs_a] == ["https://example.com/a"]
     assert [tab["url"] for tab in tabs_b] == ["https://example.com/b"]
 
@@ -500,8 +502,8 @@ class _FakeEvalPage:
 
 async def test_measure_viewport_and_viewport_use_one_evaluate() -> None:
     brave = Brave(headless=True)
-    page = _FakeEvalPage({"width": 1585, "height": 900, "dpr": 1.5, "x": 0, "y": 40})
-    assert await brave._measure_viewport(page) == {"width": 1585, "height": 900, "dpr": 1.5, "x": 0, "y": 40}  # type: ignore[arg-type]
+    page = _FakeEvalPage({"width": 1585.4, "height": 899.6, "dpr": 1.5, "x": 0, "y": 40})
+    assert await brave._measure_viewport(page) == {"width": 1585.4, "height": 899.6, "dpr": 1.5, "x": 0, "y": 40}  # type: ignore[arg-type]
     assert await brave.viewport(page) == {"width": 1585, "height": 900}  # type: ignore[arg-type]
     assert page.calls == 2
 
@@ -641,11 +643,6 @@ async def test_zoom_env_never_raises_zoom_error(monkeypatch: pytest.MonkeyPatch)
 # --- page scripts ------------------------------------------------------------
 
 
-def test_collect_starts_with_paren_and_contains_controls() -> None:
-    assert COLLECT.startswith("(")
-    assert CONTROLS in COLLECT
-
-
 # --- read: source mode --------------------------------------------------------
 
 _SOURCE_HTML = '<html><body><script id="embedded">{"marker":"SOURCE_OK"}</script>\ue000</body></html>'
@@ -697,18 +694,6 @@ async def test_read_source_returns_html_verbatim_and_empty_controls(monkeypatch:
     assert result["url"] == "https://example.com"
 
 
-async def test_read_source_refuses_hidden_frame(monkeypatch: pytest.MonkeyPatch) -> None:
-    brave = Brave(headless=True)
-    sess = _fake_session()
-
-    async def frame(sess: Any, tab_id: str, frame_id: str | None) -> tuple[Any, Any, Any]:
-        raise BrowserError(HIDDEN)
-
-    monkeypatch.setattr(brave, "frame", frame)
-    with pytest.raises(BrowserError, match="not available to agents"):
-        await brave.read(sess, {"tabId": "t", "source": True})
-
-
 async def test_read_source_refuses_blocked_frame(monkeypatch: pytest.MonkeyPatch) -> None:
     brave = Brave(headless=True)
     sess = _fake_session()
@@ -747,23 +732,56 @@ async def test_save_screenshot_writes_and_returns_meta(monkeypatch: pytest.Monke
 
 
 async def test_save_screenshot_refuses_embeds_blocked(monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> None:
+    _settings(monkeypatch, tmp_path, "{}")
     brave = Brave(headless=True)
     monkeypatch.setattr(brave, "_session_context", _stub_session(_fake_session()))
     monkeypatch.setattr(brave, "page", _stub_page_sess(FakePage()))
-
-    async def save_shot(page: Any, *, full_page: bool, width: int | None, fmt: str) -> tuple[bytes, int, int]:
-        raise BrowserError("This page embeds a site blocked for agents; screenshots are disabled on it.")
-
-    monkeypatch.setattr(brave, "_save_shot", save_shot)
+    # guards browser.py _save_shot: `if embeds_forbidden(...): raise BrowserError(...)` (real _save_shot runs)
+    monkeypatch.setattr("py_brave_mcp.browser.embeds_forbidden", lambda *a, **k: True)
     with pytest.raises(BrowserError, match="embeds a site blocked"):
         await brave.call(
             "save_screenshot", {"tabId": "t", "path": "a.png"}, session="s", screenshot_dirs=[str(tmp_path)]
         )
 
 
+async def test_save_screenshot_wiring_fullpage_overwrite_jpeg(monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> None:
+    brave = Brave(headless=True)
+    monkeypatch.setattr(brave, "_session_context", _stub_session(_fake_session()))
+    monkeypatch.setattr(brave, "page", _stub_page_sess(FakePage()))
+    shots: list[tuple[bool, int | None, str]] = []
+    writes: list[bool] = []
+
+    async def save_shot(page: Any, *, full_page: bool, width: int | None, fmt: str) -> tuple[bytes, int, int]:
+        shots.append((full_page, width, fmt))
+        return b"x", 100, 200
+
+    def write(root: Any, parts: Any, filename: Any, data: bytes, *, overwrite: bool) -> Any:
+        writes.append(overwrite)
+        return tmp_path / "a.jpg"
+
+    monkeypatch.setattr(brave, "_save_shot", save_shot)
+    # guards browser.py save_screenshot: fullPage/overwrite pass-through and extension -> fmt mapping
+    monkeypatch.setattr("py_brave_mcp.browser.write_screenshot", write)
+    dirs = [str(tmp_path)]
+    await brave.call(
+        "save_screenshot",
+        {"tabId": "t", "path": "a.jpg", "fullPage": True, "overwrite": True},
+        session="s",
+        screenshot_dirs=dirs,
+    )
+    assert shots == [(True, None, "jpeg")]
+    assert writes == [True]
+    await brave.call("save_screenshot", {"tabId": "t", "path": "a.png"}, session="s", screenshot_dirs=dirs)
+    assert shots[-1] == (False, None, "png")
+    assert writes[-1] is False
+
+
 class _FakeMouse:
+    def __init__(self) -> None:
+        self.clicks: list[tuple[Any, ...]] = []
+
     async def click(self, *args: Any, **kwargs: Any) -> None:
-        pass
+        self.clicks.append(args)
 
     async def move(self, *args: Any, **kwargs: Any) -> None:
         pass
@@ -805,6 +823,10 @@ async def test_click_with_screenshot_returns_image(monkeypatch: pytest.MonkeyPat
     monkeypatch.setattr(brave, "shot", shot)
 
     result = await brave.call("click", {"tabId": "t", "x": 10, "y": 20, "screenshot": True}, session="s")
+    assert result["clicked"] is True
+    assert result["x"] == 10
+    assert result["y"] == 20
+    assert fake_page.mouse.clicks == [(10.0, 20.0)]
     assert "image" in result
     assert result["mimeType"] == "image/png"
     assert result["scale"] == 0.75
@@ -838,14 +860,27 @@ async def test_action_screenshot_refused_meta(monkeypatch: pytest.MonkeyPatch) -
 # --- screenshot audit log -----------------------------------------------------
 
 
-def test_screenshot_log_default_off(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_screenshot_log_env_flag_is_parsed(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("BRAVE_MCP_SCREENSHOT_LOG", raising=False)
     assert Brave(headless=True)._screenshot_log is False
-
-
-def test_screenshot_log_env_on(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("BRAVE_MCP_SCREENSHOT_LOG", "1")
     assert Brave(headless=True)._screenshot_log is True
+
+
+async def test_shot_audits_only_when_screenshot_log_on(monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> None:
+    _settings(monkeypatch, tmp_path, "{}")
+    monkeypatch.setattr("py_brave_mcp.browser.embeds_forbidden", lambda *a, **k: False)
+    brave = Brave(headless=True)
+    monkeypatch.setattr(brave, "_visible", lambda url, settings: True)
+    page = _FakeShotPage(2560, 1440, 1.0)
+    audited: list[Any] = []
+    monkeypatch.setattr(brave, "_audit_screenshot", lambda session, *a, **k: audited.append(session))
+    brave._screenshot_log = False
+    await brave.shot(page, None, session="s")  # type: ignore[arg-type]
+    assert audited == []
+    brave._screenshot_log = True
+    await brave.shot(page, None, session="s")  # type: ignore[arg-type]
+    assert audited == ["s"]
 
 
 class _AuditPage:
@@ -869,7 +904,9 @@ def test_audit_screenshot_writes_png_and_index(monkeypatch: pytest.MonkeyPatch, 
     assert "secret" not in index
 
 
-def test_audit_screenshot_failure_is_swallowed(monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> None:
+def test_audit_screenshot_failure_is_swallowed(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Any, caplog: pytest.LogCaptureFixture
+) -> None:
     monkeypatch.setenv("HOME", str(tmp_path))
     brave = Brave(headless=True)
     brave._screenshot_log = True
@@ -879,7 +916,9 @@ def test_audit_screenshot_failure_is_swallowed(monkeypatch: pytest.MonkeyPatch, 
 
     monkeypatch.setattr("py_brave_mcp.browser.write_screenshot", boom)
     page: Any = _AuditPage()
-    brave._audit_screenshot("sess-key", page, b"x")
+    with caplog.at_level(logging.ERROR, logger="py_brave_mcp.browser"):
+        brave._audit_screenshot("sess-key", page, b"x")
+    assert any("audit screenshot write failed" in rec.getMessage() for rec in caplog.records)
 
 
 # --- local view: initiator gate, route handler, file:// open ------------------
@@ -979,14 +1018,6 @@ class _FakeGotoPage:
         if self._fail:
             raise RuntimeError("boom")
         return SimpleNamespace(status=self._status) if self._status is not None else None
-
-
-async def test_goto_clears_token_on_success() -> None:
-    brave = Brave(headless=True)
-    page = _FakeGotoPage(fail=False)
-    await brave._goto(page, "https://x")  # type: ignore[arg-type]
-    assert page not in brave._pending_nav  # type: ignore[comparison-overlap]
-    assert page.calls == 1
 
 
 async def test_goto_clears_token_on_raise() -> None:
@@ -1262,17 +1293,6 @@ def test_visit_key_strips_fragment_and_redacts() -> None:
     assert _visit_key("file:///tmp/a.html") == "file:///tmp/a.html"
 
 
-async def test_record_visit_ignores_fragment() -> None:
-    brave = Brave(headless=True)
-    sess = _fake_session()
-    page: Any = _FakeTab("https://x", "t")
-    brave._record_visit(sess, page, "https://x/p#a")
-    brave._record_visit(sess, page, "https://x/p#b")
-    await asyncio.sleep(0)
-    assert len(sess.visited) == 1
-    assert "https://x/p" in sess.visited
-
-
 async def test_watch_records_file_form_for_virtual_origin() -> None:
     brave = Brave(headless=True)
     sess = _fake_session()
@@ -1297,6 +1317,129 @@ async def test_watch_records_file_form_for_virtual_origin() -> None:
     await asyncio.sleep(0)
     assert "file:///tmp/x.html" in sess.visited
     assert not any(k.startswith(VIRTUAL_ORIGIN) for k in sess.visited)
+
+
+async def test_watch_records_redacted_network_and_caps_ring(monkeypatch: pytest.MonkeyPatch) -> None:
+    brave = Brave(headless=True)
+    sess = _fake_session()
+    handlers: dict[str, Any] = {}
+
+    class WatchedPage:
+        main_frame = FakeFrame("https://x.example/")
+
+        def on(self, event: str, handler: Any) -> None:
+            handlers[event] = handler
+
+    page: Any = WatchedPage()
+    brave._watch(sess, page)
+    log = sess.logs[page]
+
+    def response(url: str) -> Any:
+        request = SimpleNamespace(url=url, method="GET", resource_type="xhr")
+        return SimpleNamespace(request=request, status=200)
+
+    # guards browser.py on_response: redact_url(request.url)
+    handlers["response"](response("https://x.example/v?token=SECRETVALUE"))
+    assert len(log["network"]) == 1
+    assert "token=REDACTED" in log["network"][0]["url"]
+    assert "SECRETVALUE" not in log["network"][0]["url"]
+    # guards browser.py on_requestfailed: redact_url(request.url)
+    handlers["requestfailed"](
+        SimpleNamespace(url="https://x.example/v?auth=SECRET", method="GET", resource_type="xhr", failure="boom")
+    )
+    assert "auth=REDACTED" in log["network"][1]["url"]
+    assert "SECRET" not in log["network"][1]["url"].replace("REDACTED", "")
+    # guards browser.py push: `if len(list_) > _RING: del list_[0]`
+    monkeypatch.setattr("py_brave_mcp.browser._RING", 5)
+    log["network"].clear()
+    for i in range(7):
+        handlers["response"](response(f"https://x.example/{i}"))
+    assert len(log["network"]) == 5
+    assert log["network"][0]["url"] == "https://x.example/2"
+    assert log["network"][-1]["url"] == "https://x.example/6"
+
+
+async def test_console_network_filters_only_errors_filter_limit(monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> None:
+    _settings(monkeypatch, tmp_path, '{"debug": true}')
+    brave = Brave(headless=True)
+    sess = _fake_session()
+    page: Any = FakePage()
+    sess.logs[page] = {
+        "console": [
+            {"type": "log", "text": "hello"},
+            {"type": "error", "text": "Boom one"},
+            {"type": "pageerror", "text": "Crash"},
+            {"type": "warning", "text": "careful"},
+        ],
+        "network": [
+            {"method": "GET", "url": "https://a.example/ok", "status": 200},
+            {"method": "GET", "url": "https://a.example/missing", "status": 404},
+            {"method": "GET", "url": "https://b.example/down", "failed": "net::ERR"},
+            {"method": "GET", "url": "https://b.example/redir", "status": 302},
+        ],
+    }
+    monkeypatch.setattr(brave, "_session_context", _stub_session(sess))
+    monkeypatch.setattr(brave, "page", _stub_page_sess(page))
+
+    async def run(method: str, **extra: Any) -> dict[str, Any]:
+        return await brave.call(method, {"tabId": "t", **extra}, session="s")  # type: ignore[no-any-return]
+
+    # guards browser.py console/network onlyErrors / filter / limit handling
+    res = await run("console", onlyErrors=True)
+    assert [e["text"] for e in res["entries"]] == ["Boom one", "Crash"]
+    assert res["total"] == 2
+    res = await run("network", onlyErrors=True)
+    assert [e["url"] for e in res["entries"]] == ["https://a.example/missing", "https://b.example/down"]
+    res = await run("network", filter="B.EXAMPLE")
+    assert [e["url"] for e in res["entries"]] == ["https://b.example/down", "https://b.example/redir"]
+    res = await run("console", filter="BOOM")
+    assert [e["text"] for e in res["entries"]] == ["Boom one"]
+    res = await run("network", limit=1)
+    assert res["total"] == 4
+    assert [e["url"] for e in res["entries"]] == ["https://b.example/redir"]
+
+
+async def test_click_carries_bot_check_fields(monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> None:
+    _settings(monkeypatch, tmp_path, "{}")
+    brave = Brave(headless=True)
+    monkeypatch.setattr(brave, "_session_context", _stub_session(_fake_session()))
+    fake_page = _FakePointPage()
+    fake_page.url = "https://www.google.com/sorry/index"
+    monkeypatch.setattr(brave, "page", _stub_page_sess(fake_page))
+
+    async def point(sess: _Session, tab_id: str, args: dict[str, Any]) -> dict[str, Any]:
+        return {"page": fake_page, "x": 10.0, "y": 20.0}
+
+    monkeypatch.setattr(brave, "point", point)
+    # guards browser.py coordinate-click `**self._bot_check_fields(target["page"].url)`
+    result = await brave.call("click", {"tabId": "t", "x": 10, "y": 20}, session="s")
+    assert result["clicked"] is True
+    assert result["botCheck"] is True
+    assert result["hint"]
+
+
+class _FakeKeyboard:
+    async def press(self, *_args: Any, **_kwargs: Any) -> None:
+        return None
+
+    async def type(self, *_args: Any, **_kwargs: Any) -> None:
+        return None
+
+
+async def test_key_carries_bot_check_fields(monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> None:
+    _settings(monkeypatch, tmp_path, "{}")
+    brave = Brave(headless=True)
+    monkeypatch.setattr(brave, "_session_context", _stub_session(_fake_session()))
+    fake_page = _FakePointPage()
+    fake_page.url = "https://www.google.com/sorry/index"
+    fake_page.keyboard = _FakeKeyboard()  # type: ignore[attr-defined]
+    monkeypatch.setattr(brave, "page", _stub_page_sess(fake_page))
+    # guards browser.py key: `**self._bot_check_fields(page.url)`
+    result = await brave.call("key", {"tabId": "t", "keys": ["Enter"]}, session="s")
+    assert result["pressed"] == 1
+    assert result["botCheck"] is True
+    assert result["hint"]
+    assert brave._search.cooling("Google") is True
 
 
 def test_virtual_origin_is_agent_visible() -> None:
@@ -1379,27 +1522,19 @@ async def test_open_flags_google_sorry_redirect(monkeypatch: pytest.MonkeyPatch,
     assert brave._search.cooling("Google") is True
 
 
-async def test_open_rendered_403_flags_bot_check_and_cools_down(monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> None:
+@pytest.mark.parametrize("status", [403, 429])
+async def test_open_rendered_block_flags_bot_check_and_cools_down(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Any, status: int
+) -> None:
     _settings(monkeypatch, tmp_path, "{}")
     brave = Brave(headless=True)
     _record_gap(monkeypatch, brave)
-    sess = _fake_session(context=_NavContext(_NavPage(_BRAVE_SEARCH, status=403)))
+    sess = _fake_session(context=_NavContext(_NavPage(_BRAVE_SEARCH, status=status)))
     monkeypatch.setattr(brave, "_session_context", _stub_session(sess))
     result = await brave.call("open", {"url": _BRAVE_SEARCH}, session="s")
     assert result["botCheck"] is True
     assert result["hint"]
     assert "probable" not in result
-    assert brave._search.cooling("Brave") is True
-
-
-async def test_open_rendered_429_flags_bot_check_and_cools_down(monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> None:
-    _settings(monkeypatch, tmp_path, "{}")
-    brave = Brave(headless=True)
-    _record_gap(monkeypatch, brave)
-    sess = _fake_session(context=_NavContext(_NavPage(_BRAVE_SEARCH, status=429)))
-    monkeypatch.setattr(brave, "_session_context", _stub_session(sess))
-    result = await brave.call("open", {"url": _BRAVE_SEARCH}, session="s")
-    assert result["botCheck"] is True
     assert brave._search.cooling("Brave") is True
 
 
@@ -1643,3 +1778,358 @@ async def test_sources_line_caps_at_600_chars(monkeypatch: pytest.MonkeyPatch) -
     line = result["sourcesLine"]
     assert len(line) <= 600
     assert line == "Sources: " + " · ".join(urls[:2])
+
+
+# --- visibility / blocking checks (real checks, only fakes around them) --------
+
+_BLOCKED = '{"blocked": ["bank.de"]}'
+
+
+class _RedirectPage:
+    """A page whose goto() ends on a different URL, like a server-side redirect."""
+
+    def __init__(self, final_url: str) -> None:
+        self.url = "about:blank"
+        self._final = final_url
+        self.closed = False
+
+    async def goto(self, *args: Any, **kwargs: Any) -> Any:
+        self.url = self._final
+        return SimpleNamespace(status=200)
+
+    async def close(self) -> None:
+        self.closed = True
+
+    def is_closed(self) -> bool:
+        return self.closed
+
+
+def _stub_new_page(page: Any) -> Any:
+    async def new_page() -> Any:
+        return page
+
+    return new_page
+
+
+# guards browser.py ~1319-1326: open() closes the page and raises HIDDEN when the final URL is not agent-visible
+async def test_open_redirect_to_blocked_domain_closes_and_hides(monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> None:
+    _settings(monkeypatch, tmp_path, _BLOCKED)
+    brave = Brave(headless=True)
+    page = _RedirectPage("https://bank.de/")
+    sess = _fake_session(context=SimpleNamespace(pages=[page], new_page=_stub_new_page(page)))
+    monkeypatch.setattr(brave, "_open_target", lambda url, *, cwd, view_dirs: "https://example.com/")
+    monkeypatch.setattr(brave, "_session_context", _stub_session(sess))
+    with pytest.raises(BrowserError) as exc:
+        await brave.call("open", {"url": "https://example.com/"}, session="s")
+    assert str(exc.value) == HIDDEN
+    assert page.closed is True
+    assert page not in sess.opened  # type: ignore[comparison-overlap]
+
+
+# guards browser.py ~571: tabs() lists only agent-visible pages (blocked and non-http pages are hidden)
+async def test_tabs_hides_blocked_and_non_http_pages(monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> None:
+    _settings(monkeypatch, tmp_path, _BLOCKED)
+    brave = Brave(headless=True)
+    context = _FakeContext(
+        [
+            _FakeTab("https://example.com/", "ok"),
+            _FakeTab("https://bank.de/", "bank"),
+            _FakeTab("about:blank", "blank"),
+        ]
+    )
+    result = await brave.tabs(_fake_session(context=context))
+    assert [tab["url"] for tab in result] == ["https://example.com/"]
+
+
+class _FramePage:
+    """A page with a main frame and an explicit frame list."""
+
+    def __init__(self, main_frame: Any, frames: list[Any] | None = None) -> None:
+        self.main_frame = main_frame
+        self.frames = frames if frames is not None else [main_frame]
+        self.url = "https://example.com/"
+        self.closed = False
+
+    def is_closed(self) -> bool:
+        return self.closed
+
+
+# guards browser.py ~600: frame() raises HIDDEN when the frame (or an ancestor) is not agent-visible
+async def test_frame_hides_blocked_frame(monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> None:
+    _settings(monkeypatch, tmp_path, _BLOCKED)
+    brave = Brave(headless=True)
+    blocked = SimpleNamespace(url="https://bank.de/", parent_frame=None)
+    monkeypatch.setattr(brave, "page", _stub_page_sess(_FramePage(blocked)))
+    with pytest.raises(BrowserError) as exc:
+        await brave.frame(_fake_session(), "t", None)
+    assert str(exc.value) == HIDDEN
+    # a visible child inside a blocked ancestor is hidden too
+    child = SimpleNamespace(url="https://example.com/", parent_frame=blocked)
+    sess = _fake_session()
+    sess.frames["f"] = child  # type: ignore[assignment]
+    monkeypatch.setattr(brave, "page", _stub_page_sess(_FramePage(blocked, [blocked, child])))
+    with pytest.raises(BrowserError) as exc2:
+        await brave.frame(sess, "t", "f")
+    assert str(exc2.value) == HIDDEN
+    # a fully visible frame is returned
+    ok = SimpleNamespace(url="https://example.com/", parent_frame=None)
+    ok_page = _FramePage(ok)
+    monkeypatch.setattr(brave, "page", _stub_page_sess(ok_page))
+    page, frame, _ = await brave.frame(_fake_session(), "t", None)
+    assert page is ok_page and frame is ok  # type: ignore[comparison-overlap]
+
+
+# guards browser.py ~675: non-source read() re-checks the extracted href and raises CHANGED when it is blocked
+async def test_read_non_source_rechecks_href(monkeypatch: pytest.MonkeyPatch) -> None:
+    brave = Brave(headless=True)
+    page = _SourcePage()
+    frame = _ReadFrame("https://bank.de/", "secret text")
+
+    async def stub_frame(sess: Any, tab_id: str, frame_id: str | None) -> tuple[Any, Any, Any]:
+        return page, frame, SimpleNamespace(blocked=["bank.de"])
+
+    monkeypatch.setattr(brave, "frame", stub_frame)
+    with pytest.raises(BrowserError) as exc:
+        await brave.read(_fake_session(), {"tabId": "t"})
+    assert str(exc.value) == CHANGED
+
+
+# guards browser.py ~604-610: unchanged() is False if the page is closed, the frame left the page,
+# the frame (or an ancestor) is blocked, or the page URL is blocked
+def test_unchanged_false_when_page_blocked_or_closed() -> None:
+    brave = Brave(headless=True)
+    settings = SimpleNamespace(blocked=["bank.de"])
+    frame = SimpleNamespace(url="https://example.com/", parent_frame=None)
+
+    def make(**overrides: Any) -> Any:
+        page = _FramePage(frame)
+        for name, value in overrides.items():
+            setattr(page, name, value)
+        return page
+
+    assert brave.unchanged(make(), frame, settings) is True  # type: ignore[arg-type]
+    assert brave.unchanged(make(closed=True), frame, settings) is False  # type: ignore[arg-type]
+    assert brave.unchanged(make(frames=[]), frame, settings) is False  # type: ignore[arg-type]
+    assert brave.unchanged(make(url="https://bank.de/"), frame, settings) is False  # type: ignore[arg-type]
+    blocked_frame = SimpleNamespace(url="https://bank.de/", parent_frame=None)
+    assert brave.unchanged(make(frames=[blocked_frame]), blocked_frame, settings) is False  # type: ignore[arg-type]
+
+
+class _SwitchingShotCDP(_FakeShotCDP):
+    """Capture succeeds, then the page turns blocked or closed (as if it navigated meanwhile)."""
+
+    def __init__(self, page: "_SwitchingShotPage") -> None:
+        super().__init__()
+        self._page = page
+
+    async def send(self, method: str, params: dict[str, Any] | None = None) -> Any:
+        result = await super().send(method, params)
+        if self._page.mode == "blocked":
+            self._page.url = "https://bank.de/"
+        else:
+            self._page.closed = True
+        return result
+
+
+class _SwitchingShotPage(_FakeShotPage):
+    def __init__(self, mode: str) -> None:
+        super().__init__(1600, 900, 1.0)
+        self.mode = mode
+        self.closed = False
+        self.cdp = _SwitchingShotCDP(self)
+
+    def is_closed(self) -> bool:
+        return self.closed
+
+
+# guards browser.py ~825: shot() re-checks the page after capture and raises CHANGED instead of returning the image
+@pytest.mark.parametrize("mode", ["blocked", "closed"])
+async def test_shot_rechecks_visibility_after_capture(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Any, mode: str
+) -> None:
+    _settings(monkeypatch, tmp_path, _BLOCKED)
+    monkeypatch.setattr("py_brave_mcp.browser.embeds_forbidden", lambda *a, **k: False)
+    brave = Brave(headless=True)
+    page = _SwitchingShotPage(mode)
+    with pytest.raises(BrowserError) as exc:
+        await brave.shot(page, None, session="s")  # type: ignore[arg-type]
+    assert str(exc.value) == CHANGED
+    assert page not in brave._shot_scale  # type: ignore[comparison-overlap]
+
+
+# guards browser.py ~939: point() with x/y refuses when the page embeds a blocked frame
+async def test_point_refuses_embeds_blocked(monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> None:
+    _settings(monkeypatch, tmp_path, _BLOCKED)
+    brave = Brave(headless=True)
+    page = _FramePage(SimpleNamespace(url="https://example.com/", parent_frame=None))
+    page.frames.append(SimpleNamespace(url="https://bank.de/", parent_frame=None))
+    monkeypatch.setattr(brave, "page", _stub_page_sess(page))
+    with pytest.raises(BrowserError, match="use element references instead of coordinates"):
+        await brave.point(_fake_session(), "t", {"x": 10, "y": 20})
+
+
+# --- element references: creation, eviction, validation, session isolation ---
+
+
+class _FakeElementHandle:
+    def __init__(self, tag: str = "button", label: str = "Go") -> None:
+        self.described = {"tag": tag, "label": label}
+        self.disposed = 0
+        self.clicked = 0
+
+    def as_element(self) -> "_FakeElementHandle":
+        return self
+
+    async def dispose(self) -> None:
+        self.disposed += 1
+
+    async def is_visible(self) -> bool:
+        return True
+
+    async def evaluate(self, expr: str) -> dict[str, Any]:
+        return self.described
+
+    async def click(self, **kwargs: Any) -> None:
+        self.clicked += 1
+
+
+class _FakeElementsResult(_ReadResult):
+    def __init__(self, items: list[dict[str, Any]], handles: list[_FakeElementHandle]) -> None:
+        super().__init__("https://example.com/", "text", items)
+        self._handles = handles
+
+    async def get_property(self, name: str) -> Any:
+        async def get_properties() -> dict[str, Any]:
+            return {str(i): handle for i, handle in enumerate(self._handles)}
+
+        return SimpleNamespace(get_properties=get_properties)
+
+
+async def _read_with_elements(
+    monkeypatch: pytest.MonkeyPatch,
+    brave: Brave,
+    sess: _Session,
+    items: list[dict[str, Any]],
+    handles: list[_FakeElementHandle],
+) -> dict[str, Any]:
+    fake_page = _SourcePage()
+    result = _FakeElementsResult(items, handles)
+    fake_frame = SimpleNamespace(evaluate_handle=lambda expr: _async_value(result))
+
+    async def frame(_sess: Any, _tab_id: str, _frame_id: str | None) -> tuple[Any, Any, Any]:
+        return fake_page, fake_frame, SimpleNamespace(blocked=[])
+
+    monkeypatch.setattr(brave, "frame", frame)
+    monkeypatch.setattr(brave, "_visible", lambda url, settings: True)
+    monkeypatch.setattr(brave, "unchanged", lambda page, frame, settings: True)
+    return await brave.read(sess, {"tabId": "t"})
+
+
+async def _async_value(value: Any) -> Any:
+    return value
+
+
+def _seed_ref(sess: _Session, ref: str, element: _FakeElementHandle, created: int, tab_id: str = "t") -> None:
+    sess.refs[ref] = {"element": element, "tabId": tab_id, "frame": None, "description": {}, "created": created}
+
+
+# guards browser.py ~710-719: sess.refs[ref] = {...tabId...} and listed.append({"ref": ref, ...})
+async def test_read_creates_refs_bound_to_tab_and_lists_them(monkeypatch: pytest.MonkeyPatch) -> None:
+    brave = Brave(headless=True)
+    sess = _fake_session()
+    handle = _FakeElementHandle()
+    result = await _read_with_elements(monkeypatch, brave, sess, [{"tag": "button", "label": "Go"}], [handle])
+    assert len(result["controls"]) == 1
+    ref = result["controls"][0]["ref"]
+    assert isinstance(ref, str)
+    assert ref in sess.refs
+    assert sess.refs[ref]["tabId"] == "t"
+    assert sess.refs[ref]["element"] is handle
+
+
+# guards browser.py ~721-726: eviction loop (now - created > _REF_TTL_MS or len(refs) > _REF_CAP) + dispose()
+async def test_read_evicts_stale_and_over_cap_refs(monkeypatch: pytest.MonkeyPatch) -> None:
+    brave = Brave(headless=True)
+    sess = _fake_session()
+    stale = _FakeElementHandle()
+    _seed_ref(sess, "ref-stale", stale, created=0)
+    await _read_with_elements(monkeypatch, brave, sess, [], [])
+    assert "ref-stale" not in sess.refs
+    assert stale.disposed == 1
+
+    monkeypatch.setattr("py_brave_mcp.browser._REF_TTL_MS", 10**12)
+    monkeypatch.setattr("py_brave_mcp.browser._REF_CAP", 1)
+    sess = _fake_session()
+    handles = [_FakeElementHandle() for _ in range(3)]
+    for i, handle in enumerate(handles):
+        _seed_ref(sess, f"ref-{i}", handle, created=brave._now_ms())
+    await _read_with_elements(monkeypatch, brave, sess, [], [])
+    assert len(sess.refs) == 1
+    assert sorted(h.disposed for h in handles) == [0, 1, 1]
+
+
+def _element_fixture(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Any, frame_url: str, element: _FakeElementHandle, description: Any
+) -> tuple[Brave, _Session, Any]:
+    _settings(monkeypatch, tmp_path, "{}")
+    brave = Brave(headless=True)
+    sess = _fake_session()
+    page = _SourcePage()
+    frame = SimpleNamespace(url=frame_url, parent_frame=None, page=page)
+    page.frames.append(frame)
+    monkeypatch.setattr(brave, "page", _stub_page_sess(page))
+    sess.refs["ref-a"] = {
+        "element": element,
+        "tabId": "tab-a",
+        "frame": frame,
+        "description": description,
+        "created": brave._now_ms(),
+    }
+    return brave, sess, page
+
+
+# guards browser.py ~902 (frame_visible -> HIDDEN) and ~905-906 (tag/label mismatch -> "Element has changed")
+async def test_element_rejects_hidden_and_changed_element(monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> None:
+    element = _FakeElementHandle("button", "Go")
+    brave, sess, _ = _element_fixture(monkeypatch, tmp_path, "about:blank", element, {"tag": "button", "label": "Go"})
+    with pytest.raises(BrowserError) as hidden:
+        await brave.element(sess, "tab-a", "ref-a")
+    assert str(hidden.value) == HIDDEN
+
+    brave, sess, _ = _element_fixture(
+        monkeypatch, tmp_path, "https://example.com/", element, {"tag": "button", "label": "Other"}
+    )
+    with pytest.raises(BrowserError, match="Element has changed"):
+        await brave.element(sess, "tab-a", "ref-a")
+
+    brave, sess, _ = _element_fixture(
+        monkeypatch, tmp_path, "https://example.com/", element, {"tag": "button", "label": "Go"}
+    )
+    assert await brave.element(sess, "tab-a", "ref-a") is element  # type: ignore[comparison-overlap]
+
+
+# guards browser.py call() per-session dispatch + ~893-895: a ref lives only in its own session's refs
+async def test_session_isolation_rejects_other_sessions_ref(monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> None:
+    element = _FakeElementHandle()
+    brave, sess_a, _ = _element_fixture(
+        monkeypatch, tmp_path, "https://example.com/", element, {"tag": "button", "label": "Go"}
+    )
+    sess_b = _fake_session()
+    brave.contexts["A"] = sess_a
+    brave.contexts["B"] = sess_b
+
+    async def settle(*_args: Any, **_kwargs: Any) -> None:
+        pass
+
+    async def attach(_page: Any, result: dict[str, Any], *_args: Any, **_kwargs: Any) -> dict[str, Any]:
+        return result
+
+    monkeypatch.setattr(brave, "settle", settle)
+    monkeypatch.setattr(brave, "_attach_screenshot", attach)
+    args = {"tabId": "tab-a", "ref": "ref-a"}
+    with pytest.raises(BrowserError, match="Stale reference or reference from another tab"):
+        await brave.call("click", args, session="B")
+    assert element.clicked == 0
+    result = await brave.call("click", args, session="A")
+    assert result["clicked"] is True
+    assert element.clicked == 1

@@ -31,6 +31,8 @@ The pre-commit hooks run the same checks on each commit, plus `gitleaks` (secret
 
 The repository has no branch protection (GitHub Free, private repository). **The hooks are the enforcement.** Nothing stops a push that skipped them, so do not use `--no-verify`. If a hook fails, fix the cause.
 
+**Mutation testing (optional).** Run it with `uv run --with mutmut mutmut run`. The configuration is in `pyproject.toml` under `[tool.mutmut]`: it mutates `src/py_brave_mcp/helpers.py`, `settings.py`, `search_engines.py` and `local_view.py`, selects tests from `tests/`, and copies `src/` along. Results go in `mutants/`, which is git-ignored. mutmut is not a project dependency; `--with` installs it only for that run.
+
 ## 3. Branches and merging
 
 - Do the work on a feature branch. The current development branch is `feat/dev`.
@@ -39,9 +41,9 @@ The repository has no branch protection (GitHub Free, private repository). **The
 
 ## 4. Tests
 
-- Unit tests (403 tests) use mocks. They **never start a real browser**.
+- Unit tests (437 tests) use mocks. They **never start a real browser**.
 - CI does **not** run a browser, so it cannot prove that the browser behaviour works.
-- Real-browser checks are done locally, against an installed Brave. `scripts/smoke.py` drives a real Brave and runs 71 checks over all 19 `brave_*` tools; run `uv run python scripts/smoke.py` for a local end-to-end check. It needs Brave, Xvfb and network access to `search.brave.com` (see the README [Development](README.md#development) section).
+- Real-browser checks are done locally, against an installed Brave. `scripts/smoke.py` drives a real Brave and runs its end-to-end checks over all 19 `brave_*` tools; run `uv run python scripts/smoke.py` for a local end-to-end check. It needs Brave, Xvfb and network access to `search.brave.com` (see the README [Development](README.md#development) section).
 
 ## 5. Dependency updates
 

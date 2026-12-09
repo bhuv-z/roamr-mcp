@@ -1,6 +1,6 @@
 # Comparison: py-brave-mcp and brave-session-mcp
 
-This document compares the Python port (`py-brave-mcp`) with the original Node.js server (`brave-session-mcp`, repository `brave-mcp`). It is based on reading the source, READMEs and CI files of both projects as they were on disk on 2026-12-05. The Python side was updated afterwards to match the current code: 19 tools, per-session isolated and ephemeral browser contexts, and 403 unit test cases. The 25-check live smoke result and the 158-test figure below come from an earlier run on an earlier revision; they are not re-verified for the current code. The Node project was not run; its side of the comparison is source-reading only. Where a point depends on runtime behaviour, the text says so. Citations are listed in [Sources](#sources).
+This document compares the Python port (`py-brave-mcp`) with the original Node.js server (`brave-session-mcp`, repository `brave-mcp`). It is based on reading the source, READMEs and CI files of both projects as they were on disk on 2026-12-05. The Python side was updated afterwards to match the current code: 19 tools, per-session isolated and ephemeral browser contexts, and 437 unit test cases. The 25-check live smoke result and the 158-test figure below come from an earlier run on an earlier revision; they are not re-verified for the current code. The Node project was not run; its side of the comparison is source-reading only. Where a point depends on runtime behaviour, the text says so. Citations are listed in [Sources](#sources).
 
 ## 1. Summary
 
@@ -136,7 +136,7 @@ Both redact the same set of secret-looking URL parameter names (`token`, `key`, 
 ## 6. Current status and limits of the Python port
 
 - **The README status is fixed.** The earlier `README.md` (Status) said running `py-brave-mcp` prints `py-brave-mcp: not implemented yet.` and exits; that text is gone. `server.py: main` starts the MCP server, and `build_server` registers the 19 tools.
-- **Unit tests.** The unit suite has 403 test cases. They use fakes; no real Brave or daemon runs in them.
+- **Unit tests.** The unit suite has 437 test cases. They use fakes; no real Brave or daemon runs in them.
 - **A live test exists, but it is local only.** `scripts/smoke.py` drives a real Brave and verifies all 19 tools. It was run locally on an earlier revision. CI does not run a browser, so end-to-end behaviour is verified only on the machine where the script was run.
 - **Behaviour change.** Earlier revisions used one persistent dedicated profile under `BRAVE_MCP_DATA_DIR` and had a `wipe-profile` command. Both are removed. Sessions are now ephemeral, and `BRAVE_MCP_DATA_DIR` is no longer read.
 - **No release.** Version 0.1.0, no git tags. The README describes installation from a tag and says that the repository is private.
@@ -196,9 +196,9 @@ Paths are relative to the `my-mcps` folder. Line numbers are approximate where a
 
 **py-brave-mcp (Python), `py-brave-mcp/`**
 
-- `README.md`: Status (the project is working; 19 tools; 403 unit tests); Design (per-session contexts, ephemeral sessions); Tools; Local web pages (allowed `file://` roots, virtual origin); Commands and environment variables (including `--headless`, `BRAVE_MCP_SCREENSHOT_DIRS`, `BRAVE_MCP_SCREENSHOT_LOG`, `BRAVE_MCP_VIEW_DIRS`); Screenshots and saving (the page follows the window; 921,600 px budget with a `0.75` readability floor, `clip.scale`); Requirements (POSIX, Linux or WSL2; Xvfb for headless, with the Xauthority cookie; Brave on `PATH`); Installation (tag install, Kiro on WSL2 example with two servers; private repository); Known limits; CI and releases; Development (pre-commit hooks, smoke test).
+- `README.md`: Status (the project is working; 19 tools; 437 unit tests); Design (per-session contexts, ephemeral sessions); Tools; Local web pages (allowed `file://` roots, virtual origin); Commands and environment variables (including `--headless`, `BRAVE_MCP_SCREENSHOT_DIRS`, `BRAVE_MCP_SCREENSHOT_LOG`, `BRAVE_MCP_VIEW_DIRS`); Screenshots and saving (the page follows the window; 921,600 px budget with a `0.75` readability floor, `clip.scale`); Requirements (POSIX, Linux or WSL2; Xvfb for headless, with the Xauthority cookie; Brave on `PATH`); Installation (tag install, Kiro on WSL2 example with two servers; private repository); Known limits; CI and releases; Development (pre-commit hooks, smoke test).
 - `SECURITY.md`: section 3 "Implemented now" (ephemeral sessions, local-page virtual origin and residual risk, screenshot save confinement, opt-in audit trail, WSL2 permissions note, untrusted trace data); section 5 "Supply chain"; section 6 "private repository".
-- `CONTRIBUTING.md`: setup and checks; tests (403 unit tests; `scripts/smoke.py` drives 19 tools); "no branch protection"; branch name `feat/dev`.
+- `CONTRIBUTING.md`: setup and checks; tests (437 unit tests; `scripts/smoke.py` drives 19 tools); "no branch protection"; branch name `feat/dev`.
 - `pyproject.toml`: `requires-python` ">=3.13"; `[project] dependencies` (`mcp>=2.3,<3`, `playwright>=1.65,<2`); tool configuration (ruff, mypy strict, pytest).
 - `uv.lock`: 48 `[[package]]` blocks, including the project itself (47 third-party).
 - `.pre-commit-config.yaml`: check-yaml/toml, ruff, gitleaks, semgrep, bandit (`src/`), local mypy and pytest; revisions pinned to commit SHAs.

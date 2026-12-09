@@ -1201,7 +1201,12 @@ class Brave:
             await self.settle(page, args.get("wait") or 0)
             return await self._attach_screenshot(
                 page,
-                {"pressed": len(keys), "typed": len(text or ""), "visited": self._new_visits(sess, before)},
+                {
+                    "pressed": len(keys),
+                    "typed": len(text or ""),
+                    "visited": self._new_visits(sess, before),
+                    **self._bot_check_fields(page.url),
+                },
                 args.get("screenshot"),
                 session=session,
             )

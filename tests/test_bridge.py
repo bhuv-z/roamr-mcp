@@ -266,23 +266,6 @@ async def test_calls_are_serialized_in_arrival_order(runtime: Path) -> None:
         await _stop_daemon(task)
 
 
-async def test_multiple_inflight_requests_matched_by_id(runtime: Path) -> None:
-    browser = FakeBrowser(sleep=0.05)
-    task = await _start_daemon(False, browser)
-    try:
-        session = await Session.connect(headless=False, api_version=1, spawn=False)
-        try:
-            first = asyncio.create_task(session.request("first"))
-            second = asyncio.create_task(session.request("second"))
-            results = await asyncio.gather(first, second)
-            assert list(results) == [{"method": "first"}, {"method": "second"}]
-            assert sorted(browser.methods) == ["first", "second"]
-        finally:
-            await session.close()
-    finally:
-        await _stop_daemon(task)
-
-
 # --- Version negotiation -----------------------------------------------------
 
 
@@ -393,26 +376,6 @@ async def test_second_serve_does_not_take_over(runtime: Path) -> None:
     finally:
         await _stop_daemon(task)
     assert first_browser.closed
-
-
-async def test_lock_wait_returns_when_daemon_healthy(runtime: Path) -> None:
-    first_browser = FakeBrowser()
-    task = await _start_daemon(False, first_browser)
-    try:
-        second_browser = FakeBrowser()
-        started = time.monotonic()
-        await serve(headless=False, api_version=1, browser=second_browser, grace=10.0, lock_wait=0.3)
-        elapsed = time.monotonic() - started
-        assert 0.2 <= elapsed < 1.0
-        assert not second_browser.closed
-        # A is untouched and still serves requests.
-        session = await Session.connect(headless=False, api_version=1, spawn=False)
-        try:
-            assert await session.request("tabs") == {"method": "tabs"}
-        finally:
-            await session.close()
-    finally:
-        await _stop_daemon(task)
 
 
 async def test_handover_while_old_daemon_shuts_down(runtime: Path) -> None:

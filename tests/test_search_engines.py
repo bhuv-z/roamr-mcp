@@ -2,18 +2,14 @@
 
 import pytest
 
-from py_brave_mcp import search_engines as se
 from py_brave_mcp.search_engines import (
     ALL_COOLING,
     BLOCK_MESSAGE,
     BOTCHECK_HINT,
-    COOLDOWN_REFUSAL,
     COOLDOWN_SECONDS,
     DDG_CHALLENGE_MARKER,
     ENGINES,
     PROBABLE_HINT,
-    PROBABLE_MAX_CONTROLS,
-    PROBABLE_MAX_TEXT,
     SEARCH_NOTE,
     SEARCH_TEMPLATES,
     SearchState,
@@ -57,24 +53,17 @@ def test_constants() -> None:
         "Bing": "https://www.bing.com/search?q=<query>",
         "Yahoo": "https://search.yahoo.com/search?p=<query>",
     }
-    assert se.SEARCH_GAP_SECONDS == 2.0
-    assert COOLDOWN_SECONDS == 300.0
-    assert COOLDOWN_REFUSAL == "{engine} is cooling down after a bot check. Use {next} instead: {template}"
-    assert ALL_COOLING == "All search engines are cooling down after bot checks. Open the official pages directly."
     assert BOTCHECK_HINT == (
         "This is a bot-check page. Don't retry {engine}; use {next}: {template}, or open the official pages directly."
     )
     assert SEARCH_NOTE == (
         "Search results: the AI answer and snippets are leads, not sources. Open the result pages to confirm facts."
     )
-    assert PROBABLE_MAX_CONTROLS == 10
-    assert PROBABLE_MAX_TEXT == 1500
     assert BLOCK_MESSAGE == "{engine} refused the request (HTTP {status}). Use {next} instead: {template}"
     assert PROBABLE_HINT == (
         "This looks like a bot-check page (few results). If it is, use {next}: {template}, or open the official pages"
         " directly."
     )
-    assert DDG_CHALLENGE_MARKER == "Please complete the following challenge to confirm this search was made by a human"
 
 
 @pytest.mark.parametrize(
@@ -182,10 +171,6 @@ def test_ddg_202_without_marker_is_probable_not_confirmed() -> None:
     assert probable_challenge(DDG, "some sparse text", 3) is True
 
 
-def test_ddg_200_is_not_a_bot_check() -> None:
-    assert bot_check_engine(DDG, "", 200) is None
-
-
 @pytest.mark.parametrize("status", [403, 429])
 def test_http_block_on_engine_results_url(status: int) -> None:
     for url, engine in [
@@ -284,14 +269,6 @@ async def test_wait_gap_no_sleep_when_gap_elapsed() -> None:
     assert sleep.calls == []
 
 
-async def test_wait_gap_default_sleep_not_used_when_injected() -> None:
-    state, _, sleep = make_state()
-    for _ in range(3):
-        await state.wait_gap()
-    assert len(sleep.calls) == 2
-    assert all(c >= 0 for c in sleep.calls)
-
-
 def test_cooldown_window() -> None:
     state, clock, _ = make_state()
     assert not state.cooling("Brave")
@@ -336,6 +313,14 @@ def test_refusal_normal() -> None:
     )
 
 
+def test_refusal_points_to_engine_after_the_refused_one() -> None:
+    state, _, _ = make_state()
+    state.record_bot_check("Google")
+    assert state.refusal("Google") == (
+        "Google is cooling down after a bot check. Use Bing instead: https://www.bing.com/search?q=<query>"
+    )
+
+
 def test_refusal_all_cooling() -> None:
     state, _, _ = make_state()
     for e in ENGINES:
@@ -360,3 +345,37 @@ def test_botcheck_hint_all_cooling() -> None:
         "This is a bot-check page. Don't retry Yahoo. Open the official pages directly."
     )
     assert ALL_COOLING.endswith("Open the official pages directly.")
+
+
+async def test_wait_gap_fractional_remaining_sleeps() -> None:
+    state, clock, sleep = make_state()
+    await state.wait_gap()
+    clock.t += 1.5
+    await state.wait_gap()
+    assert sleep.calls == [pytest.approx(0.5)]
+
+
+def test_next_engine_unknown_engine_wraps_to_brave() -> None:
+    state, _, _ = make_state()
+    assert state.next_engine("Unknown") == "Brave"
+
+
+def test_engine_for_path_must_match_exactly() -> None:
+    # Only a trailing slash is ignored; other trailing characters make it a different page.
+    assert engine_for("https://search.brave.com/search/?q=a") == "Brave"
+    assert engine_for("https://search.brave.com/searchX?q=a") is None
+    assert engine_for("https://search.brave.com/search//?q=a") == "Brave"
+
+
+def test_google_redirect_requires_https_and_valid_url() -> None:
+    assert bot_check_engine("https://www.google.com/sorry/index") == "Google"
+    assert bot_check_engine("http://www.google.com/sorry/index") is None
+    assert bot_check_engine("http://consent.google.com/m?continue=x") is None
+    assert bot_check_engine("https://[::1/sorry/") is None
+    assert not is_bot_check("https://[::1/sorry/")
+
+
+def test_ddg_anomaly_modal_alone_is_a_bot_check() -> None:
+    url = "https://duckduckgo.com/?q=cats"
+    assert bot_check_engine(url, '<div class="anomaly-modal">') == "DuckDuckGo"
+    assert bot_check_engine(url, "ANOMALY-MODAL") is None

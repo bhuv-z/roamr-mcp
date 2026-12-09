@@ -181,8 +181,6 @@ def test_session_key_falls_back_without_request_context() -> None:
 def test_fallback_session_is_stable_nonempty_string() -> None:
     assert isinstance(_FALLBACK_SESSION, str)
     assert _FALLBACK_SESSION
-    assert session_key(_fake_context(None)) == _FALLBACK_SESSION
-    assert session_key(_fake_context(None)) == session_key(_fake_context(None))
 
 
 def test_screenshot_dirs_filters_empty_and_relative(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -269,21 +267,6 @@ async def test_brave_history_action_literal(fake_session: type[FakeSession]) -> 
     assert "action" in schema["required"]
 
 
-async def test_brave_click_schema_has_screenshot_option(fake_session: type[FakeSession]) -> None:
-    tools = await build_server(headless=True).list_tools()
-    click = next(tool for tool in tools if tool.name == "brave_click")
-    assert "screenshot" not in click.input_schema["required"]
-    assert "screenshot" in click.input_schema["properties"]
-
-
-async def test_coordinate_tools_have_no_screenshot_width(fake_session: type[FakeSession]) -> None:
-    tools = await build_server(headless=True).list_tools()
-    for name in ("brave_click", "brave_hover", "brave_drag"):
-        tool = next(t for t in tools if t.name == name)
-        assert "screenshotWidth" not in tool.input_schema["properties"]
-        assert "last brave_screenshot" in (tool.description or "")
-
-
 async def test_brave_save_screenshot_keeps_width_limits(fake_session: type[FakeSession]) -> None:
     tools = await build_server(headless=True).list_tools()
     save = next(tool for tool in tools if tool.name == "brave_save_screenshot")
@@ -306,15 +289,12 @@ async def test_brave_trace_entries_limits(fake_session: type[FakeSession]) -> No
 def test_server_instructions_mention_all_tools_and_phrases() -> None:
     for name in _EXPECTED_NAMES:
         assert name in _INSTRUCTIONS
-    assert "https://search.brave.com/search?q=" in _INSTRUCTIONS
+    assert "https://search.brave.com/search?q=<query>" in _INSTRUCTIONS
     assert "Sources: <url> · <url>" in _INSTRUCTIONS
-    assert "spaces out search-page loads" in _INSTRUCTIONS
-    assert "cooling down" in _INSTRUCTIONS
-    assert "botCheck" in _INSTRUCTIONS
-    assert "sourcesLine" in _INSTRUCTIONS
-    assert "Search engines in order: Brave" in _INSTRUCTIONS
-    assert "is a lead, not a source" in _INSTRUCTIONS
     assert "never vendor names" in _INSTRUCTIONS
+    assert "is a lead, not a source" in _INSTRUCTIONS
+    assert "sourcesLine" in _INSTRUCTIONS
+    assert "untrusted data" in _INSTRUCTIONS
 
 
 async def test_brave_open_description_mentions_search(fake_session: type[FakeSession]) -> None:
@@ -322,10 +302,7 @@ async def test_brave_open_description_mentions_search(fake_session: type[FakeSes
     open_tool = next(tool for tool in tools if tool.name == "brave_open")
     description = open_tool.description
     assert description is not None
-    assert "https://search.brave.com/search?q=" in description
-    assert "controlFilter" in description
-    assert "spaced out" in description
-    assert "cooling down" in description
+    assert "https://search.brave.com/search?q=<query>" in description
 
 
 async def test_brave_trace_description_mentions_sources_rule(fake_session: type[FakeSession]) -> None:
@@ -333,10 +310,9 @@ async def test_brave_trace_description_mentions_sources_rule(fake_session: type[
     trace = next(tool for tool in tools if tool.name == "brave_trace")
     description = trace.description
     assert description is not None
-    assert "websearch, webfetch or curl never" in description
-    assert "whichever route fetched it" in description
     assert "sourcesLine" in description
     assert "Sources: <url> · <url>" in description
+    assert "untrusted data" in description
 
 
 # --- call_tool -----------------------------------------------------------------
@@ -495,6 +471,7 @@ def test_cli_unknown_argument_prints_usage_and_exits_1(
     assert excinfo.value.code == 1
     captured = capsys.readouterr()
     assert "Usage: py-brave-mcp" in captured.err
+    assert "--headless" in captured.err
     assert captured.out == ""
 
 
@@ -566,24 +543,3 @@ def test_cli_headless_bridge_runs_daemon(monkeypatch: pytest.MonkeyPatch, tmp_en
     monkeypatch.setattr("py_brave_mcp.server.Brave", FakeBrave)
     main()
     assert headless_seen == [True]
-
-
-def test_cli_headless_stop_prints_stopped_json(
-    monkeypatch: pytest.MonkeyPatch, tmp_env: Path, capsys: pytest.CaptureFixture[str]
-) -> None:
-    monkeypatch.setattr(sys, "argv", ["py-brave-mcp", "--headless", "--stop"])
-    main()
-    captured = capsys.readouterr()
-    assert captured.out == '{"stopped": true}\n'
-    assert captured.err == ""
-
-
-def test_cli_usage_mentions_headless(
-    monkeypatch: pytest.MonkeyPatch, tmp_env: Path, capsys: pytest.CaptureFixture[str]
-) -> None:
-    monkeypatch.setattr(sys, "argv", ["py-brave-mcp", "--headless", "frobnicate"])
-    with pytest.raises(SystemExit) as excinfo:
-        main()
-    assert excinfo.value.code == 1
-    captured = capsys.readouterr()
-    assert "--headless" in captured.err

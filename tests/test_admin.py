@@ -191,23 +191,14 @@ def test_invalid_settings_file_makes_block_fail(settings_file: Path, capsys: pyt
     assert captured.out == ""
 
 
-def test_invalid_domain_fails_without_touching_file(settings_file: Path, capsys: pytest.CaptureFixture[str]) -> None:
-    _write_settings(settings_file, {"blocked": ["bank.de"]})
-    before = settings_file.read_text(encoding="utf-8")
-    assert main(["block", "add", "not a domain"]) == 1
-    captured = capsys.readouterr()
-    assert "not a domain" in captured.err
-    assert captured.out == ""
-    assert settings_file.read_text(encoding="utf-8") == before
-
-
-def test_invalid_domain_on_remove_fails_without_touching_file(
-    settings_file: Path, capsys: pytest.CaptureFixture[str]
+@pytest.mark.parametrize(("command", "bad"), [("add", "not a domain"), ("remove", "kein domain!")])
+def test_invalid_domain_fails_without_touching_file(
+    settings_file: Path, command: str, bad: str, capsys: pytest.CaptureFixture[str]
 ) -> None:
     _write_settings(settings_file, {"blocked": ["bank.de"]})
     before = settings_file.read_text(encoding="utf-8")
-    assert main(["block", "remove", "kein domain!"]) == 1
+    assert main(["block", command, bad]) == 1
     captured = capsys.readouterr()
-    assert "kein domain!" in captured.err
+    assert bad in captured.err
     assert captured.out == ""
     assert settings_file.read_text(encoding="utf-8") == before

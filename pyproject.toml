@@ -51,3 +51,13 @@ dev = [
     "pytest-cov>=7.1",
     "ruff>=0.17.6",
 ]
+
+[tool.mutmut]
+source_paths = [
+    "src/py_brave_mcp/helpers.py",
+    "src/py_brave_mcp/settings.py",
+    "src/py_brave_mcp/search_engines.py",
+    "src/py_brave_mcp/local_view.py",
+]
+pytest_add_cli_args_test_selection = ["tests/"]
+also_copy = ["src/"]

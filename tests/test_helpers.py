@@ -100,6 +100,25 @@ def test_page_controls_blank_filter_behaves_like_no_filter() -> None:
         assert page_controls(items, control_filter=blank) == plain
 
 
+def test_page_controls_missing_context_is_empty_not_none() -> None:
+    # A missing context must be treated as an empty string, never "None",
+    # so filtering on "none" does not match a control that has no context.
+    _, total, _ = page_controls([{"label": "Save"}], control_filter="none")
+    assert total == 0
+    # Same for a context of None, and no placeholder text leaks into the haystack.
+    _, total, _ = page_controls([{"label": "Save", "context": None}], control_filter="xxxx")
+    assert total == 0
+
+
+def test_page_controls_filters_on_label_and_missing_label_is_empty() -> None:
+    items: list[dict[str, Any]] = [{"label": "Save"}, {"context": "close dialog"}]
+    page, total, _ = page_controls(items, control_filter="save")
+    assert page == [items[0]] and total == 1
+    # A missing label must be an empty string, not "None" or a placeholder.
+    for needle in ("none", "xxxx"):
+        assert page_controls(items, control_filter=needle)[1] == 0
+
+
 # --- stripIcons: icon characters from webfonts -------------------------------
 
 
@@ -218,6 +237,26 @@ def test_redact_url_falls_back_to_truncated_raw_input() -> None:
     assert redact_url("x" * 300) == "x" * 200
 
 
+def test_redact_url_truncates_malformed_ipv6() -> None:
+    malformed = "http://[::1" + "x" * 300
+    assert redact_url(malformed) == malformed[:200]
+
+
+def test_redact_url_redacts_blank_secret_values() -> None:
+    assert redact_url("https://x.example/p?token=") == "https://x.example/p?token=REDACTED"
+    assert redact_url("https://x.example/p#token=") == "https://x.example/p#token=REDACTED"
+
+
+def test_redact_url_returns_schemeless_or_hostless_input_verbatim() -> None:
+    # Only a fully absolute URL is parsed; either half missing means "leave as is".
+    assert redact_url("//host.example/p?token=abc") == "//host.example/p?token=abc"
+    assert redact_url("mailto:a@b.example?token=abc") == "mailto:a@b.example?token=abc"
+
+
+def test_redact_url_keeps_url_without_fragment_unchanged() -> None:
+    assert redact_url("https://x.example/p?q=1") == "https://x.example/p?q=1"
+
+
 # --- validKey: only named keys and combinations ------------------------------
 
 
@@ -261,6 +300,8 @@ def test_screenshot_target_absolute_outside_rejected(tmp_path: Path) -> None:
     with pytest.raises(ScreenshotError) as excinfo:
         screenshot_target("/etc/passwd.png", roots)
     assert str(excinfo.value) == _SCREENSHOT_DENIED
+    assert "/etc/passwd.png" not in str(excinfo.value)
+    assert str(tmp_path) not in str(excinfo.value)
 
 
 def test_screenshot_target_dotdot_rejected(tmp_path: Path) -> None:
@@ -275,12 +316,27 @@ def test_screenshot_target_wrong_extension_rejected(tmp_path: Path) -> None:
         screenshot_target("a.gif", roots)
 
 
+def test_screenshot_target_jpeg_extension(tmp_path: Path) -> None:
+    root, roots = _shot_roots(tmp_path)
+    assert screenshot_target("a.jpeg", roots) == (root, [], "a.jpeg", "jpeg")
+
+
 def test_write_screenshot_new_file_mode_0600(tmp_path: Path) -> None:
     root, roots = _shot_roots(tmp_path)
     root, parts, name, _fmt = screenshot_target("a.png", roots)
     written = write_screenshot(root, parts, name, b"x", overwrite=False)
     assert written == root / "a.png"
     assert stat.S_IMODE((root / "a.png").stat().st_mode) == 0o600
+
+
+def test_write_screenshot_creates_private_subdirectory_and_returns_nested_path(tmp_path: Path) -> None:
+    root = tmp_path / "shots"
+    root.mkdir()
+    written = write_screenshot(root, ["sub"], "a.png", b"x", overwrite=False)
+    assert written == root / "sub" / "a.png"
+    assert (root / "sub" / "a.png").read_bytes() == b"x"
+    assert stat.S_IMODE((root / "sub").stat().st_mode) == 0o700
+    assert stat.S_IMODE((root / "sub" / "a.png").stat().st_mode) == 0o600
 
 
 def test_write_screenshot_clash_numbering(tmp_path: Path) -> None:
@@ -338,6 +394,19 @@ def test_screenshot_roots_default_folder_created(monkeypatch: pytest.MonkeyPatch
     assert default.is_dir()
 
 
+def test_screenshot_roots_default_folder_mode_0700(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
+    roots = screenshot_roots([])
+    default = tmp_path / ".local" / "share" / "py-brave-mcp" / "screenshots"
+    assert roots == [default.resolve()]
+    assert stat.S_IMODE(default.stat().st_mode) == 0o700
+
+
+def test_screenshot_roots_default_folder_may_already_exist(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
+    assert screenshot_roots([]) == screenshot_roots([])
+
+
 def test_screenshot_roots_ignores_empty_and_relative(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     root = tmp_path / "shots"
     root.mkdir()
@@ -362,6 +431,16 @@ def test_write_screenshot_rejects_symlinked_intermediate_dir(tmp_path: Path) -> 
     assert list(outside.iterdir()) == [sentinel]
 
 
+def test_write_screenshot_refuses_symlinked_root(tmp_path: Path) -> None:
+    real = tmp_path / "real"
+    real.mkdir()
+    link = tmp_path / "link"
+    link.symlink_to(real)
+    with pytest.raises(ScreenshotError):
+        write_screenshot(link, [], "a.png", b"x", overwrite=False)
+    assert not (real / "a.png").exists()
+
+
 def test_write_screenshot_overwrite_fifo_refused_promptly(tmp_path: Path) -> None:
     root, _ = _shot_roots(tmp_path)
     os.mkfifo(root / "fifo.png")
@@ -378,7 +457,6 @@ def test_write_screenshot_writes_large_buffer(tmp_path: Path) -> None:
     written = write_screenshot(root, parts, name, data, overwrite=False)
     assert written == root / "a.png"
     assert (root / "a.png").read_bytes() == data
-    assert len(data) == 200_000
 
 
 def test_write_screenshot_caps_numbered_names(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -390,14 +468,53 @@ def test_write_screenshot_caps_numbered_names(tmp_path: Path, monkeypatch: pytes
         write_screenshot(root, [], "a.png", b"x", overwrite=False)
 
 
-def test_screenshot_error_message_has_no_paths(tmp_path: Path) -> None:
-    _, roots = _shot_roots(tmp_path)
-    with pytest.raises(ScreenshotError) as excinfo:
-        screenshot_target("../x.png", roots)
-    message = str(excinfo.value)
-    assert message == _SCREENSHOT_DENIED
-    assert str(tmp_path) not in message
-    assert "../x.png" not in message
+def test_write_screenshot_numbering_uses_every_allowed_attempt(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    root, _ = _shot_roots(tmp_path)
+    monkeypatch.setattr("py_brave_mcp.helpers._MAX_CLASH_ATTEMPTS", 1)
+    (root / "a.png").write_bytes(b"x")
+    assert write_screenshot(root, [], "a.png", b"y", overwrite=False) == root / "a-1.png"
+
+
+def test_write_screenshot_overwrite_with_empty_data_truncates_to_zero(tmp_path: Path) -> None:
+    root, _ = _shot_roots(tmp_path)
+    (root / "a.png").write_bytes(b"abcdef")
+    write_screenshot(root, [], "a.png", b"", overwrite=True)
+    assert (root / "a.png").read_bytes() == b""
+
+
+@pytest.mark.parametrize("overwrite", [False, True])
+def test_write_screenshot_leaks_no_file_descriptors(tmp_path: Path, overwrite: bool) -> None:
+    root, _ = _shot_roots(tmp_path)
+    (root / "a.png").write_bytes(b"x")
+    before = len(list(Path("/proc/self/fd").iterdir()))
+    write_screenshot(root, ["sub"], "a.png", b"y", overwrite=overwrite)
+    write_screenshot(root, [], "a.png", b"z", overwrite=overwrite)
+    assert len(list(Path("/proc/self/fd").iterdir())) == before
+
+
+def test_write_screenshot_every_open_is_nofollow_cloexec_and_dirs_are_directories(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root, _ = _shot_roots(tmp_path)
+    (root / "exists.png").write_bytes(b"x")
+    calls: list[tuple[Any, int]] = []
+    real_open = os.open
+
+    def spy(path: Any, flags: int, *args: Any, **kwargs: Any) -> int:
+        calls.append((path, flags))
+        return real_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", spy)
+    write_screenshot(root, ["sub"], "new.png", b"x", overwrite=False)
+    write_screenshot(root, [], "exists.png", b"y", overwrite=True)
+    monkeypatch.undo()
+
+    mine = [(p, f) for p, f in calls if p in (root, "sub", "new.png", "exists.png")]
+    assert len(mine) == 5  # root, sub dir, created file; root, overwritten file
+    for path, flags in mine:
+        assert flags & os.O_NOFOLLOW and flags & os.O_CLOEXEC, path
+        if not flags & os.O_WRONLY:
+            assert flags & os.O_DIRECTORY, path
 
 
 def test_write_screenshot_overwrite_missing_file_creates(tmp_path: Path) -> None:

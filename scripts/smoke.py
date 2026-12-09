@@ -12,6 +12,7 @@ Requires ``uv`` and ``brave-browser`` on PATH and network access to
 from __future__ import annotations
 
 import asyncio
+import base64
 import contextlib
 import ctypes
 import ctypes.util
@@ -19,6 +20,7 @@ import json
 import os
 import shutil
 import signal
+import struct
 import sys
 import tempfile
 import threading
@@ -69,16 +71,40 @@ _EXPECTED_TOOLS = (
 _PAGE = (
     b'<html><body><form><input type="file" name="f"></form>'
     b'<script id="embedded" type="application/json">{"marker":"SOURCE_OK"}</script>'
-    b'<input type="hidden" name="h" value="HIDDEN_SECRET"></body></html>'
+    b'<input type="hidden" name="h" value="HIDDEN_SECRET">'
+    b'<input type="password" name="pw" value="SUPERSECRET"></body></html>'
 )
+
+# 1x1 GIF served for /track.gif (the network-redaction fixture's request).
+_GIF = base64.b64decode("R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7")
 
 _ROUTES = {
     "/a": b"<html><body>PAGE A</body></html>",
     "/b": b"<html><body>PAGE B</body></html>",
+    # Control popup target on the (allowed) http origin: proves window.open + postMessage works here.
+    "/popup-ok": (
+        b"<html><body><script>window.opener && window.opener.postMessage('control', '*');</script></body></html>"
+    ),
     "/click": (
         b'<html><body><button id="target" style="position:absolute;left:300px;top:200px;'
         b'width:120px;height:44px" onclick="window.__clicked = true">Target</button></body></html>'
     ),
+    "/fill": b'<html><body><input id="name" type="text" aria-label="smokename"></body></html>',
+    "/key": b'<html><body><input id="kb" type="text" aria-label="smokekey"></body></html>',
+    "/hover": (
+        b'<html><body><div id="hoverable" role="button" style="width:200px;height:60px" '
+        b'onmouseover="window.__hovered = true">HOVERME</div></body></html>'
+    ),
+    # Playwright's mouse fires mousedown/mousemove/mouseup (not HTML5 dragstart/drop).
+    "/drag": (
+        b'<html><body style="user-select:none">'
+        b'<div id="src" role="button" style="position:absolute;left:50px;top:100px;width:120px;height:60px" '
+        b'onmousedown="window.__down = true">DRAGSRC</div>'
+        b'<div id="dst" role="button" style="position:absolute;left:400px;top:100px;width:120px;height:60px" '
+        b'onmouseup="window.__dropped = window.__down === true">DROPTGT</div></body></html>'
+    ),
+    "/console": b'<html><body>console<script>console.log("SMOKE_CONSOLE");</script></body></html>',
+    "/net": b'<html><body>net<img src="/track.gif?token=SECRETVALUE"></body></html>',
 }
 
 
@@ -95,6 +121,10 @@ class _UploadPage(BaseHTTPRequestHandler):
             self.send_response(200)
             self.send_header("Content-Type", "text/html")
             body = (self.headers.get("Cookie") or "nocookie").encode("utf-8", "replace")
+        elif self.path.startswith("/track.gif"):
+            self.send_response(200)
+            self.send_header("Content-Type", "image/gif")
+            body = _GIF
         else:
             self.send_response(200)
             self.send_header("Content-Type", "text/html")
@@ -163,6 +193,70 @@ def _shot_meta(result: types.CallToolResult) -> dict[str, Any] | None:
     return None
 
 
+_PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
+
+
+def _png_size(data: bytes) -> tuple[int, int]:
+    """(width, height) read from a PNG's IHDR; raises ValueError if ``data`` is not a PNG."""
+    if len(data) < 24 or data[:8] != _PNG_SIGNATURE:
+        raise ValueError("not a PNG")
+    width, height = struct.unpack(">II", data[16:24])
+    return width, height
+
+
+def _jpeg_size(data: bytes) -> tuple[int, int]:
+    """(width, height) read from a JPEG's first SOF marker; raises ValueError if none is found."""
+    if data[:2] != b"\xff\xd8":
+        raise ValueError("not a JPEG")
+    pos = 2
+    while pos + 4 <= len(data):
+        if data[pos] != 0xFF:
+            pos += 1
+            continue
+        marker = data[pos + 1]
+        if marker == 0xFF:  # fill byte
+            pos += 1
+            continue
+        if marker in (0x01, 0xD8) or 0xD0 <= marker <= 0xD7:  # standalone markers, no length
+            pos += 2
+            continue
+        length = struct.unpack(">H", data[pos + 2 : pos + 4])[0]
+        if 0xC0 <= marker <= 0xCF and marker not in (0xC4, 0xC8, 0xCC):
+            if pos + 9 > len(data):
+                break
+            height, width = struct.unpack(">HH", data[pos + 5 : pos + 9])
+            return width, height
+        pos += 2 + length
+    raise ValueError("no SOF marker")
+
+
+def _shot_image_size(result: types.CallToolResult) -> tuple[int, int] | None:
+    """Real (width, height) decoded from the returned screenshot image bytes; None if undecodable."""
+    if not result.content or not isinstance(result.content[0], types.ImageContent):
+        return None
+    block = result.content[0]
+    data = base64.b64decode(block.data)
+    try:
+        return _png_size(data) if block.mime_type == "image/png" else _jpeg_size(data)
+    except ValueError:
+        return None
+
+
+def _shot_matches_meta(result: types.CallToolResult) -> bool:
+    """True if the decoded image dimensions equal the meta's imageWidth/imageHeight."""
+    meta = _shot_meta(result)
+    size = _shot_image_size(result)
+    return meta is not None and size is not None and size == (meta["imageWidth"], meta["imageHeight"])
+
+
+def _file_png_size(path: Path) -> tuple[int, int] | None:
+    """(width, height) of a PNG file; None if missing or not a PNG."""
+    try:
+        return _png_size(path.read_bytes())
+    except (OSError, ValueError):
+        return None
+
+
 def _is_default_headless_shot(meta: dict[str, Any]) -> bool:
     """True for the default headless window: 1600x900 CSS, scale 0.8, a 1280x720 image."""
     return bool(
@@ -179,6 +273,37 @@ async def _eval_json(session: ClientSession, tab_id: str, expression: str) -> An
     if res.is_error:
         return None
     return json.loads(_json(res).get("result", "null"))
+
+
+async def _open_ref(session: ClientSession, url: str, term: str) -> tuple[str, str]:
+    """Open ``url``; (tab id, ref of the first control whose JSON contains ``term``), "" when missing."""
+    tab_id = _tab_id(await session.call_tool("brave_open", {"url": url}))
+    if not tab_id:
+        return "", ""
+    res = await session.call_tool("brave_read", {"tabId": tab_id})
+    if not res.is_error:
+        for control in _json(res).get("controls") or []:
+            if isinstance(control, dict) and term in json.dumps(control):
+                return tab_id, str(control.get("ref", ""))
+    return tab_id, ""
+
+
+async def _recorded(session: ClientSession, tab_id: str, tool: str, needle: str) -> list[Any]:
+    """Entries ``brave_console``/``brave_network`` hold for the tab (debug must be on).
+
+    Reloads once first so the page's own start is captured, then polls until ``needle`` shows up.
+    """
+    await session.call_tool("brave_history", {"tabId": tab_id, "action": "reload"})
+    entries: list[Any] = []
+    for _ in range(READ_ATTEMPTS):
+        res = await session.call_tool(tool, {"tabId": tab_id, "limit": 300})
+        if not res.is_error:
+            got = _json(res).get("entries")
+            entries = got if isinstance(got, list) else []
+            if needle in json.dumps(entries):
+                break
+        await asyncio.sleep(READ_RETRY_SECONDS)
+    return entries
 
 
 _TARGET_CENTER_JS = (
@@ -276,8 +401,8 @@ def _resize_x_windows(display: str, xauthority: str, width: int, height: int) ->
 
 async def _resize_and_shoot(
     session: ClientSession, tab_id: str, xenv: tuple[str, str], width: int, height: int, old_width: int
-) -> dict[str, Any] | None:
-    """Resize the window to ``width`` x ``height``, wait for the page to follow, return a fresh screenshot meta."""
+) -> types.CallToolResult | None:
+    """Resize the window to ``width`` x ``height``, wait for the page to follow, return a fresh screenshot."""
     if not _resize_x_windows(xenv[0], xenv[1], width, height):
         return None
     for _ in range(10):
@@ -285,7 +410,7 @@ async def _resize_and_shoot(
         inner = await _eval_json(session, tab_id, "document.documentElement.clientWidth")
         if isinstance(inner, int) and inner != old_width:
             break
-    return _shot_meta(await session.call_tool("brave_screenshot", {"tabId": tab_id}))
+    return await session.call_tool("brave_screenshot", {"tabId": tab_id})
 
 
 def _meta(session_id: str) -> RequestParamsMeta:
@@ -341,6 +466,13 @@ def _write_view_fixtures(view: Path) -> None:
         'document.getElementById("out").textContent = "SCRIPT_OK"; window.__js = "ok";',
         encoding="utf-8",
     )
+    # Popup fixture: if the virtual origin served it, it would tell its opener (see the popup check).
+    (view / "popup.html").write_text(
+        "<html><body><script>window.opener && window.opener.postMessage('local', '*');</script></body></html>",
+        encoding="utf-8",
+    )
+    # Fetched by an internet-origin page: if the virtual origin served it, it would run and set __probe.
+    (view / "probe.js").write_text('window.__probe = "ran";', encoding="utf-8")
     (view / "secret.env").write_text("SECRET=1", encoding="utf-8")
     (view / "data.json").write_text("{}", encoding="utf-8")
     (view / ".hidden").mkdir(parents=True)
@@ -565,7 +697,7 @@ async def _run_checks(env: dict[str, str], http_url: str, checker: Checker, tmp:
             opened = await session.call_tool("brave_open", {"url": f"https://search.brave.com/search?q=throttle{i}"})
             throttle_tabs.append(_tab_id(opened))
         throttle_elapsed = time.monotonic() - throttle_start
-        throttle_ok = all(tab for tab in throttle_tabs) and throttle_elapsed >= 3.0
+        throttle_ok = all(tab for tab in throttle_tabs) and throttle_elapsed >= 3.8
         checker.check(
             "three rapid Brave opens throttled",
             throttle_ok,
@@ -577,26 +709,55 @@ async def _run_checks(env: dict[str, str], http_url: str, checker: Checker, tmp:
 
         filter_res = await session.call_tool("brave_read", {"tabId": search_tab, "controlFilter": CONTROL_FILTER_TERM})
         filter_ok = False
+        filter_detail = CONTROL_FILTER_TERM
         if not filter_res.is_error:
-            filter_ok = _json(filter_res).get("controlsTotal", 0) >= 1
-        checker.check("brave search controlFilter", filter_ok, CONTROL_FILTER_TERM)
+            filter_data = _json(filter_res)
+            filtered = filter_data.get("controls")
+            filtered_total = filter_data.get("controlsTotal", 0)
+            unfiltered_total = read_data.get("controlsTotal", 0)
+            term = CONTROL_FILTER_TERM.lower()
+            # Every returned control must match the term, and the filter must actually narrow the list.
+            filter_ok = (
+                isinstance(filtered, list)
+                and len(filtered) >= 1
+                and all(
+                    isinstance(c, dict) and term in f"{c.get('label', '')} {c.get('context') or ''}".lower()
+                    for c in filtered
+                )
+                and 1 <= filtered_total < unfiltered_total
+            )
+            filter_detail = f"filtered={filtered_total} unfiltered={unfiltered_total}"
+        checker.check("brave search controlFilter", filter_ok, filter_detail)
 
-        click_ref = ""
-        controls = read_data.get("controls")
-        if isinstance(controls, list) and controls:
-            first = controls[0]
-            if isinstance(first, dict) and isinstance(first.get("ref"), str):
-                click_ref = first["ref"]
-
-        # (e) click a ref
+        # (e) click a ref: read the local /click page's button, click its ref, and check the page's
+        # own onclick marker (needs debug on for brave_eval)
+        rc, out = await _run_cli(env, "debug", "on")
+        checker.check("debug on (click a ref)", rc == 0 and "Debug tools ON" in out, f"rc={rc}")
+        ref_open = await session.call_tool("brave_open", {"url": http_url + "click"})
+        ref_tab = _tab_id(ref_open)
         clicked = False
-        if click_ref:
-            click_res = await session.call_tool("brave_click", {"tabId": search_tab, "ref": click_ref})
-            if not click_res.is_error:
-                clicked = _json(click_res).get("clicked") is True
-        checker.check("click a ref", clicked)
+        click_detail = "no tab"
+        if ref_tab:
+            ref_read = await session.call_tool("brave_read", {"tabId": ref_tab})
+            button_ref = ""
+            if not ref_read.is_error:
+                for control in _json(ref_read).get("controls") or []:
+                    if isinstance(control, dict) and "Target" in str(control.get("label", "")):
+                        button_ref = str(control.get("ref", ""))
+                        break
+            click_detail = "no button ref"
+            if button_ref:
+                before_click = await _eval_json(session, ref_tab, "window.__clicked === true")
+                click_res = await session.call_tool("brave_click", {"tabId": ref_tab, "ref": button_ref})
+                after_click = await _eval_json(session, ref_tab, "window.__clicked === true")
+                clicked = not click_res.is_error and before_click is False and after_click is True
+                click_detail = f"before={before_click} after={after_click}"
+            await session.call_tool("brave_close", {"tabId": ref_tab})
+        checker.check("click a ref", clicked, click_detail)
+        rc, _ = await _run_cli(env, "debug", "off")
+        checker.check("debug off (click a ref)", rc == 0, f"rc={rc}")
 
-        # (f) screenshot width 640
+        # (f) screenshot width 640: decoded JPEG header agrees with the meta and the 640 target
         shot = await session.call_tool("brave_screenshot", {"tabId": search_tab, "width": 640})
         image_ok = False
         meta_ok = False
@@ -604,11 +765,15 @@ async def _run_checks(env: dict[str, str], http_url: str, checker: Checker, tmp:
             image_ok = shot.content[0].mime_type == "image/jpeg"
         meta_detail = ""
         meta = _shot_meta(shot)
+        real_size = _shot_image_size(shot)
         if meta is not None:
-            meta_detail = str(meta)
+            meta_detail = f"{meta} decoded={real_size}"
             meta_ok = (
                 meta.get("imageWidth") == 640
                 and abs(meta["imageHeight"] - round(meta["viewport"]["height"] * meta["scale"])) <= 1
+                and real_size is not None
+                and real_size[0] == 640
+                and _shot_matches_meta(shot)
             )
         checker.check("screenshot width 640", image_ok and meta_ok, meta_detail)
 
@@ -650,14 +815,29 @@ async def _run_checks(env: dict[str, str], http_url: str, checker: Checker, tmp:
                             file_ref = control["ref"]
                             break
 
+        # Beyond the result's "uploaded": 1, the page's file input must really hold hello.txt
+        # (read back through brave_eval, so debug is on only for this check).
         uploaded = False
+        upload_detail = "no file input"
         if file_ref:
             upload_res = await session.call_tool(
                 "brave_upload", {"tabId": local_tab, "ref": file_ref, "files": ["hello.txt"]}
             )
             if not upload_res.is_error:
                 uploaded = _json(upload_res).get("uploaded") == 1
-        checker.check("upload local file", uploaded)
+            rc, out = await _run_cli(env, "debug", "on")
+            checker.check("debug on (upload)", rc == 0 and "Debug tools ON" in out, f"rc={rc}")
+            files_seen = await _eval_json(
+                session,
+                local_tab,
+                "(() => { const f = document.querySelector('input[type=file]').files;"
+                " return {count: f.length, name: f.length ? f[0].name : null}; })()",
+            )
+            uploaded = uploaded and files_seen == {"count": 1, "name": "hello.txt"}
+            upload_detail = f"files={files_seen}"
+            rc, _ = await _run_cli(env, "debug", "off")
+            checker.check("debug off (upload)", rc == 0, f"rc={rc}")
+        checker.check("upload local file", uploaded, upload_detail)
 
         # (j) upload path traversal refused
         traversal_ok = False
@@ -671,22 +851,32 @@ async def _run_checks(env: dict[str, str], http_url: str, checker: Checker, tmp:
 
         # (k) close own tab
         closed = False
+        close_detail = "no tab"
         if local_tab:
             close_res = await session.call_tool("brave_close", {"tabId": local_tab})
             if not close_res.is_error:
                 closed = _json(close_res).get("closed") is True
-        checker.check("close own tab", closed)
+            tabs_after = await session.call_tool("brave_tabs", {})
+            listed_after = json.loads(_text(tabs_after)) if not tabs_after.is_error else None
+            gone = isinstance(listed_after, list) and all(
+                not isinstance(t, dict) or t.get("tabId") != local_tab for t in listed_after
+            )
+            closed = closed and gone
+            close_detail = f"tab {local_tab} still listed" if not gone else ""
+        checker.check("close own tab", closed, close_detail)
 
         # (k2) brave_read source:true returns live DOM, strips hidden value
         src_open = await session.call_tool("brave_open", {"url": http_url})
         src_tab = _tab_id(src_open)
         src_ok = False
+        src_html: Any = None
         if src_tab:
             plain = await session.call_tool("brave_read", {"tabId": src_tab})
             source = await session.call_tool("brave_read", {"tabId": src_tab, "source": True})
             if not plain.is_error and not source.is_error:
                 text = _json(plain).get("text")
                 html = _json(source).get("html")
+                src_html = html
                 src_ok = (
                     isinstance(text, str)
                     and "SOURCE_OK" not in text
@@ -695,6 +885,95 @@ async def _run_checks(env: dict[str, str], http_url: str, checker: Checker, tmp:
                     and "HIDDEN_SECRET" not in html
                 )
         checker.check("brave_read source:true returns live DOM, strips hidden value", src_ok)
+        checker.check(
+            "brave_read source:true strips password value",
+            isinstance(src_html, str) and "SOURCE_OK" in src_html and "SUPERSECRET" not in src_html,
+        )
+
+        # (k2b) fill / key / hover / drag / console / network against live pages (debug on for
+        # brave_eval and the log tools; restored right after)
+        rc, out = await _run_cli(env, "debug", "on")
+        checker.check("debug on (input/pointer/log tools)", rc == 0 and "Debug tools ON" in out, f"rc={rc}")
+
+        fill_tab, fill_ref = await _open_ref(session, http_url + "fill", "smokename")
+        fill_seen: Any = None
+        if fill_ref:
+            fill_res = await session.call_tool("brave_fill", {"tabId": fill_tab, "ref": fill_ref, "text": "SMOKE_FILL"})
+            fill_seen = await _eval_json(session, fill_tab, "document.querySelector('#name').value")
+            fill_seen = fill_seen if not fill_res.is_error else f"error: {_text(fill_res)}"
+        checker.check(
+            "brave_fill sets the input value", fill_seen == "SMOKE_FILL", f"ref={fill_ref!r} seen={fill_seen!r}"
+        )
+
+        key_tab, key_ref = await _open_ref(session, http_url + "key", "smokekey")
+        key_seen: Any = None
+        if key_ref:
+            key_res = await session.call_tool("brave_key", {"tabId": key_tab, "ref": key_ref, "text": "hello"})
+            key_seen = await _eval_json(session, key_tab, "document.querySelector('#kb').value")
+            key_seen = key_seen if not key_res.is_error else f"error: {_text(key_res)}"
+        checker.check(
+            "brave_key types into the focused input", key_seen == "hello", f"ref={key_ref!r} seen={key_seen!r}"
+        )
+
+        hover_tab, hover_ref = await _open_ref(session, http_url + "hover", "HOVERME")
+        hover_before: Any = None
+        hover_after: Any = None
+        if hover_ref:
+            hover_before = await _eval_json(session, hover_tab, "window.__hovered === true")
+            hover_res = await session.call_tool("brave_hover", {"tabId": hover_tab, "ref": hover_ref})
+            hover_after = await _eval_json(session, hover_tab, "window.__hovered === true")
+            hover_after = hover_after if not hover_res.is_error else f"error: {_text(hover_res)}"
+        checker.check(
+            "brave_hover fires the element's mouseover",
+            hover_before is False and hover_after is True,
+            f"ref={hover_ref!r} before={hover_before!r} after={hover_after!r}",
+        )
+
+        drag_tab, drag_src = await _open_ref(session, http_url + "drag", "DRAGSRC")
+        drag_res_text = ""
+        drag_seen: Any = None
+        drag_dst = ""
+        if drag_src:
+            drag_dst_res = await session.call_tool("brave_read", {"tabId": drag_tab})
+            for control in _json(drag_dst_res).get("controls") or [] if not drag_dst_res.is_error else []:
+                if isinstance(control, dict) and "DROPTGT" in json.dumps(control):
+                    drag_dst = str(control.get("ref", ""))
+                    break
+        if drag_src and drag_dst:
+            drag_res = await session.call_tool(
+                "brave_drag", {"tabId": drag_tab, "fromRef": drag_src, "toRef": drag_dst}
+            )
+            drag_res_text = _text(drag_res) if drag_res.is_error else ""
+            drag_seen = await _eval_json(session, drag_tab, "window.__dropped === true")
+        checker.check(
+            "brave_drag presses on the source and releases on the target",
+            drag_seen is True,
+            f"src={drag_src!r} dst={drag_dst!r} dropped={drag_seen!r} {drag_res_text}",
+        )
+
+        console_tab = _tab_id(await session.call_tool("brave_open", {"url": http_url + "console"}))
+        console_entries = await _recorded(session, console_tab, "brave_console", "SMOKE_CONSOLE") if console_tab else []
+        checker.check(
+            "brave_console records the page's console.log",
+            any(isinstance(e, dict) and "SMOKE_CONSOLE" in str(e.get("text")) for e in console_entries),
+            f"entries={console_entries!r}"[:300],
+        )
+
+        net_tab = _tab_id(await session.call_tool("brave_open", {"url": http_url + "net"}))
+        net_entries = await _recorded(session, net_tab, "brave_network", "track.gif") if net_tab else []
+        net_dump = json.dumps(net_entries)
+        checker.check(
+            "brave_network redacts secret URL parameters",
+            any(isinstance(e, dict) and "token=REDACTED" in str(e.get("url")) for e in net_entries)
+            and "SECRETVALUE" not in net_dump,
+            net_dump[:300],
+        )
+
+        for tab in (fill_tab, key_tab, hover_tab, drag_tab, console_tab, net_tab):
+            if tab:
+                await session.call_tool("brave_close", {"tabId": tab})
+        rc, _ = await _run_cli(env, "debug", "off")
+        checker.check("debug off (input/pointer/log tools)", rc == 0, f"rc={rc}")
 
         # (k3) local page viewing through the virtual origin
         view = tmp / "view"
@@ -773,28 +1052,54 @@ async def _run_checks(env: dict[str, str], http_url: str, checker: Checker, tmp:
         probe_ok = False
         probe_value: Any = ""
         if not probe_open.is_error:
+            # The page pulls a script from the virtual origin; had it been served it would set
+            # window.__probe = "ran". Wait until the load settled, then assert it never ran.
+            probe_expr = "({done: window.__done || null, ran: window.__probe === 'ran'})"
             for _ in range(READ_ATTEMPTS):
                 probe_res = await session.call_tool(
-                    "brave_eval", {"tabId": _tab_id(probe_open), "expression": "window.__probe"}
+                    "brave_eval", {"tabId": _tab_id(probe_open), "expression": probe_expr}
                 )
                 probe_value = json.loads(_json(probe_res).get("result", "null")) if not probe_res.is_error else None
-                if probe_value in ("error", "loaded"):
+                if isinstance(probe_value, dict) and probe_value.get("done") in ("error", "loaded"):
                     break
                 await asyncio.sleep(READ_RETRY_SECONDS)
-            probe_ok = probe_value == "error"
+            probe_ok = (
+                isinstance(probe_value, dict) and probe_value.get("done") == "error" and probe_value["ran"] is False
+            )
         checker.check("internet-origin page cannot load the virtual origin", probe_ok, f"probe={probe_value!r}")
 
-        popup_url = virtual_url(str(view / "page1.html"))
+        # The popup is cross-origin, so its DOM is unreadable. Observable instead: the opener
+        # receives a postMessage from any popup page that actually loaded and ran. A control
+        # popup to the allowed http origin first proves that channel works (so "no message" is
+        # not just "popup never created"); then the popup to the virtual origin must be created
+        # (non-null reference), must never message back, and must never appear as an agent tab.
+        popup_url = virtual_url(str(view / "popup.html"))
         popup_detail = "no probe tab"
         popup_ok = False
         probe_tab = _tab_id(probe_open)
         if probe_tab:
+            listen_expr = "(window.__msgs = [], window.addEventListener('message', e => window.__msgs.push(e.data)), 1)"
+            await session.call_tool("brave_eval", {"tabId": probe_tab, "expression": listen_expr})
+            control_expr = (
+                f"(() => {{ window.__control = window.open({json.dumps(http_url + 'popup-ok')}); "
+                "return window.__control === null ? 'null' : 'nonnull'; })()"
+            )
+            await session.call_tool("brave_eval", {"tabId": probe_tab, "expression": control_expr})
+            control_seen = False
+            for _ in range(READ_ATTEMPTS):
+                msgs = await _eval_json(session, probe_tab, "window.__msgs")
+                if isinstance(msgs, list) and "control" in msgs:
+                    control_seen = True
+                    break
+                await asyncio.sleep(READ_RETRY_SECONDS)
             popup_expr = (
                 f"(() => {{ window.__popup = window.open({json.dumps(popup_url)}); "
                 "return window.__popup === null ? 'null' : 'nonnull'; })()"
             )
             opened = await session.call_tool("brave_eval", {"tabId": probe_tab, "expression": popup_expr})
-            if opened.is_error or json.loads(_json(opened).get("result", "null")) != "nonnull":
+            if not control_seen:
+                popup_detail = "control popup never messaged its opener; popup channel unusable"
+            elif opened.is_error or json.loads(_json(opened).get("result", "null")) != "nonnull":
                 popup_detail = f"window.open failed: {_text(opened)}"
             else:
                 leaked = False
@@ -808,13 +1113,16 @@ async def _run_checks(env: dict[str, str], http_url: str, checker: Checker, tmp:
                     if leaked:
                         break
                     await asyncio.sleep(READ_RETRY_SECONDS)
-                popup_ok = not leaked
-                popup_detail = f"popup_url_visible={leaked}"
+                msgs = await _eval_json(session, probe_tab, "window.__msgs")
+                local_ran = not isinstance(msgs, list) or "local" in msgs
+                popup_ok = not leaked and not local_ran
+                popup_detail = f"popup_url_visible={leaked} messages={msgs!r}"
             await session.call_tool(
                 "brave_eval",
                 {
                     "tabId": probe_tab,
-                    "expression": "(() => { if (window.__popup) { window.__popup.close(); } return 'closed'; })()",
+                    "expression": "(() => { for (const w of [window.__popup, window.__control]) "
+                    "{ if (w) { w.close(); } } return 'closed'; })()",
                 },
             )
         checker.check("window.open popup gets no local content", popup_ok, popup_detail)
@@ -864,8 +1172,12 @@ async def _run_checks(env: dict[str, str], http_url: str, checker: Checker, tmp:
         action_meta = _shot_meta(shot_action)
         checker.check(
             "screenshot-on-action returns 1280-wide image",
-            action_image_ok and action_meta is not None and _is_default_headless_shot(action_meta),
-            str(action_meta),
+            action_image_ok
+            and action_meta is not None
+            and _is_default_headless_shot(action_meta)
+            and _shot_image_size(shot_action) == (1280, 720)
+            and _shot_matches_meta(shot_action),
+            f"{action_meta} decoded={_shot_image_size(shot_action)}",
         )
 
         # (o) screenshot-coordinate click round-trip (scale read from the screenshot meta)
@@ -883,11 +1195,16 @@ async def _run_checks(env: dict[str, str], http_url: str, checker: Checker, tmp:
         # (p) brave_save_screenshot writes into the screenshot dir and refuses ../
         save_res = await session.call_tool("brave_save_screenshot", {"tabId": click_tab, "path": "sub/foo.png"})
         save_ok = False
+        save_detail = ""
         if not save_res.is_error:
-            saved = _json(save_res).get("saved")
+            save_data = _json(save_res)
+            saved = save_data.get("saved")
             if isinstance(saved, str) and saved:
-                save_ok = (tmp / "screenshots" / "sub" / "foo.png").is_file()
-        checker.check("brave_save_screenshot writes into screenshot dir", save_ok)
+                # The file must be a real PNG whose header size equals the reported width/height.
+                file_size = _file_png_size(tmp / "screenshots" / "sub" / "foo.png")
+                save_ok = file_size is not None and file_size == (save_data.get("width"), save_data.get("height"))
+                save_detail = f"file={file_size} reported={save_data.get('width')}x{save_data.get('height')}"
+        checker.check("brave_save_screenshot writes into screenshot dir", save_ok, save_detail)
 
         save_refuse = await session.call_tool("brave_save_screenshot", {"tabId": click_tab, "path": "../outside.png"})
         refuse_ok = save_refuse.is_error is True and "Screenshot not saved" in _text(save_refuse)
@@ -897,10 +1214,11 @@ async def _run_checks(env: dict[str, str], http_url: str, checker: Checker, tmp:
         audit_root = tmp / "home" / ".local" / "share" / "py-brave-mcp" / "screenshots" / "_audit"
         pngs = list(audit_root.rglob("*.png")) if audit_root.is_dir() else []
         indexes = list(audit_root.rglob("index.txt")) if audit_root.is_dir() else []
+        index_text = "".join(p.read_text(encoding="utf-8", errors="replace") for p in indexes)
         checker.check(
             "audit trail writes when enabled",
-            bool(pngs) and bool(indexes),
-            f"pngs={len(pngs)} indexes={len(indexes)}",
+            bool(pngs) and bool(indexes) and "http://127.0.0.1:" in index_text and "token=" not in index_text,
+            f"pngs={len(pngs)} indexes={len(indexes)} index={index_text[:200]!r}",
         )
 
         # --- Fluid viewport: screenshot sizing, coordinates and window resizes ---
@@ -913,20 +1231,24 @@ async def _run_checks(env: dict[str, str], http_url: str, checker: Checker, tmp:
         vp_tab = _tab_id(await session.call_tool("brave_open", {"url": http_url + "click"}))
 
         # (a) default headless screenshot is exactly 1280x720 at scale 0.8 of a 1600x900 viewport
-        default_meta = _shot_meta(await session.call_tool("brave_screenshot", {"tabId": vp_tab}))
+        default_shot = await session.call_tool("brave_screenshot", {"tabId": vp_tab})
+        default_meta = _shot_meta(default_shot)
         checker.check(
             "headless default screenshot is 1280x720 (scale 0.8, viewport 1600x900)",
-            default_meta is not None and _is_default_headless_shot(default_meta),
-            str(default_meta),
+            default_meta is not None
+            and _is_default_headless_shot(default_meta)
+            and _shot_image_size(default_shot) == (1280, 720),
+            f"{default_meta} decoded={_shot_image_size(default_shot)}",
         )
 
         # (e) saved file is native size (dpr 1) while the window is still the default size
         native_res = await session.call_tool("brave_save_screenshot", {"tabId": vp_tab, "path": "native.png"})
         native_data = _json(native_res) if not native_res.is_error else {}
+        native_file = _file_png_size(tmp / "screenshots" / "native.png")
         checker.check(
             "saved screenshot is native 1600x900",
-            native_data.get("width") == 1600 and native_data.get("height") == 900,
-            str(native_data) if native_data else _text(native_res),
+            native_data.get("width") == 1600 and native_data.get("height") == 900 and native_file == (1600, 900),
+            f"{native_data} file={native_file}" if native_data else _text(native_res),
         )
 
         # (c0) the round trip at the default size, scale from the meta
@@ -940,9 +1262,10 @@ async def _run_checks(env: dict[str, str], http_url: str, checker: Checker, tmp:
             # the budget when above, and never an upscale at dpr 1. The assertions use the
             # viewport measured by the screenshot, not the resize target.
             for target_w, target_h in ((1900, 1050), (1700, 1000), (1200, 800)):
-                meta_r = await _resize_and_shoot(session, vp_tab, xenv, target_w, target_h, old_width)
+                shot_r = await _resize_and_shoot(session, vp_tab, xenv, target_w, target_h, old_width)
+                meta_r = _shot_meta(shot_r) if shot_r is not None else None
                 label = f"resized window ~{target_w}x{target_h}"
-                if meta_r is None:
+                if shot_r is None or meta_r is None:
                     checker.check(f"{label}: screenshot sized to budget/floor, aspect preserved", False, "no meta")
                     continue
                 css_w, css_h = meta_r["viewport"]["width"], meta_r["viewport"]["height"]
@@ -956,8 +1279,13 @@ async def _run_checks(env: dict[str, str], http_url: str, checker: Checker, tmp:
                     and meta_r["imageWidth"] == round(css_w * scale)
                     and meta_r["imageHeight"] == round(css_h * scale)
                     and abs(meta_r["imageWidth"] / css_w - meta_r["imageHeight"] / css_h) < 0.01
+                    and _shot_matches_meta(shot_r)
                 )
-                checker.check(f"{label}: screenshot sized to budget/floor, aspect preserved", ok, str(meta_r))
+                checker.check(
+                    f"{label}: screenshot sized to budget/floor, aspect preserved",
+                    ok,
+                    f"{meta_r} decoded={_shot_image_size(shot_r)}",
+                )
                 old_width = css_w
 
                 if (target_w, target_h) == (1900, 1050):
@@ -986,7 +1314,20 @@ async def _run_checks(env: dict[str, str], http_url: str, checker: Checker, tmp:
                     _text(stale),
                 )
                 resync = await session.call_tool("brave_screenshot", {"tabId": vp_tab})
-                checker.check("fresh screenshot after resize re-syncs", not resync.is_error)
+                resync_meta = _shot_meta(resync)
+                # The fresh screenshot must reflect the new window (a different viewport width than
+                # before the resize) and a coordinate click must work again.
+                resync_ok = (
+                    not resync.is_error
+                    and resync_meta is not None
+                    and resync_meta["viewport"]["width"] != before["viewport"]["width"]
+                    and await _click_roundtrip(session, vp_tab)
+                )
+                checker.check(
+                    "fresh screenshot after resize re-syncs",
+                    resync_ok,
+                    f"before={before['viewport']} after={resync_meta and resync_meta['viewport']}",
+                )
 
         rc, _ = await _run_cli(env, "debug", "off")
         checker.check("debug off (viewport)", rc == 0, f"rc={rc}")
@@ -1050,6 +1391,7 @@ async def _run_part_b(env: dict[str, str], http_url: str, checker: Checker) -> N
             raise RuntimeError("client 1 did not report a daemon pid")
         gone = await _wait_daemon_gone(daemon_a, 45.0)
         checker.check("daemon self-exits within 45s", gone)
+        original_a = daemon_a
         if gone:
             daemon_a = None
         await _check_leftovers(desc_a, checker)
@@ -1061,8 +1403,8 @@ async def _run_part_b(env: dict[str, str], http_url: str, checker: Checker) -> N
             daemon_b = int(status3["daemonPid"])
             checker.check(
                 "restart gets a new daemon",
-                daemon_b != daemon_a,
-                f"daemon_a={daemon_a} daemon_b={daemon_b}",
+                daemon_b != original_a,
+                f"daemon_a={original_a} daemon_b={daemon_b}",
             )
             desc_b = _descendant_pids(daemon_b)
 
@@ -1151,9 +1493,9 @@ async def main() -> None:
         env = _build_env(tmp)
         _write_view_fixtures(tmp / "view")
         _ROUTES["/probe"] = (
-            '<html><body><img id="probe" src="'
-            + virtual_url(str(tmp / "view" / "page1.html"))
-            + '" onload="window.__probe=\'loaded\'" onerror="window.__probe=\'error\'"></body></html>'
+            '<html><body><script src="'
+            + virtual_url(str(tmp / "view" / "probe.js"))
+            + '" onload="window.__done=\'loaded\'" onerror="window.__done=\'error\'"></script></body></html>'
         ).encode()
         server, http_url = _start_http_server()
 

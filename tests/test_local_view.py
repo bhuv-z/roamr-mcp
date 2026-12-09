@@ -32,7 +32,7 @@ def _denied(path: str | Path, roots: list[Path]) -> None:
 
 def test_view_roots_temp_first_and_cwd(tmp_path: Path) -> None:
     roots = view_roots(str(tmp_path), [])
-    assert roots == [TEMP_ROOT, tmp_path.resolve()] or roots[0] == TEMP_ROOT
+    assert roots == [TEMP_ROOT, tmp_path.resolve()]
     assert roots[0] == TEMP_ROOT
     assert tmp_path.resolve() in roots
 
@@ -49,7 +49,7 @@ def test_view_roots_view_dirs_and_dedupe(tmp_path: Path) -> None:
     a = tmp_path / "a"
     a.mkdir()
     roots = view_roots(str(a), ["", "rel/dir", str(a), str(TEMP_ROOT)])
-    assert roots == [TEMP_ROOT, a.resolve()] if a.resolve() != TEMP_ROOT else [TEMP_ROOT]
+    assert roots == [TEMP_ROOT, a.resolve()]
     b = tmp_path / "b"
     b.mkdir()
     assert view_roots(str(a), [str(b)])[-1] == b.resolve()

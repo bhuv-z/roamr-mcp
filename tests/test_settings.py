@@ -38,6 +38,12 @@ def test_normalize_site_accepts_urls_and_domains() -> None:
     assert normalize_site("mail.google.com/") == "mail.google.com"
 
 
+def test_normalize_site_unparsable_url_is_not_a_domain() -> None:
+    # urlparse raises ValueError for the bad IPv6 host; that must surface as "not a domain".
+    with pytest.raises(ValueError, match="not a domain"):
+        normalize_site("http://[bad")
+
+
 def test_normalize_site_rejects_non_domains() -> None:
     with pytest.raises(ValueError, match="not a domain"):
         normalize_site("javascript:alert(1)")
@@ -105,8 +111,9 @@ def test_is_forbidden_covers_blocked_and_devtools() -> None:
     assert is_forbidden("https://bank.de/", ["bank.de"], 9222)
     assert is_forbidden("http://127.0.0.1:9222/json", [], 9222)
     assert not is_forbidden("https://example.org/", ["bank.de"], 9222)
-    # No control page any more: the old control port is just an ordinary port.
-    assert not is_forbidden("http://127.0.0.1:47821/", [], None)
+    # No control page any more: the old control port (47821) is just an ordinary
+    # local debugging port — forbidden when it is configured as the devtools port.
+    assert is_forbidden("http://127.0.0.1:47821/", [], 47821)
 
 
 # --- Test 4: invalid settings fail closed ------------------------------------
@@ -162,8 +169,6 @@ def test_debug_roundtrip(tmp_path: Path) -> None:
 
     saved = update_settings(turn_on, path)
     assert saved == Settings(blocked=[], debug=True)
-    _write(path, {"debug": True})
-    assert load_settings(path).debug is True
 
 
 # --- Test 5: concurrent updates are not lost ---------------------------------
@@ -203,12 +208,31 @@ def test_update_creates_parent_directory_private(tmp_path: Path) -> None:
     assert stat.S_IMODE(path.parent.stat().st_mode) == 0o700
 
 
-def test_written_file_is_indented_json_with_trailing_newline(tmp_path: Path) -> None:
+def test_update_creates_nested_parent_directories(tmp_path: Path) -> None:
+    path = tmp_path / "a" / "b" / "settings.json"
+    update_settings(lambda settings: settings.blocked.append("bank.de"), path)
+    assert load_settings(path).blocked == ["bank.de"]
+    assert stat.S_IMODE(path.parent.stat().st_mode) == 0o700
+
+
+def test_written_file_format_is_indented_json_with_newline(tmp_path: Path) -> None:
     path = tmp_path / "settings.json"
     update_settings(lambda settings: settings.blocked.append("bank.de"), path)
-    text = path.read_text(encoding="utf-8")
-    assert text.endswith("}\n")
-    assert '\n  "blocked": [' in text
+    assert path.read_text(encoding="utf-8") == '{\n  "blocked": [\n    "bank.de"\n  ],\n  "debug": false\n}\n'
+
+
+def test_failed_write_reraises_original_error_and_leaves_no_temp(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def boom(*args: object, **kwargs: object) -> int:
+        raise PermissionError("denied")
+
+    monkeypatch.setattr("py_brave_mcp.settings.os.open", boom)
+    # The temp file was never created: cleanup must tolerate that and not mask the real error.
+    with pytest.raises(PermissionError, match="denied"):
+        update_settings(lambda settings: None, tmp_path / "settings.json")
+    monkeypatch.undo()
+    assert not list(tmp_path.glob("*.tmp"))
 
 
 def test_update_renormalises_blocked(tmp_path: Path) -> None:
@@ -240,3 +264,27 @@ def test_settings_path_default(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) 
     monkeypatch.delenv("BRAVE_MCP_SETTINGS", raising=False)
     monkeypatch.setenv("HOME", str(tmp_path))
     assert settings_path() == tmp_path / ".config" / "py-brave-mcp" / "settings.json"
+
+
+def test_agent_visible_malformed_url_fails_closed() -> None:
+    # urlparse raises ValueError on an invalid IPv6 host; must be hidden, not visible.
+    assert not agent_visible("http://[::1", ["bank.de"], 9222)
+
+
+def test_is_local_port_malformed_url_fails_closed() -> None:
+    assert not is_local_port("http://[::1", 9222)
+
+
+def test_filesystem_url_belongs_to_inner_origin() -> None:
+    assert is_blocked("filesystem:https://bank.de/1234", ["bank.de"])
+    assert not is_blocked("filesystem:https://example.org/x", ["bank.de"])
+
+
+@pytest.mark.parametrize("scheme", ["blob", "filesystem"])
+def test_blob_and_filesystem_inner_origin_without_scheme_prefix(scheme: str) -> None:
+    # Inner part starts right after "scheme:" - a "//host" inner must keep both slashes.
+    assert is_blocked(f"{scheme}://bank.de/x", ["bank.de"])
+
+
+def test_blob_without_inner_is_not_blocked() -> None:
+    assert not is_blocked("blob:", ["bank.de"])
