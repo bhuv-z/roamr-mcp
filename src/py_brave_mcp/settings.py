@@ -1,0 +1,191 @@
+"""User settings that the CLI changes at runtime; re-read on every access.
+
+Agents deliberately have no tool for this. There is no control page, agent mode
+or profile: settings have exactly two keys, ``blocked`` and ``debug``. Unknown
+keys are an error (fail closed) instead of being ignored.
+"""
+
+import fcntl
+import json
+import os
+import re
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from pathlib import Path
+from urllib.parse import urlparse
+from uuid import uuid4
+
+_KNOWN_KEYS = ("blocked", "debug")
+_LOCAL_HOSTS = ("127.0.0.1", "localhost", "::1")
+
+
+class SettingsError(ValueError):
+    """Raised for any invalid settings file or invalid change; message starts with the path."""
+
+
+@dataclass
+class Settings:
+    blocked: list[str] = field(default_factory=list)
+    debug: bool = False
+
+
+def settings_path() -> Path:
+    env = os.getenv("BRAVE_MCP_SETTINGS")
+    if env:
+        return Path(env)
+    return Path.home() / ".config" / "py-brave-mcp" / "settings.json"
+
+
+def load_settings(path: Path | None = None) -> Settings:
+    target = settings_path() if path is None else path
+    try:
+        raw = target.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return Settings()
+    except OSError as error:
+        raise SettingsError(f"Settings file {target} is not readable: {error}") from error
+    try:
+        data = json.loads(raw)
+    except ValueError as error:
+        raise SettingsError(f"Settings file {target} is not valid JSON: {error}") from error
+    # Broken entries abort instead of silently falling back to "everything allowed".
+    if not isinstance(data, dict):
+        raise SettingsError(f"Settings file {target} must contain a JSON object.")
+    unknown = [key for key in data if key not in _KNOWN_KEYS]
+    if unknown:
+        quoted = ", ".join(f'"{key}"' for key in unknown)
+        raise SettingsError(f"Settings file {target}: unknown setting(s): {quoted}.")
+    return Settings(
+        blocked=_normalize_blocked(data.get("blocked", []), target),
+        debug=_validate_debug(data.get("debug", False), target),
+    )
+
+
+def update_settings(change: Callable[[Settings], None], path: Path | None = None) -> Settings:
+    """Load, apply ``change`` in place, re-validate and write atomically.
+
+    Safe across processes (CLI and daemon): an exclusive flock on a sibling lock
+    file serialises read-modify-write, then a unique temp file (0600, O_EXCL) is
+    moved over the target with os.replace.
+    """
+    target = settings_path() if path is None else path
+    target.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+    lock_file = target.with_name(f"{target.name}.lock")
+    with lock_file.open("a") as handle:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+        settings = load_settings(target)
+        change(settings)
+        saved = Settings(
+            blocked=_normalize_blocked(settings.blocked, target),
+            debug=_validate_debug(settings.debug, target),
+        )
+        _write_atomic(saved, target)
+    return saved
+
+
+def normalize_site(value: str) -> str:
+    """Accept an address or domain; return the domain, lower-case and without www."""
+    site = value.strip().lower()
+    if "://" in site:
+        try:
+            site = urlparse(site).hostname or ""
+        except ValueError:
+            site = ""
+    site = re.split(r"[/?#:]", site)[0].removeprefix("www.").rstrip(".")
+    if not re.fullmatch(r"[a-z0-9-]+(\.[a-z0-9-]+)+", site):
+        raise ValueError(f'"{value}" is not a domain like example.com.')
+    return site
+
+
+def _host_of(url: str) -> str | None:
+    """Hostname without trailing dots ("bank.de." = "bank.de"); blob:/filesystem: count as their origin."""
+    try:
+        parsed = urlparse(url)
+    except ValueError:
+        return None
+    scheme = parsed.scheme.lower()
+    if scheme in ("blob", "filesystem"):
+        inner = url[len(scheme) + 1 :]
+        return _host_of(inner) if inner else None
+    host = parsed.hostname
+    if not host:
+        return None
+    return host.rstrip(".") or None
+
+
+def is_blocked(url: str, blocked: list[str]) -> bool:
+    """A domain blocks all its subdomains too: google.com blocks mail.google.com."""
+    host = _host_of(url)
+    if not host:
+        return False
+    return any(host == site or host.endswith(f".{site}") for site in blocked)
+
+
+def is_local_port(url: str, port: int) -> bool:
+    """Local address on the given port (e.g. the debugging interface)."""
+    try:
+        if urlparse(url).port != port:
+            return False
+    except ValueError:
+        return False
+    return _host_of(url) in _LOCAL_HOSTS
+
+
+def agent_visible(url: str, blocked: list[str], devtools_port: int | None) -> bool:
+    """Only http(s) pages that are neither blocked nor the debugging interface are visible to agents.
+
+    Everything else (about:, blob:, data:, brave://, extensions) stays hidden
+    because the blocklist cannot capture it.
+    """
+    try:
+        scheme = urlparse(url).scheme.lower()
+    except ValueError:
+        return False
+    if scheme not in ("http", "https"):
+        return False
+    if is_blocked(url, blocked):
+        return False
+    return not (devtools_port is not None and is_local_port(url, devtools_port))
+
+
+def is_forbidden(url: str, blocked: list[str], devtools_port: int | None) -> bool:
+    """Blocked in the narrower sense: blocked domain or debugging interface."""
+    if is_blocked(url, blocked):
+        return True
+    return devtools_port is not None and is_local_port(url, devtools_port)
+
+
+def _normalize_blocked(entries: object, path: Path) -> list[str]:
+    if not isinstance(entries, list):
+        raise SettingsError(f'Settings file {path}: "blocked" must be a list of domains.')
+    sites: list[str] = []
+    for entry in entries:
+        if not isinstance(entry, str):
+            raise SettingsError(f'Settings file {path}: "blocked" must contain only domain strings.')
+        try:
+            site = normalize_site(entry)
+        except ValueError as error:
+            raise SettingsError(f"Settings file {path}: {error}") from error
+        if site not in sites:
+            sites.append(site)
+    return sites
+
+
+def _validate_debug(value: object, path: Path) -> bool:
+    if not isinstance(value, bool):
+        raise SettingsError(f'Settings file {path}: "debug" must be true or false.')
+    return value
+
+
+def _write_atomic(settings: Settings, target: Path) -> None:
+    temp = target.with_name(f"{target.name}.{os.getpid()}.{uuid4().hex}.tmp")
+    try:
+        fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            os.fchmod(handle.fileno(), 0o600)
+            handle.write(json.dumps({"blocked": settings.blocked, "debug": settings.debug}, indent=2))
+            handle.write("\n")
+        temp.replace(target)
+    except OSError:
+        temp.unlink(missing_ok=True)
+        raise

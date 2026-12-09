@@ -1,0 +1,29 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+build/
+dist/
+*.egg-info/
+
+# Tooling caches
+.mypy_cache/
+.pytest_cache/
+.ruff_cache/
+.coverage
+coverage.xml
+htmlcov/
+mutants/
+
+# Reports and local artefacts
+reports/
+*.sbom.json
+.env
+.env.*
+
+# Local OpenCode config (machine-specific model/provider settings)
+.opencode/opencode.jsonc
+.opencode/plan/
+
+# Exported agent session traces (local analysis only)
+session-traces/
