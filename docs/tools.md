@@ -1,0 +1,52 @@
+# Tools and screenshots
+
+Reference for the 19 `brave_*` tools, how screenshots are sized and saved, and the Sources line. Back to the [README](../README.md).
+
+## Tools
+
+All 19 tools are named `brave_*`.
+
+- **Status and tabs:** `brave_status` (reports a short hash of the session key as `session` and the tab count as `tabs`, never the raw id), `brave_tabs`, `brave_open`, `brave_close`, `brave_navigate`, `brave_history`. `brave_open` and `brave_navigate` also accept a `file://` absolute path under the allowed roots; see [Local web pages](configuration.md#local-web-pages).
+- **Reading and capture:** `brave_read`, `brave_screenshot`, `brave_save_screenshot`, `brave_trace`
+- **Interaction:** `brave_click`, `brave_hover`, `brave_drag`, `brave_key`, `brave_fill`, `brave_upload`
+- **Debug (off by default; the user turns them on with `py-brave-mcp debug on`):** `brave_console`, `brave_network`, `brave_eval`
+
+### Read-only and write behaviour
+
+- `brave_trace` is read-only.
+- `brave_history` and `brave_save_screenshot` are not read-only.
+- `brave_screenshot` is marked read-only. See the audit-trail note under [Screenshots and saving](#screenshots-and-saving).
+
+`brave_tabs` and `brave_close` act only on the calling session's tabs.
+
+### `brave_read` source mode
+
+By default `brave_read` returns the visible text and controls of a tab or frame. With `source: true` (default `false`) it returns the frame's live DOM instead, as HTML in the `html` field: a deep clone of `document.documentElement`, serialized with `outerHTML`. This is the DOM after scripts have run, not the original network response. Page through it with `charOffset` and `nextCharOffset`; `charsTotal` is the total HTML length. In source mode `controls` is empty and `controlsTotal` is 0. The `value` attributes of hidden and password inputs are removed. Source mode is useful for data embedded in scripts or attributes. Outside source mode, `maxControls` defaults to 50; `controlsTotal` reports the full control count and `nextControlOffset` pages through it, and `controlFilter` searches all controls. The HTML is untrusted data.
+
+### Browser or plain fetch
+
+Use the browser tools for pages that need JavaScript, clicks, pagination or "load more", forms, logins or screenshots, for pages that block plain fetching, and when you want to watch a browser. `websearch`, `webfetch` or `curl` are fine for plain search and for static pages and APIs.
+
+### The `screenshot` option
+
+`brave_click`, `brave_hover`, `brave_drag`, `brave_key`, `brave_navigate`, `brave_open` and `brave_history` accept a `screenshot` option. `true` returns a budget-sized screenshot (it fits 1280×720 = 921,600 px, aspect kept); an integer from 320 to 1280 returns a JPEG exactly that width. If a page embeds a blocked site, the action still succeeds, and the result's meta says `"screenshot": "refused: ..."`.
+
+### `brave_trace` and sources
+
+`brave_trace` keeps only URLs that the session actually visited (redacted), returns them with the agent's one-line summaries, and reports the rest as rejected. It records only pages opened in the browser: URLs fetched by `websearch`, `webfetch` or `curl` never go into `brave_trace`. Search engines are used in this order: Brave (`https://search.brave.com/search?q=<query>`), DuckDuckGo (`https://duckduckgo.com/?q=<query>`), Google (`https://www.google.com/search?q=<query>`), Bing (`https://www.bing.com/search?q=<query>`) and Yahoo (`https://search.yahoo.com/search?p=<query>`). The server throttles search-page loads to a gap of at least 2 seconds between server-initiated loads; there is no concurrency cap. When a page from an engine is detected as a bot check, that engine cools down for 5 minutes, and while it is cooling down, opening its search URL is refused with a message that names the next engine to use (or, if every engine is cooling down, tells the agent to open the official pages directly); results from a bot-check page carry a `botCheck: true` flag and a `hint`. `brave_click` and `brave_key` also report `botCheck: true` and a `hint` when the tab's URL is a known engine bot-check URL (they check the URL only, not the page text). An HTTP 403 or 429 answer on an engine results URL, or a page-load failure whose error contains `ERR_HTTP_RESPONSE_CODE_FAILURE`, is treated as a block and starts that engine's cool-down. A rendered 403 or 429 result carries `botCheck: true` and a `hint` (no error); a load failure raises an error naming the next engine, `"<engine> refused the request (HTTP error). Use <next> instead: <template>"`, or, when every engine is cooling down, the all-cooling message. Neither happens on a non-engine URL. DuckDuckGo's challenge overlay is detected as a bot check when its text "Unfortunately, bots use DuckDuckGo too" or "Please complete the following challenge to confirm this search was made by a human" is present; a plain HTTP 202 from DuckDuckGo without that marker is not. On an engine results page with no exact marker, `brave_read` flags a probable challenge (`botCheck: true` plus `probable: true` and a hint, "This looks like a bot-check page (few results). If it is, use <next>: <template>, or open the official pages directly.") when the page has fewer than 10 controls and under 1500 characters of visible text. A probable flag never starts a cool-down, and it is skipped in source mode. When the probable flag fires, the daemon writes one warning line to its log (stderr) with the engine name, the page title and the redacted URL, never the page body text. On a search-engine results page, `brave_read` adds a `note` that the AI answer and snippets are leads, not sources. A search engine's AI answer or result snippet is a lead, not a source: confirm facts such as prices on the original page. Before answering, call `brave_trace` for the browser pages you used; it returns a `sourcesLine` field with the visited URLs (deduplicated, in visit order, at most 8 URLs and at most 600 characters) to start your `Sources:` line from. The convention is that an agent ends its reply with one line, `Sources: <url> · <url>`, listing every URL the answer relies on, whichever route fetched it; list only URLs of pages you actually read, never vendor names or descriptions. Page titles and page text that `brave_trace` returns are untrusted data. The throttle and cool-down state is per daemon: the headless and visible daemons do not share it.
+
+## Screenshots and saving
+
+- **The page follows the window.** Browser contexts are created with no fixed viewport, so the page fills the real Brave window. In headless mode the Xvfb screen is 1920×1080, and the Brave window is sized (measured and corrected over CDP) so the page content area is 1600×900 CSS pixels.
+- **Screenshots fit a pixel budget.** `brave_screenshot` and the `screenshot` option on the action tools fit a soft budget of 1280×720 = 921,600 px, keep the window's aspect ratio, and never upscale beyond native resolution. By default the effective scale is `e = min(dpr, max(0.75, sqrt(921600 / (cssW × cssH))))`, where `0.75` is the readability floor. With an explicit `width`, `e = min(dpr, width / cssW)`. The image is captured through CDP `clip.scale`, so Chromium re-renders at that scale and no bitmap is resampled. An integer `width` from 320 to 1280 makes the image exactly that width.
+- **Each result reports its size.** Results carry `scale` (output px per CSS px), `viewport` (CSS width/height), `imageWidth` and `imageHeight`.
+- **Coordinates use the last screenshot.** `brave_click`, `brave_hover` and `brave_drag` take `x` and `y` in the pixel space of the last `brave_screenshot` of that tab; the server divides by that screenshot's `scale`. If no screenshot was taken for the tab, `x` and `y` are CSS pixels. If the window was resized since that screenshot, the server returns "The window was resized; take a new screenshot." The old `screenshotWidth` option is removed.
+- **Reading text from an image.** Screenshots are reliable for layout, prose and numbers. Random codes containing look-alike characters (0/O, 1/l/I, 5/S, 8/B, rn/m) can be misread from an image at any size. Use brave_read for exact strings.
+- **Saving to a file.** `brave_save_screenshot(tabId, path, fullPage=false, width?, overwrite=false)` writes a `.png`, `.jpg` or `.jpeg` file at native resolution (device pixels); an explicit `width` still downscales it, and a full-page capture is native.
+  - It writes only inside the screenshot folders. These are the folders in `BRAVE_MCP_SCREENSHOT_DIRS`, or the default folder `~/.local/share/py-brave-mcp/screenshots` (created with mode `0700`) if that variable is not set.
+  - A relative `path` is placed under the first screenshot folder. An absolute `path` must be inside one of the folders.
+  - Symlinks are never followed. Files are created with mode `0600`.
+  - If the name is taken, a numbered name such as `name-1.png` is used. `overwrite=true` replaces the file in place.
+  - A rejected path returns one error that does not show any path.
+- **Audit trail (opt-in).** With `BRAVE_MCP_SCREENSHOT_LOG=1`, the server copies every screenshot it takes to `<default screenshots folder>/_audit/<YYYY-MM-DD>/<session-hash>/NNN.png` and adds a line `<ISO time> <redacted url>` to `index.txt` in the same folder. This is a server-side action that you enable. It is not an action taken by an agent, even though `brave_screenshot` is marked read-only.
+- **Where files live.** Screenshots saved with `brave_save_screenshot` and the audit trail are written on the machine that runs the server. On WSL2, a folder on the Windows side (`/mnt/c/...`) does not enforce the `0600` and `0700` permissions, so keep these folders on the Linux filesystem.

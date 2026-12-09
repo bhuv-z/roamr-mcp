@@ -1,0 +1,119 @@
+# Configuration reference
+
+Reference material for `py-brave-mcp`: the daemon and session model, settings, local web pages, commands, environment variables, the Kiro-on-WSL2 setup and per-agent permissions. See [../README.md](../README.md) for the overview and install steps.
+
+## Daemon and session model
+
+- **Dedicated browser.** The server starts `brave-browser` itself. It does not attach to your everyday browser profile.
+- **Isolated contexts.** Each agent session gets its own isolated browser context, so several agents can share one server without seeing each other's tabs.
+- **Sessions are ephemeral.** Nothing session-related is written to disk, and there is no persistent profile. A session is keyed by the OpenCode session id when the client provides one; otherwise a random per-process id is used. Contexts close when the daemon shuts down, after 15 minutes without use, or when a session is evicted (at most 8 contexts at a time). An evicted session's next call fails with "Session expired; its tabs were closed. Open a page again." Each session holds at most 10 tabs.
+- **Modes.** Visible by default. Set `BRAVE_MCP_HEADLESS=1`, or start the server with `--headless`, for headless mode. Headless mode runs a headed Brave on a private Xvfb display (see [Requirements](../README.md#requirements)).
+- **One shared daemon per mode.** Each mode has one shared background daemon. It exits 30 seconds after the last session disconnects.
+- **One call at a time.** The daemon handles all browser calls through one queue, so only one browser call runs at a time, across all sessions.
+- **API version.** The daemon and client speak API version 3. If the running daemon is outdated, the client reports `Shared Brave connection is outdated (API <n>, client expects <n>). Restart with: py-brave-mcp --stop`.
+
+## Settings
+
+The settings file is JSON. It is read from `~/.config/py-brave-mcp/settings.json`, or from the path in the environment variable `BRAVE_MCP_SETTINGS` if that is set.
+
+It has exactly two keys:
+
+- `blocked`: a list of domains. A domain also blocks its subdomains, so `google.com` blocks `mail.google.com`. Entries are normalised, so `https://www.Bank.de/login` is stored as `bank.de`.
+- `debug`: `true` or `false`. The default is `false`.
+
+Example:
+
+```json
+{
+  "blocked": ["bank.de", "example.com"],
+  "debug": false
+}
+```
+
+Rules:
+
+- Settings are re-read on every action, so a change takes effect without restarting.
+- An invalid file (bad JSON, an unknown key, a wrong type, or an entry that is not a domain) is rejected with an error. It never falls back to allowing everything, so every tool will fail until it is fixed.
+- Agents see only http(s) pages. Other URLs (such as `about:`, `blob:`, `data:` and `brave://`) stay hidden, because the blocklist cannot cover them.
+- Agents have no tool for the settings. Change them with the commands below, or by editing the file.
+
+## Local web pages
+
+`brave_open` and `brave_navigate` accept a `file://` absolute path as well as an HTTP(S) URL. The server serves the file from an isolated virtual origin, `https://local.py-brave-mcp.invalid/…`, through Playwright request interception. There is no server process and no listening port.
+
+Allowed roots, in order:
+
+1. The system temp directory (`tempfile.gettempdir()`, normally `/tmp`).
+2. The project folder: the working directory of the stdio server process, unless it is `/` or your home folder (then there is no project root).
+3. Extra roots from `BRAVE_MCP_VIEW_DIRS` (see [Commands and environment variables](#commands-and-environment-variables)).
+
+`brave_status` reports the resolved roots in its `viewRoots` field.
+
+Serving rules:
+
+- Only web-page files are served: `.html`, `.htm`, `.css`, `.js`, `.svg`, `.png`, `.jpg`, `.jpeg`, `.gif`, `.webp`, `.ico`, `.woff` and `.woff2`. `Content-Type` is set from the extension.
+- No path segment may start with `.`.
+- Symlinks are never followed.
+- Files from the system temp directory must be owned by the current user.
+- A file is capped at 20 MB.
+- Scripts on a local page run on the virtual origin and can fetch any allowed web-page file in the session's roots (including third-party scripts the page loads). Don't load untrusted scripts in pages you view; keep sensitive `.html`/`.js` files out of the roots (e.g. start the server from a different folder).
+
+Links and reloads between local pages in the same tab are allowed, so a multi-page local site works. The virtual origin is served only to the page that owns it. Requests from another site (for example an internet page that embeds the virtual origin in an `<img>`, an iframe or a fetch) are refused. Every refusal is the same generic 404, and the response contains no path.
+
+For the WSL2 `/mnt/c` caveats (ownership, permissions and reparse points on a Windows mount), see [SECURITY.md](../SECURITY.md).
+
+## Commands and environment variables
+
+Terminal commands:
+
+| Command | What it does |
+|---|---|
+| `py-brave-mcp` | Runs the MCP server over stdio. MCP clients start this as a subprocess. |
+| `py-brave-mcp --headless` | Runs the server in headless mode (Xvfb). The flag overrides `BRAVE_MCP_HEADLESS`. |
+| `py-brave-mcp --bridge` | Runs the shared daemon for the current mode. |
+| `py-brave-mcp --stop` | Stops the shared daemon for the current mode (add `--headless`, or set `BRAVE_MCP_HEADLESS=1`, to stop the headless one). |
+| `py-brave-mcp block` | Lists the blocked domains. |
+| `py-brave-mcp block add <domain>` | Adds a domain to the blocklist. |
+| `py-brave-mcp block remove <domain>` | Removes a domain from the blocklist. |
+| `py-brave-mcp debug` | Shows whether the debug tools are on or off. |
+| `py-brave-mcp debug on` / `py-brave-mcp debug off` | Switches the debug tools (`brave_console`, `brave_network`, `brave_eval`) on or off. |
+
+Environment variables:
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `BRAVE_MCP_HEADLESS` | unset (visible mode) | Set to `1` for headless mode (Xvfb). Set to `0` or leave unset for visible mode. The `--headless` flag overrides it. |
+| `BRAVE_MCP_SETTINGS` | `~/.config/py-brave-mcp/settings.json` | Path to the settings JSON file. |
+| `BRAVE_MCP_UPLOAD_DIR` | `~/.local/share/py-brave-mcp/uploads` | Folder that uploads are read from. You must create it; uploads fail until it exists. |
+| `BRAVE_MCP_RUNTIME_DIR` | `/tmp/py-brave-mcp-<uid>` | Runtime directory holding the daemon socket. |
+| `BRAVE_BIN` | `brave-browser` found on `PATH` | Path to the Brave executable. |
+| `BRAVE_MCP_SCREENSHOT_DIRS` | unset | Colon-separated list of **absolute** folders that screenshots may be saved into. Empty and relative entries are ignored. If none remain, the default folder is used. |
+| `BRAVE_MCP_VIEW_DIRS` | unset | Colon-separated list of **absolute** folders that local `file://` pages may be served from, in addition to the system temp directory and the project folder. Empty and relative entries are ignored. See [Local web pages](#local-web-pages). |
+| `BRAVE_MCP_SCREENSHOT_LOG` | unset | Set to `1` to enable the opt-in audit trail of screenshots. |
+
+`BRAVE_MCP_ZOOM` is **removed and ignored**. If it is set, the daemon prints `BRAVE_MCP_ZOOM is ignored (removed); the page now follows the window.` and warns once at launch, then continues normally.
+
+## Kiro on Windows with WSL2
+
+For Kiro on Windows connected to WSL2, the MCP server must run inside the WSL2 Ubuntu environment. Configure Kiro to start it through `wsl.exe`. Replace `<distro>` and `<user>` with your own values. The JSON below is an example; adapt it to your client's MCP config format. It defines two servers, one visible and one headless:
+
+```json
+{
+  "mcpServers": {
+    "brave-visible": {
+      "command": "wsl.exe",
+      "args": ["-d", "<distro>", "--exec", "/usr/bin/env", "BRAVE_MCP_HEADLESS=0", "/home/<user>/.local/bin/py-brave-mcp"]
+    },
+    "brave-headless": {
+      "command": "wsl.exe",
+      "args": ["-d", "<distro>", "--exec", "/usr/bin/env", "BRAVE_MCP_HEADLESS=1", "/home/<user>/.local/bin/py-brave-mcp"]
+    }
+  }
+}
+```
+
+The first launch is slow, because WSL2 starts up and Brave launches for the first time. See [this guide](https://serverlessdna.com/strands/ai-assisted-development/configure-kiro-with-wsl) for the WSL2 setup.
+
+## Per-agent permissions
+
+If your client can allow or deny individual tools per agent, give less-trusted agents fewer tools. For example, deny `brave_eval`, `brave_console`, `brave_network` and `brave_save_screenshot` for an agent that should only search and read pages. The exact setting depends on your client, so adapt this to its format; it is an illustration, not a schema.
