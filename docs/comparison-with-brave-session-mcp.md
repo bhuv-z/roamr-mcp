@@ -44,7 +44,7 @@ This document compares the Python port (`py-brave-mcp`) with the original Node.j
 | Locked packages | `pnpm-lock.yaml`: 93 package entries | `uv.lock`: 47 third-party packages, including dev tools | Neither is heavier by this count |
 | Tools exposed | 16 `brave_*` tools | 19 `brave_*` tools, including `brave_history`, `brave_trace` and `brave_save_screenshot`. Names are not compared one by one here | Python has more tools (Node count from its README) |
 | Maturity | Version 0.5.0; 43 commits; 5 tags; README calls it early | Version 0.1.0; 9 commits; no tags; README no longer says it is not functional | Node |
-| Distribution | Declared as npm package `brave-session-mcp` (registry not checked) | Not published; README says the repository is private | Node |
+| Distribution | Declared as npm package `brave-session-mcp` (registry not checked) | Published on GitHub Releases from `main` on every merge, starting with v0.1.0 | Node |
 | Live testing | README reports a live test on macOS with Brave Nightly (2026-11-18) | `scripts/smoke.py` drives a real Brave (headless via Xvfb) and verifies all 19 tools; the 25-check run was on an earlier revision | Node |
 
 ## 3. Security differences in detail
@@ -139,7 +139,7 @@ Both redact the same set of secret-looking URL parameter names (`token`, `key`, 
 - **Unit tests.** The unit suite has 437 test cases. They use fakes; no real Brave or daemon runs in them.
 - **A live test exists, but it is local only.** `scripts/smoke.py` drives a real Brave and verifies all 19 tools. It was run locally on an earlier revision. CI does not run a browser, so end-to-end behaviour is verified only on the machine where the script was run.
 - **Behaviour change.** Earlier revisions used one persistent dedicated profile under `BRAVE_MCP_DATA_DIR` and had a `wipe-profile` command. Both are removed. Sessions are now ephemeral, and `BRAVE_MCP_DATA_DIR` is no longer read.
-- **No release.** Version 0.1.0, no git tags. The README describes installation from a tag and says that the repository is private.
+- **Releases.** Published on GitHub Releases from `main` on every merge, starting with v0.1.0.
 - **Documentation drift fixed.** `README.md` now lists the settings commands that `admin.py` implements (`block` and `debug`). `SECURITY.md` lists under "Implemented now" the items it previously called "Planned": agents close only their own tabs, debug tools gated by settings (`debug_on`), and socket permissions (`ensure_runtime_dir`, `_Daemon.run`). The former dedicated-profile item now describes isolated, ephemeral session contexts.
 - **Platform.** The README says Linux or WSL2. The code uses `fcntl` and `os.getuid`, so it is POSIX-only. Native Windows is not supported.
 - **Missing compared with Node.** Agent mode on your own profile, the control page, reading your existing logins and tabs, the `mode` command, the front-tab lookup, and any macOS testing. Per-session contexts are not the same as agent mode.
@@ -196,8 +196,8 @@ Paths are relative to the `my-mcps` folder. Line numbers are approximate where a
 
 **py-brave-mcp (Python), `py-brave-mcp/`**
 
-- `README.md`: Status (the project is working; 19 tools; 437 unit tests); Design (per-session contexts, ephemeral sessions); Tools; Local web pages (allowed `file://` roots, virtual origin); Commands and environment variables (including `--headless`, `BRAVE_MCP_SCREENSHOT_DIRS`, `BRAVE_MCP_SCREENSHOT_LOG`, `BRAVE_MCP_VIEW_DIRS`); Screenshots and saving (the page follows the window; 921,600 px budget with a `0.75` readability floor, `clip.scale`); Requirements (POSIX, Linux or WSL2; Xvfb for headless, with the Xauthority cookie; Brave on `PATH`); Installation (tag install, Kiro on WSL2 example with two servers; private repository); Known limits; CI and releases; Development (pre-commit hooks, smoke test).
-- `SECURITY.md`: section 3 "Implemented now" (ephemeral sessions, local-page virtual origin and residual risk, screenshot save confinement, opt-in audit trail, WSL2 permissions note, untrusted trace data); section 5 "Supply chain"; section 6 "private repository".
+- `README.md`: Status (the project is working; 19 tools; 437 unit tests); Design (per-session contexts, ephemeral sessions); Tools; Local web pages (allowed `file://` roots, virtual origin); Commands and environment variables (including `--headless`, `BRAVE_MCP_SCREENSHOT_DIRS`, `BRAVE_MCP_SCREENSHOT_LOG`, `BRAVE_MCP_VIEW_DIRS`); Screenshots and saving (the page follows the window; 921,600 px budget with a `0.75` readability floor, `clip.scale`); Requirements (POSIX, Linux or WSL2; Xvfb for headless, with the Xauthority cookie; Brave on `PATH`); Installation (tag install, Kiro on WSL2 example with two servers); Known limits; CI and releases; Development (pre-commit hooks, smoke test).
+- `SECURITY.md`: section 3 "Implemented now" (ephemeral sessions, local-page virtual origin and residual risk, screenshot save confinement, opt-in audit trail, WSL2 permissions note, untrusted trace data); section 5 "Supply chain"; section 6 "private vulnerability reporting".
 - `CONTRIBUTING.md`: setup and checks; tests (437 unit tests; `scripts/smoke.py` drives 19 tools); "no branch protection"; branch name `feat/dev`.
 - `pyproject.toml`: `requires-python` ">=3.13"; `[project] dependencies` (`mcp>=2.3,<3`, `playwright>=1.65,<2`); tool configuration (ruff, mypy strict, pytest).
 - `uv.lock`: 48 `[[package]]` blocks, including the project itself (47 third-party).

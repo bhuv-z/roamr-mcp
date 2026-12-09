@@ -114,3 +114,54 @@ jobs:
           name: security-reports
           path: reports/
           if-no-files-found: ignore
+
+  # Runs on pull_request only (release.yml also calls this workflow on push to
+  # main, where event_name is "push", so CI may run twice per merge; accepted).
+  # Dependabot PRs are skipped; their merges yield a no-op release because the
+  # tag already exists. Tags are read via the GitHub API with the job token
+  # (GH_TOKEN env), never placed in a URL or persisted to .git/config.
+  version-bumped:
+    name: version bumped
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    if: github.event_name == 'pull_request' && github.actor != 'dependabot[bot]'
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.11.2"
+
+      - name: Require version greater than latest release tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          version="$(uv version --short)"
+          tags="$(gh api --paginate "repos/${GITHUB_REPOSITORY}/git/matching-refs/tags/v" --jq '.[].ref' | sed 's|^refs/tags/v||')"
+          if [ -z "${tags}" ]; then
+            echo "no release tags yet; version ${version} accepted"
+            exit 0
+          fi
+          # The script itself arrives on stdin (heredoc), so tags go via env.
+          TAGS="${tags}" uv run --no-project --with packaging==26.4 python - "${version}" <<'PY'
+          import os
+          import sys
+
+          from packaging.version import Version
+
+          project = Version(sys.argv[1])
+          tags = [Version(t) for t in os.environ["TAGS"].split() if t]
+          latest = max(tags) if tags else None
+          if latest is None:
+              sys.exit(0)
+          if project > latest:
+              print(f"OK: version {project} > latest release {latest}")
+              sys.exit(0)
+          print(f"ERROR: version {project} must be greater than latest release {latest}; bump it in pyproject.toml", file=sys.stderr)
+          sys.exit(1)
+          PY

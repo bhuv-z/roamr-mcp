@@ -68,7 +68,7 @@ A clean scan does not prove the code is secure. Review changes to authentication
 
 ## 6. Reporting a vulnerability
 
-This is a **private** repository. Report suspected vulnerabilities privately to the repository owner through GitHub. Do **not** open a public issue, post in public, or put details in a commit message or pull request that others can see.
+Report suspected vulnerabilities through GitHub's private vulnerability reporting (the **Security** tab → "Report a vulnerability"), or privately to the repository owner. Do **not** open a public issue, post in public, or put details in a commit message or pull request that others can see.
 
 Include:
 

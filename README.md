@@ -1,16 +1,24 @@
 # py-brave-mcp
 
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![CI](https://github.com/bhuv-z/py-brave-mcp/actions/workflows/ci.yml/badge.svg)](https://github.com/bhuv-z/py-brave-mcp/actions/workflows/ci.yml)
+[![E2E](https://github.com/bhuv-z/py-brave-mcp/actions/workflows/e2e.yml/badge.svg)](https://github.com/bhuv-z/py-brave-mcp/actions/workflows/e2e.yml)
+[![Release](https://img.shields.io/github/v/release/bhuv-z/py-brave-mcp)](https://github.com/bhuv-z/py-brave-mcp/releases)
+[![Python](https://img.shields.io/python/required-version-toml?tomlFilePath=https%3A%2F%2Fraw.githubusercontent.com%2Fbhuv-z%2Fpy-brave-mcp%2Fmain%2Fpyproject.toml)](https://github.com/bhuv-z/py-brave-mcp/blob/main/pyproject.toml)
+[![License: MIT](https://img.shields.io/github/license/bhuv-z/py-brave-mcp)](LICENSE)
+![platform: Linux | WSL2](https://img.shields.io/badge/platform-Linux%20%7C%20WSL2-blue)
+![MCP: stdio](https://img.shields.io/badge/MCP-stdio-blue)
 
 A local stdio MCP server that gives AI agents a dedicated Brave browser for open-web search and pages that need JavaScript, on Linux or WSL2; a Python port of brave-session-mcp (MIT).
 
 ## Install
 
 ```bash
-uv tool install git+https://github.com/<owner>/py-brave-mcp@<tag>
+uv tool install git+https://github.com/bhuv-z/py-brave-mcp@<tag>
 ```
 
-Needs `brave-browser` on your `PATH`, Xvfb only for headless mode, and [uv](https://docs.astral.sh/uv/), which installs Python 3.13 or newer. The command lands in `~/.local/bin`. This is a private repository, so the install needs GitHub access to it.
+Replace `<tag>` with a release tag from the [Releases page](https://github.com/bhuv-z/py-brave-mcp/releases).
+
+Needs `brave-browser` on your `PATH`, Xvfb only for headless mode, and [uv](https://docs.astral.sh/uv/), which installs Python 3.13 or newer. The command lands in `~/.local/bin`.
 
 ## Configure
 
@@ -78,7 +86,7 @@ The Python dependencies (`mcp`, `playwright`) are installed by uv from the lockf
 - A session holds at most 10 tabs, and its context closes after 15 minutes without use; `py-brave-mcp --stop` stops the daemon for the current mode.
 - Local pages are reached with `brave_open` or `brave_navigate` and a `file://` URL. `brave_history` back/forward into a local page from an http(s) page, and opening a local page in a new tab, are refused.
 - Headless and visible modes keep separate search-engine cool-down state.
-- CI checks the code only and does not run a browser; browser behaviour is verified locally with `scripts/smoke.py` (see [CONTRIBUTING.md](CONTRIBUTING.md)).
+- CI runs lint, type, unit and security checks on every push and pull request; browser behaviour is covered by an E2E workflow on push to `main` (network-free smoke plus a real-model agent check) and locally (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 
 ## Links
 
