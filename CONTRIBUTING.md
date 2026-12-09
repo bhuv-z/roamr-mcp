@@ -1,6 +1,6 @@
 # Contributing
 
-This guide covers setup, checks, branches, tests, dependencies and releases for `py-brave-mcp`. The README is the reference for what the project does. See [SECURITY.md](SECURITY.md) for the security model.
+This guide covers setup, checks, branches, tests, dependencies and releases for `roamr-mcp`. The README is the reference for what the project does. See [SECURITY.md](SECURITY.md) for the security model.
 
 ## 1. Setup
 
@@ -37,9 +37,9 @@ The pre-commit hooks (`.pre-commit-config.yaml`) run on each commit:
 - `mypy` (strict mode)
 - `pytest`
 
-The repository has no branch protection (GitHub Free, private repository). **The hooks are the enforcement.** Nothing stops a push that skipped them, so do not use `--no-verify`. If a hook fails, fix the cause.
+`main` should be protected: require a pull request and passing CI before merge. **The hooks are still the local enforcement.** Nothing stops a push that skipped them, so do not use `--no-verify`. If a hook fails, fix the cause.
 
-**Mutation testing (optional).** Run it with `uv run --with mutmut mutmut run`. The configuration is in `pyproject.toml` under `[tool.mutmut]`: it mutates `src/py_brave_mcp/helpers.py`, `settings.py`, `search_engines.py` and `local_view.py`, selects tests from `tests/`, and copies `src/` along. Results go in `mutants/`, which is git-ignored. mutmut is not a project dependency; `--with` installs it only for that run.
+**Mutation testing (optional).** Run it with `uv run --with mutmut mutmut run`. The configuration is in `pyproject.toml` under `[tool.mutmut]`: it mutates `src/roamr_mcp/helpers.py`, `settings.py`, `search_engines.py` and `local_view.py`, selects tests from `tests/`, and copies `src/` along. Results go in `mutants/`, which is git-ignored. mutmut is not a project dependency; `--with` installs it only for that run.
 
 ## 3. Branches and merging
 
@@ -52,14 +52,17 @@ The repository has no branch protection (GitHub Free, private repository). **The
 ## 4. Tests
 
 - Unit tests (437 tests) use mocks. They **never start a real browser**.
-- CI does **not** run a browser, so it cannot prove that the browser behaviour works.
+- The browser behaviour is verified by the E2E workflow (on push to `main`) and locally.
 - Real-browser checks are done locally, against an installed Brave. `scripts/smoke.py` drives a real Brave in headless mode (on Xvfb). It verifies all 19 tools, the daemon lifecycle, upload restrictions, debug gating and cleanup. Run it from the repository root:
 
   ```bash
-  uv run python scripts/smoke.py
+  uv run python scripts/smoke.py              # full run, needs search.brave.com
+  uv run python scripts/smoke.py --offline    # network-free
   ```
 
-  It needs Brave for Linux on your `PATH` (or `BRAVE_BIN`), Xvfb and network access to `search.brave.com`. CI does not run it.
+  It needs Brave for Linux on your `PATH` (or `BRAVE_BIN`), Xvfb and network access to `search.brave.com`. `--offline` skips the Brave Search open/read, throttle and controlFilter checks and uses a local page instead.
+
+`scripts/agent_check.py` proves the chain end to end: it writes a page with a random token into a temp dir, configures OpenCode to allow only the `roamr-headless` tools, and asks a free model (`deepseek-v4.1-flash-free`, `hy4-flash-free`, `nemotron-3.5-lightning-free`) to read the page and return the token. It exits 0 on a match, 1 on a real failure, and 78 when every free model is unavailable; the E2E workflow treats 78 as a neutral skip.
 
 ## 5. Dependency updates
 
@@ -83,12 +86,16 @@ The README must always match the code. Update it in the same change whenever you
 
 ## 8. Releases
 
-1. Bump `version` in `pyproject.toml`.
-2. Merge the change into `main` through a pull request, with CI green.
-3. Create and push a tag that matches the version, in the form `vX.Y.Z`:
+Every merge to `main` is a release; there is no manual tag step.
 
-   ```bash
-   git tag vX.Y.Z && git push origin vX.Y.Z
-   ```
+1. Bump `version` in `pyproject.toml` in the pull request. Every PR must bump it: CI's `version-bumped` job fails if the version is not greater than the latest `v*` tag (PEP 440 ordering), and passes when there are no tags yet. Dependabot PRs are exempt.
+2. Merge with CI green. The release workflow (`.github/workflows/release.yml`) runs the CI checks, builds the wheel and sdist, creates the SBOM (`sbom.cdx.json`) and `SHA256SUMS`, then creates a draft release (which creates the tag `v<version>`) and publishes it. If that tag already exists, the run skips and does nothing.
 
-The release workflow (`.github/workflows/release.yml`) runs first. It runs all CI checks, then checks that the tag matches `pyproject.toml`. If the tag does not match, the release stops. Otherwise it builds the wheel and sdist, creates the SBOM (`sbom.cdx.json`) and `SHA256SUMS`, and publishes them to a GitHub Release with generated notes.
+If a run dies, remove the draft release and the remote tag, then re-run the workflow:
+
+```bash
+gh release delete v<version>
+git push origin :refs/tags/v<version>
+```
+
+The E2E workflow (`.github/workflows/e2e.yml`) runs on push to `main`, weekly (`0 3 * * 1`) and manually; it runs the network-free smoke (`scripts/smoke.py --offline`) and the agent check (`scripts/agent_check.py`).

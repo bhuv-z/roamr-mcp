@@ -33,7 +33,7 @@ def settings_path() -> Path:
     env = os.getenv("BRAVE_MCP_SETTINGS")
     if env:
         return Path(env)
-    return Path.home() / ".config" / "py-brave-mcp" / "settings.json"
+    return Path.home() / ".config" / "roamr-mcp" / "settings.json"
 
 
 def load_settings(path: Path | None = None) -> Settings:

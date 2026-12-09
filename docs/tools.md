@@ -9,7 +9,7 @@ All 19 tools are named `brave_*`.
 - **Status and tabs:** `brave_status` (reports a short hash of the session key as `session` and the tab count as `tabs`, never the raw id), `brave_tabs`, `brave_open`, `brave_close`, `brave_navigate`, `brave_history`. `brave_open` and `brave_navigate` also accept a `file://` absolute path under the allowed roots; see [Local web pages](configuration.md#local-web-pages).
 - **Reading and capture:** `brave_read`, `brave_screenshot`, `brave_save_screenshot`, `brave_trace`
 - **Interaction:** `brave_click`, `brave_hover`, `brave_drag`, `brave_key`, `brave_fill`, `brave_upload`
-- **Debug (off by default; the user turns them on with `py-brave-mcp debug on`):** `brave_console`, `brave_network`, `brave_eval`
+- **Debug (off by default; the user turns them on with `roamr-mcp debug on`):** `brave_console`, `brave_network`, `brave_eval`
 
 ### Read-only and write behaviour
 
@@ -43,7 +43,7 @@ Use the browser tools for pages that need JavaScript, clicks, pagination or "loa
 - **Coordinates use the last screenshot.** `brave_click`, `brave_hover` and `brave_drag` take `x` and `y` in the pixel space of the last `brave_screenshot` of that tab; the server divides by that screenshot's `scale`. If no screenshot was taken for the tab, `x` and `y` are CSS pixels. If the window was resized since that screenshot, the server returns "The window was resized; take a new screenshot." The old `screenshotWidth` option is removed.
 - **Reading text from an image.** Screenshots are reliable for layout, prose and numbers. Random codes containing look-alike characters (0/O, 1/l/I, 5/S, 8/B, rn/m) can be misread from an image at any size. Use brave_read for exact strings.
 - **Saving to a file.** `brave_save_screenshot(tabId, path, fullPage=false, width?, overwrite=false)` writes a `.png`, `.jpg` or `.jpeg` file at native resolution (device pixels); an explicit `width` still downscales it, and a full-page capture is native.
-  - It writes only inside the screenshot folders. These are the folders in `BRAVE_MCP_SCREENSHOT_DIRS`, or the default folder `~/.local/share/py-brave-mcp/screenshots` (created with mode `0700`) if that variable is not set.
+  - It writes only inside the screenshot folders. These are the folders in `BRAVE_MCP_SCREENSHOT_DIRS`, or the default folder `~/.local/share/roamr-mcp/screenshots` (created with mode `0700`) if that variable is not set.
   - A relative `path` is placed under the first screenshot folder. An absolute `path` must be inside one of the folders.
   - Symlinks are never followed. Files are created with mode `0600`.
   - If the name is taken, a numbered name such as `name-1.png` is used. `overwrite=true` replaces the file in place.

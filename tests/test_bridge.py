@@ -1,4 +1,4 @@
-"""Tests for py_brave_mcp.bridge.
+"""Tests for roamr_mcp.bridge.
 
 These tests exercise the shared daemon (``serve``) and the persistent client
 (``Session``) end to end, using a ``FakeBrowser`` injected into the daemon so no
@@ -13,7 +13,7 @@ from typing import Any
 
 import pytest
 
-from py_brave_mcp.bridge import (
+from roamr_mcp.bridge import (
     BridgeError,
     Session,
     ensure_runtime_dir,
@@ -441,7 +441,7 @@ async def test_browser_close_error_is_swallowed(runtime: Path) -> None:
 _DAEMON_SCRIPT = """
 import asyncio
 import os
-from py_brave_mcp import bridge
+from roamr_mcp import bridge
 
 class Fake:
     async def call(self, method, args, *, session=None, screenshot_dirs=None, cwd=None, view_dirs=None):

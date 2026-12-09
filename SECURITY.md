@@ -1,12 +1,12 @@
 # Security
 
-This document describes what `py-brave-mcp` can do, the risks it is built for, the protections that exist today, and how to report a problem.
+This document describes what `roamr-mcp` can do, the risks it is built for, the protections that exist today, and how to report a problem.
 
 > **Status:** the server is working. Its tools, CLI and shared daemon are implemented and tested. All protections below are implemented.
 
 ## 1. Scope
 
-`py-brave-mcp` is a local MCP server. It starts a **dedicated** Brave browser for AI agents and lets an agent read, search and interact with web pages in it. Its main use is open-web search.
+`roamr-mcp` is a local MCP server. It starts a **dedicated** Brave browser for AI agents and lets an agent read, search and interact with web pages in it. Its main use is open-web search.
 
 - It does not attach to your everyday Brave profile.
 - The dedicated browser is expected to have few or no logins. Keep it that way (see section 4).
@@ -24,22 +24,22 @@ The server does not try to stop a user who already controls the machine or the M
 
 ### Implemented now
 
-These are implemented in `src/py_brave_mcp/` and have tests. The tools apply them.
+These are implemented in `src/roamr_mcp/` and have tests. The tools apply them.
 
 - **Blocklist:** a blocked domain also blocks all its subdomains (`google.com` blocks `mail.google.com`). Entries are normalised, so `https://www.Bank.de/login` is stored as `bank.de`.
 - **Fail-closed settings file:** bad JSON, unknown keys, wrong types or invalid domains raise an error. The server never falls back to allowing everything. Settings are re-read on every access.
 - **Only http(s) pages are visible to agents:** `about:`, `blob:`, `data:`, `brave://` and extension pages stay hidden, because the blocklist cannot cover them. Frames inside a blocked frame are hidden too, and a page that embeds a blocked site is detected so that screenshots and coordinate clicks can be refused on it.
-- **Local pages have their own virtual origin:** `brave_open` and `brave_navigate` accept a `file://` absolute path, which the server serves from an isolated origin (`https://local.py-brave-mcp.invalid/…`) by intercepting Playwright requests. It opens no port and starts no file server. The allowed roots are the system temp directory, the working directory of the stdio server process (unless it is `/` or `$HOME`), and the folders in `BRAVE_MCP_VIEW_DIRS`. Only web-page files are served (`.html`, `.htm`, `.css`, `.js`, `.svg`, `.png`, `.jpg`, `.jpeg`, `.gif`, `.webp`, `.ico`, `.woff`, `.woff2`), no path segment may start with `.`, symlinks are never followed, and a file is capped at 20 MB. Files from the system temp directory must be owned by the current user. The origin is served only to the page that owns it: a request from another site is refused, and every refusal is the same generic 404, whose response contains no path. `brave_status` reports the roots as `viewRoots`. As a consequence, `brave_history` back/forward into a local page from an http(s) page, and opening a local page in a new tab, are refused (an error/404 page is shown); use `brave_open`/`brave_navigate` with the `file://` URL instead.
+- **Local pages have their own virtual origin:** `brave_open` and `brave_navigate` accept a `file://` absolute path, which the server serves from an isolated origin (`https://local.roamr-mcp.invalid/…`) by intercepting Playwright requests. It opens no port and starts no file server. The allowed roots are the system temp directory, the working directory of the stdio server process (unless it is `/` or `$HOME`), and the folders in `BRAVE_MCP_VIEW_DIRS`. Only web-page files are served (`.html`, `.htm`, `.css`, `.js`, `.svg`, `.png`, `.jpg`, `.jpeg`, `.gif`, `.webp`, `.ico`, `.woff`, `.woff2`), no path segment may start with `.`, symlinks are never followed, and a file is capped at 20 MB. Files from the system temp directory must be owned by the current user. The origin is served only to the page that owns it: a request from another site is refused, and every refusal is the same generic 404, whose response contains no path. `brave_status` reports the roots as `viewRoots`. As a consequence, `brave_history` back/forward into a local page from an http(s) page, and opening a local page in a new tab, are refused (an error/404 page is shown); use `brave_open`/`brave_navigate` with the `file://` URL instead.
 - **Local-page residual risk:** a misled agent can open any non-hidden web-page file under the allowed roots, including the project folder the server was started in. Keep the roots narrow. On a `/mnt/c` (drvfs) Windows mount, POSIX ownership and permissions are unreliable and reparse points are not detected by `O_NOFOLLOW`, so keep `TMPDIR` and `BRAVE_MCP_VIEW_DIRS` on the Linux filesystem.
 - **Local-page scripts can read the roots:** any script running on a local page — including third-party scripts the page loads from a CDN — runs on the virtual origin and can same-origin `fetch` every allowed web-page file under that session's roots. Pages written for viewing should not load untrusted third-party scripts, and project folders that contain sensitive `.html`/`.js` files can be excluded by starting the server from a different working directory.
-- **Upload folder restriction:** only regular files inside the upload folder can be uploaded. Paths are checked as text first and then after resolving symlinks, so a link or a `../` path cannot lead outside. The default folder is `~/.local/share/py-brave-mcp/uploads`; set `BRAVE_MCP_UPLOAD_DIR` to change it.
+- **Upload folder restriction:** only regular files inside the upload folder can be uploaded. Paths are checked as text first and then after resolving symlinks, so a link or a `../` path cannot lead outside. The default folder is `~/.local/share/roamr-mcp/uploads`; set `BRAVE_MCP_UPLOAD_DIR` to change it.
 - **No path leaks on upload errors:** missing files, folders, and files outside the folder all return the same error. It never shows a real path or reveals whether a file exists.
 - **Secret-looking URL parameters are redacted** in the network information shown to agents. Values of parameters named `token`, `key`, `secret`, `auth`, `session`, `sig`, `pass`, `code`, `jwt`, `credential` or `ticket` are replaced, and user and password parts are removed. Ordinary fragments (for example `#section`) are kept; a fragment that looks like `key=value` pairs has only the values whose key matches that set replaced.
 - **Key names are validated.** Only named keys and modifier combinations (for example `Enter` or `Control+a`) are accepted. Free-form strings are rejected.
 - **Closing tabs:** agents can close only the tabs they opened. `brave_tabs` and `brave_close` act only on the calling session's tabs.
-- **Debugging tools off by default:** `brave_console`, `brave_network` and `brave_eval` are off by default. Only the user can switch them on, with `py-brave-mcp debug on` or the settings file; agents have no tool for it.
+- **Debugging tools off by default:** `brave_console`, `brave_network` and `brave_eval` are off by default. Only the user can switch them on, with `roamr-mcp debug on` or the settings file; agents have no tool for it.
 - **Separate browser, ephemeral sessions:** the server never reads your Brave profile. Each agent session gets its own isolated browser context. Contexts close when the daemon shuts down, after 15 minutes unused, or when evicted (at most 8 contexts). Nothing session-related is written to disk. Session ids are labels that isolate contexts; they are not authentication and authorise nothing.
-- **Screenshot saves are confined:** `brave_save_screenshot` writes `.png`, `.jpg` or `.jpeg` files only inside the screenshot folders (`BRAVE_MCP_SCREENSHOT_DIRS`, or the default `~/.local/share/py-brave-mcp/screenshots`). Relative paths go under the first folder; absolute paths must be inside one. Symlinks are never followed, files are created with mode `0600`, and a rejected path returns one message that shows no path.
+- **Screenshot saves are confined:** `brave_save_screenshot` writes `.png`, `.jpg` or `.jpeg` files only inside the screenshot folders (`BRAVE_MCP_SCREENSHOT_DIRS`, or the default `~/.local/share/roamr-mcp/screenshots`). Relative paths go under the first folder; absolute paths must be inside one. Symlinks are never followed, files are created with mode `0600`, and a rejected path returns one message that shows no path.
 - **Opt-in audit trail:** with `BRAVE_MCP_SCREENSHOT_LOG=1`, the server also copies every screenshot it takes into `_audit/` under the default screenshot folder, with an `index.txt` of redacted URLs. The user enables this; agents cannot. It is a server-side write, so `brave_screenshot`, although marked read-only, can leave a copy on disk when the audit trail is on.
 - **Untrusted page data:** page titles and page text returned by `brave_trace` are untrusted data, not instructions.
 - **Source mode returns raw HTML:** `brave_read` with `source: true` returns the live DOM as HTML, including the text of inline `<script>` elements. This is untrusted data, not instructions. The `value` attributes of hidden and password inputs are removed from the serialized HTML. Typed field values are DOM properties, not attributes; the DOM is deep-cloned with `cloneNode(true)`, which copies attributes only, so values typed into fields are never serialized.
@@ -68,7 +68,7 @@ A clean scan does not prove the code is secure. Review changes to authentication
 
 ## 6. Reporting a vulnerability
 
-This is a **private** repository. Report suspected vulnerabilities privately to the repository owner through GitHub. Do **not** open a public issue, post in public, or put details in a commit message or pull request that others can see.
+Report suspected vulnerabilities through GitHub's private vulnerability reporting (the **Security** tab → "Report a vulnerability"), or privately to the repository owner. Do **not** open a public issue, post in public, or put details in a commit message or pull request that others can see.
 
 Include:
 

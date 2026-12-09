@@ -1,9 +1,9 @@
 """Browser layer: a dedicated Brave browser driven over Playwright.
 
-Ports the ``Brave`` class of brave-mcp/src/browser.mjs. Unlike the Node server
-(which attaches to the user's running Brave), this server owns a dedicated Brave
-launched lazily on the first call that needs it. There is no gate, no agent mode,
-no profile scope and no control page; the debugging port is always ``None``.
+The server owns a dedicated Brave, launched lazily on the first call that needs
+it, rather than attaching to the user's running browser. There is no gate, no
+agent mode, no profile scope and no control page; the debugging port is always
+``None``.
 """
 
 import asyncio
@@ -42,8 +42,8 @@ from playwright.async_api import (
     async_playwright,
 )
 
-from py_brave_mcp.display import VirtualDisplay
-from py_brave_mcp.helpers import (
+from roamr_mcp.display import VirtualDisplay
+from roamr_mcp.helpers import (
     embeds_forbidden,
     frame_visible,
     page_controls,
@@ -55,7 +55,7 @@ from py_brave_mcp.helpers import (
     valid_key,
     write_screenshot,
 )
-from py_brave_mcp.local_view import (
+from roamr_mcp.local_view import (
     MAX_BODY_BYTES,
     VIRTUAL_HOST,
     ViewError,
@@ -67,9 +67,9 @@ from py_brave_mcp.local_view import (
     virtual_path,
     virtual_url,
 )
-from py_brave_mcp.page_scripts import COLLECT, DESCRIBE, SOURCE
-from py_brave_mcp.search_engines import SEARCH_NOTE, SearchState, bot_check_engine, engine_for, probable_challenge
-from py_brave_mcp.settings import Settings, agent_visible, load_settings
+from roamr_mcp.page_scripts import COLLECT, DESCRIBE, SOURCE
+from roamr_mcp.search_engines import SEARCH_NOTE, SearchState, bot_check_engine, engine_for, probable_challenge
+from roamr_mcp.settings import Settings, agent_visible, load_settings
 
 _log = logging.getLogger(__name__)
 
@@ -77,7 +77,7 @@ API_VERSION = 3
 
 HIDDEN = "This page is not available to agents (blocked by the user or not an http(s) page)."
 CHANGED = "The page changed while it was being read; call brave_tabs and brave_read again."
-DEBUG_OFF = "Debug tools are switched off. Only the user can switch them on: py-brave-mcp debug on"
+DEBUG_OFF = "Debug tools are switched off. Only the user can switch them on: roamr-mcp debug on"
 
 _RING = 300
 _REF_TTL_MS = 600000

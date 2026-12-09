@@ -1,8 +1,7 @@
 """Command-line entry point: the MCP server, the shared daemon and the admin CLI.
 
-Ports the MCP server and CLI dispatch of brave-mcp/src/server.mjs. With no
-arguments the process speaks MCP over stdio; ``--bridge`` runs the shared daemon,
-``--stop`` stops it, ``block``/``debug`` delegate to :mod:`py_brave_mcp.admin`.
+With no arguments the process speaks MCP over stdio; ``--bridge`` runs the shared
+daemon, ``--stop`` stops it, ``block``/``debug`` delegate to :mod:`roamr_mcp.admin`.
 """
 
 from __future__ import annotations
@@ -21,13 +20,14 @@ from mcp.server.mcpserver import Context
 from mcp_types import CallToolResult, ImageContent, TextContent, ToolAnnotations
 from pydantic import BaseModel, Field
 
-from py_brave_mcp import __version__, admin, bridge
-from py_brave_mcp.browser import API_VERSION, Brave
+from roamr_mcp import __version__, admin, bridge
+from roamr_mcp.browser import API_VERSION, Brave
+from roamr_mcp.helpers import migrate_legacy_data
 
 _LOST = "Lost the local Brave connection; try again."
 
 _USAGE = (
-    "Usage: py-brave-mcp [(no args) MCP server | --headless | --stop | "
+    "Usage: roamr-mcp [(no args) MCP server | --headless | --stop | "
     "block [add <domain> | remove <domain>] | debug [on | off]]\n"
 )
 
@@ -228,7 +228,7 @@ def build_server(headless: bool) -> MCPServer:
         finally:
             await client.close()
 
-    server = MCPServer(name="brave-session", version=__version__, instructions=_INSTRUCTIONS, lifespan=lifespan)
+    server = MCPServer(name="roamr-mcp", version=__version__, instructions=_INSTRUCTIONS, lifespan=lifespan)
 
     def tool(name: str, method: str, description: str, read_only: bool, fn: Any) -> None:
         server.add_tool(fn, name=name, description=description, annotations=_annotations(read_only=read_only))
@@ -538,7 +538,7 @@ def build_server(headless: bool) -> MCPServer:
         "brave_upload",
         "upload",
         (
-            "Selects files from the upload folder (BRAVE_MCP_UPLOAD_DIR, default ~/.local/share/py-brave-mcp/uploads) "
+            "Selects files from the upload folder (BRAVE_MCP_UPLOAD_DIR, default ~/.local/share/roamr-mcp/uploads) "
             "in a previously read file upload field. Relative paths are resolved against this folder; "
             "files outside it are rejected."
         ),
@@ -720,6 +720,7 @@ def _run_server(headless: bool) -> None:
 
 
 def main() -> None:
+    migrate_legacy_data()
     argv = sys.argv[1:]
     flag_headless = "--headless" in argv
     argv = [a for a in argv if a != "--headless"]

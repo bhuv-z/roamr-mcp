@@ -11,8 +11,8 @@ import tempfile
 from pathlib import Path
 from urllib.parse import quote, unquote, urlsplit
 
-VIRTUAL_HOST = "local.py-brave-mcp.invalid"
-VIRTUAL_ORIGIN = "https://local.py-brave-mcp.invalid"
+VIRTUAL_HOST = "local.roamr-mcp.invalid"
+VIRTUAL_ORIGIN = "https://local.roamr-mcp.invalid"
 TEMP_ROOT: Path = Path(tempfile.gettempdir()).resolve()
 MAX_BODY_BYTES = 20 * 1024 * 1024
 WEB_EXTENSIONS = (

@@ -1,0 +1,84 @@
+name: E2E
+
+on:
+  push:
+    branches: ["main"]
+  schedule:
+    - cron: "0 3 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: e2e-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  e2e:
+    name: e2e
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Xvfb
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y xvfb
+
+      - name: Install Brave Browser
+        run: |
+          set -euo pipefail
+          keyring="/usr/share/keyrings/brave-browser-archive-keyring.gpg"
+          # Pinned SHA-256 of the keyring published at https://brave.com/linux/
+          # (contains the Brave Linux Release signing keys; update if Brave rotates keys).
+          keyring_sha256="c85e85aa3d1783ffaa649ee8dbbc22af7f87192d304602d37e3018226b394788"
+          curl -fsSLo brave-keyring.gpg https://brave-browser-apt-release.s3.brave.com/brave-browser-archive-keyring.gpg
+          echo "${keyring_sha256}  brave-keyring.gpg" | sha256sum --check -
+          sudo install -m 0644 brave-keyring.gpg "${keyring}"
+          rm brave-keyring.gpg
+          echo "deb [signed-by=${keyring}] https://brave-browser-apt-release.s3.brave.com/ stable main" \
+            | sudo tee /etc/apt/sources.list.d/brave-browser-release.list >/dev/null
+          sudo apt-get update
+          sudo apt-get install -y brave-browser
+
+      - name: Set up uv and Python
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.11.2"
+          python-version: "3.13"
+          enable-cache: true
+
+      - name: Install locked dependencies
+        run: uv sync --locked
+
+      - name: Install OpenCode
+        run: |
+          set -euo pipefail
+          version="2.4.6"
+          # SHA-256 of opencode-linux-x64.tar.gz, matching the release SHA256SUMS for this version.
+          sha256="fea03236fe825c9fcdebe879dc227d88031580656769fb38742ccdd7cce90fa9"
+          curl -fsSLo opencode-linux-x64.tar.gz "https://github.com/sst/opencode/releases/download/v${version}/opencode-linux-x64.tar.gz"
+          echo "${sha256}  opencode-linux-x64.tar.gz" | sha256sum --check -
+          mkdir -p "${RUNNER_TEMP}/opencode-bin"
+          tar -xzf opencode-linux-x64.tar.gz -C "${RUNNER_TEMP}/opencode-bin" opencode
+          rm opencode-linux-x64.tar.gz
+          echo "${RUNNER_TEMP}/opencode-bin" >> "${GITHUB_PATH}"
+
+      - name: Network-free smoke
+        run: uv run python scripts/smoke.py --offline
+
+      - name: Agent check
+        run: |
+          set +e
+          uv run python scripts/agent_check.py
+          code=$?
+          if [ "$code" -eq 78 ]; then
+            echo "::warning::E2E agent check skipped: no free model available"
+            exit 0
+          fi
+          exit "$code"

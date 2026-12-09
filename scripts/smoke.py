@@ -1,4 +1,4 @@
-"""End-to-end smoke test for the py-brave-mcp stdio server.
+"""End-to-end smoke test for the roamr-mcp stdio server.
 
 Drives the real server over stdio plus its shared headless daemon (a headed Brave
 on a private Xvfb display) and the admin CLI in subprocesses, verifying the public
@@ -6,11 +6,15 @@ behaviour of the 19 ``brave_*`` tools against a live browser (Part A) and the
 multi-client shared-daemon lifecycle (Parts B and C).
 
 Requires ``uv`` and ``brave-browser`` on PATH and network access to
-``search.brave.com``. Standalone: imports only the standard library and ``mcp``.
+``search.brave.com``. Pass ``--offline`` to skip the internet checks (the Brave
+Search open/read, the throttle check and controlFilter) and use a locally served
+page instead, so no network access is needed in offline mode. Standalone: imports
+only the standard library and ``mcp``.
 """
 
 from __future__ import annotations
 
+import argparse
 import asyncio
 import base64
 import contextlib
@@ -34,8 +38,8 @@ from mcp import ClientSession, StdioServerParameters, types
 from mcp.client.stdio import stdio_client
 from mcp.types import RequestParamsMeta
 
-from py_brave_mcp.local_view import virtual_url
-from py_brave_mcp.search_engines import SEARCH_NOTE
+from roamr_mcp.local_view import virtual_url
+from roamr_mcp.search_engines import SEARCH_NOTE
 
 REPO = Path(__file__).resolve().parent.parent
 
@@ -494,7 +498,7 @@ async def _run_cli(env: dict[str, str], *args: str) -> tuple[int, str]:
         "run",
         "--directory",
         str(REPO),
-        "py-brave-mcp",
+        "roamr-mcp",
         *args,
         env=env,
         stdout=asyncio.subprocess.PIPE,
@@ -505,13 +509,13 @@ async def _run_cli(env: dict[str, str], *args: str) -> tuple[int, str]:
 
 
 def _is_our_daemon(pid: int) -> bool:
-    """True if /proc/<pid>/cmdline identifies a py_brave_mcp bridge daemon."""
+    """True if /proc/<pid>/cmdline identifies a roamr_mcp bridge daemon."""
     try:
         raw = Path(f"/proc/{pid}/cmdline").read_bytes()
     except OSError:
         return False
     parts = [p for p in raw.split(b"\0") if p]
-    return any(b"py_brave_mcp" in p for p in parts) and any(b"--bridge" in p for p in parts)
+    return any(b"roamr_mcp" in p for p in parts) and any(b"--bridge" in p for p in parts)
 
 
 async def _terminate_daemon(pid: int) -> None:
@@ -622,10 +626,12 @@ async def _check_leftovers(desc: set[int], checker: Checker) -> None:
         checker.check("no leftover descendant processes", True)
 
 
-async def _run_checks(env: dict[str, str], http_url: str, checker: Checker, tmp: Path) -> tuple[int | None, set[int]]:
+async def _run_checks(
+    env: dict[str, str], http_url: str, checker: Checker, tmp: Path, offline: bool = False
+) -> tuple[int | None, set[int]]:
     params = StdioServerParameters(
         command="uv",
-        args=["run", "--directory", str(REPO), "py-brave-mcp"],
+        args=["run", "--directory", str(REPO), "roamr-mcp"],
         env=env,
     )
     daemon_pid: int | None = None
@@ -660,74 +666,91 @@ async def _run_checks(env: dict[str, str], http_url: str, checker: Checker, tmp:
         checker.check("blocked open -> error", blocked_ok)
 
         # (d) Brave Search open + read
-        search_open = await session.call_tool("brave_open", {"url": "https://search.brave.com/search?q=python"})
-        search_tab = _tab_id(search_open)
-
-        status = await session.call_tool("brave_status", {})
-        _ = _json(status).get("display")
-
         read_data: dict[str, Any] = {}
-        for _ in range(READ_ATTEMPTS):
-            read_res = await session.call_tool("brave_read", {"tabId": search_tab, "maxChars": 6000})
-            if not read_res.is_error:
-                read_data = _json(read_res)
-                if read_data.get("charsTotal", 0) > 1000:
-                    break
-            await asyncio.sleep(READ_RETRY_SECONDS)
+        if offline:
+            # Offline: serve a local page as search_tab so the checks that reuse it
+            # (screenshot, eval) still run; skip only the internet-dependent checks.
+            local_search_open = await session.call_tool("brave_open", {"url": http_url + "a"})
+            search_tab = _tab_id(local_search_open)
+            for label in (
+                "brave search open + read",
+                "brave search read has note and no botCheck",
+                "three rapid Brave opens throttled",
+                "brave search controlFilter",
+            ):
+                print(f"SKIP: {label} (offline)")
+        else:
+            search_open = await session.call_tool("brave_open", {"url": "https://search.brave.com/search?q=python"})
+            search_tab = _tab_id(search_open)
 
-        chars_ok = read_data.get("charsTotal", 0) > 1000
-        captcha_ok = "captcha" not in str(read_data.get("text", "")).lower()
-        checker.check(
-            "brave search open + read",
-            chars_ok and captcha_ok,
-            f"charsTotal={read_data.get('charsTotal')}",
-        )
+            status = await session.call_tool("brave_status", {})
+            _ = _json(status).get("display")
 
-        note_ok = read_data.get("note") == SEARCH_NOTE
-        botcheck_ok = read_data.get("botCheck") is not True
-        checker.check(
-            "brave search read has note and no botCheck",
-            note_ok and botcheck_ok,
-            f"note={read_data.get('note')!r} botCheck={read_data.get('botCheck')!r}",
-        )
+            for _ in range(READ_ATTEMPTS):
+                read_res = await session.call_tool("brave_read", {"tabId": search_tab, "maxChars": 6000})
+                if not read_res.is_error:
+                    read_data = _json(read_res)
+                    if read_data.get("charsTotal", 0) > 1000:
+                        break
+                await asyncio.sleep(READ_RETRY_SECONDS)
 
-        throttle_start = time.monotonic()
-        throttle_tabs: list[str] = []
-        for i in range(3):
-            opened = await session.call_tool("brave_open", {"url": f"https://search.brave.com/search?q=throttle{i}"})
-            throttle_tabs.append(_tab_id(opened))
-        throttle_elapsed = time.monotonic() - throttle_start
-        throttle_ok = all(tab for tab in throttle_tabs) and throttle_elapsed >= 3.8
-        checker.check(
-            "three rapid Brave opens throttled",
-            throttle_ok,
-            f"elapsed={throttle_elapsed:.1f}s tabs={throttle_tabs}",
-        )
-        for tab in throttle_tabs:
-            if tab:
-                await session.call_tool("brave_close", {"tabId": tab})
-
-        filter_res = await session.call_tool("brave_read", {"tabId": search_tab, "controlFilter": CONTROL_FILTER_TERM})
-        filter_ok = False
-        filter_detail = CONTROL_FILTER_TERM
-        if not filter_res.is_error:
-            filter_data = _json(filter_res)
-            filtered = filter_data.get("controls")
-            filtered_total = filter_data.get("controlsTotal", 0)
-            unfiltered_total = read_data.get("controlsTotal", 0)
-            term = CONTROL_FILTER_TERM.lower()
-            # Every returned control must match the term, and the filter must actually narrow the list.
-            filter_ok = (
-                isinstance(filtered, list)
-                and len(filtered) >= 1
-                and all(
-                    isinstance(c, dict) and term in f"{c.get('label', '')} {c.get('context') or ''}".lower()
-                    for c in filtered
-                )
-                and 1 <= filtered_total < unfiltered_total
+            chars_ok = read_data.get("charsTotal", 0) > 1000
+            captcha_ok = "captcha" not in str(read_data.get("text", "")).lower()
+            checker.check(
+                "brave search open + read",
+                chars_ok and captcha_ok,
+                f"charsTotal={read_data.get('charsTotal')}",
             )
-            filter_detail = f"filtered={filtered_total} unfiltered={unfiltered_total}"
-        checker.check("brave search controlFilter", filter_ok, filter_detail)
+
+            note_ok = read_data.get("note") == SEARCH_NOTE
+            botcheck_ok = read_data.get("botCheck") is not True
+            checker.check(
+                "brave search read has note and no botCheck",
+                note_ok and botcheck_ok,
+                f"note={read_data.get('note')!r} botCheck={read_data.get('botCheck')!r}",
+            )
+
+            throttle_start = time.monotonic()
+            throttle_tabs: list[str] = []
+            for i in range(3):
+                opened = await session.call_tool(
+                    "brave_open", {"url": f"https://search.brave.com/search?q=throttle{i}"}
+                )
+                throttle_tabs.append(_tab_id(opened))
+            throttle_elapsed = time.monotonic() - throttle_start
+            throttle_ok = all(tab for tab in throttle_tabs) and throttle_elapsed >= 3.8
+            checker.check(
+                "three rapid Brave opens throttled",
+                throttle_ok,
+                f"elapsed={throttle_elapsed:.1f}s tabs={throttle_tabs}",
+            )
+            for tab in throttle_tabs:
+                if tab:
+                    await session.call_tool("brave_close", {"tabId": tab})
+
+            filter_res = await session.call_tool(
+                "brave_read", {"tabId": search_tab, "controlFilter": CONTROL_FILTER_TERM}
+            )
+            filter_ok = False
+            filter_detail = CONTROL_FILTER_TERM
+            if not filter_res.is_error:
+                filter_data = _json(filter_res)
+                filtered = filter_data.get("controls")
+                filtered_total = filter_data.get("controlsTotal", 0)
+                unfiltered_total = read_data.get("controlsTotal", 0)
+                term = CONTROL_FILTER_TERM.lower()
+                # Every returned control must match the term, and the filter must actually narrow the list.
+                filter_ok = (
+                    isinstance(filtered, list)
+                    and len(filtered) >= 1
+                    and all(
+                        isinstance(c, dict) and term in f"{c.get('label', '')} {c.get('context') or ''}".lower()
+                        for c in filtered
+                    )
+                    and 1 <= filtered_total < unfiltered_total
+                )
+                filter_detail = f"filtered={filtered_total} unfiltered={unfiltered_total}"
+            checker.check("brave search controlFilter", filter_ok, filter_detail)
 
         # (e) click a ref: read the local /click page's button, click its ref, and check the page's
         # own onclick marker (needs debug on for brave_eval)
@@ -1211,7 +1234,7 @@ async def _run_checks(env: dict[str, str], http_url: str, checker: Checker, tmp:
         checker.check("brave_save_screenshot refuses ../", refuse_ok)
 
         # (q) audit trail writes when enabled
-        audit_root = tmp / "home" / ".local" / "share" / "py-brave-mcp" / "screenshots" / "_audit"
+        audit_root = tmp / "home" / ".local" / "share" / "roamr-mcp" / "screenshots" / "_audit"
         pngs = list(audit_root.rglob("*.png")) if audit_root.is_dir() else []
         indexes = list(audit_root.rglob("index.txt")) if audit_root.is_dir() else []
         index_text = "".join(p.read_text(encoding="utf-8", errors="replace") for p in indexes)
@@ -1340,7 +1363,7 @@ async def _run_checks(env: dict[str, str], http_url: str, checker: Checker, tmp:
 async def _run_part_b(env: dict[str, str], http_url: str, checker: Checker) -> None:
     params = StdioServerParameters(
         command="uv",
-        args=["run", "--directory", str(REPO), "py-brave-mcp"],
+        args=["run", "--directory", str(REPO), "roamr-mcp"],
         env=env,
     )
     daemon_a: int | None = None
@@ -1428,7 +1451,7 @@ async def _run_part_b(env: dict[str, str], http_url: str, checker: Checker) -> N
 async def _run_part_c(env: dict[str, str], http_url: str, checker: Checker) -> None:
     params = StdioServerParameters(
         command="uv",
-        args=["run", "--directory", str(REPO), "py-brave-mcp"],
+        args=["run", "--directory", str(REPO), "roamr-mcp"],
         env=env,
     )
     meta_a = _meta("session-A")
@@ -1485,7 +1508,15 @@ async def _run_part_c(env: dict[str, str], http_url: str, checker: Checker) -> N
 
 
 async def main() -> None:
-    tmp = Path(tempfile.mkdtemp(prefix="py-brave-mcp-smoke-"))
+    parser = argparse.ArgumentParser(description="End-to-end smoke test for the roamr-mcp stdio server.")
+    parser.add_argument(
+        "--offline",
+        action="store_true",
+        help="skip the checks that contact the internet (Brave Search open/read, throttle, controlFilter)",
+    )
+    args = parser.parse_args()
+
+    tmp = Path(tempfile.mkdtemp(prefix="roamr-mcp-smoke-"))
     checker = Checker()
     server: HTTPServer | None = None
     daemon_pid: int | None = None
@@ -1499,7 +1530,7 @@ async def main() -> None:
         ).encode()
         server, http_url = _start_http_server()
 
-        daemon_pid, desc = await _run_checks(env, http_url, checker, tmp)
+        daemon_pid, desc = await _run_checks(env, http_url, checker, tmp, offline=args.offline)
         if daemon_pid is not None:
             await _terminate_daemon(daemon_pid)
             daemon_pid = None

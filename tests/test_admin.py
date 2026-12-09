@@ -1,7 +1,6 @@
-"""Tests for py_brave_mcp.admin (the block and debug CLI commands).
+"""Tests for roamr_mcp.admin (the block and debug CLI commands).
 
-Ports the ``block`` and ``debug`` branches of brave-mcp/src/server.mjs (lines 22-48).
-The Python port has no "mode" command, no agent profile and no front-tab lookup, so
+There is no "mode" command, no agent profile and no front-tab lookup, so
 ``block add`` without a domain is a usage error. Every test points BRAVE_MCP_SETTINGS
 at tmp_path via monkeypatch; the real ~/.config is never touched.
 """
@@ -11,14 +10,14 @@ from pathlib import Path
 
 import pytest
 
-from py_brave_mcp.admin import main
+from roamr_mcp.admin import main
 
 _BLOCK_USAGE = "Usage: block [add <domain> | remove <domain>]\n"
 _DEBUG_USAGE = "Usage: debug [on | off]\n"
-_MAIN_USAGE = "Usage: py-brave-mcp [block [add <domain> | remove <domain>] | debug [on | off]]\n"
+_MAIN_USAGE = "Usage: roamr-mcp [block [add <domain> | remove <domain>] | debug [on | off]]\n"
 _DEBUG_ON = (
     "Debug tools ON: agents can read console and network logs and run JavaScript in agent tabs. "
-    "Switch off with: py-brave-mcp debug off\n"
+    "Switch off with: roamr-mcp debug off\n"
 )
 
 

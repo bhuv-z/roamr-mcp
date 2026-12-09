@@ -1,7 +1,6 @@
-"""Tests for py_brave_mcp.settings.
+"""Tests for roamr_mcp.settings.
 
-Ports the first five tests of brave-mcp/test/control.test.mjs; the control page,
-agent mode and profile do not exist in the Python port, so isControl cases use
+The control page, agent mode and profile do not exist here, so isControl cases use
 is_local_port with a devtools port (9222) instead of the control port 47821.
 """
 
@@ -12,7 +11,7 @@ from pathlib import Path
 
 import pytest
 
-from py_brave_mcp.settings import (
+from roamr_mcp.settings import (
     Settings,
     SettingsError,
     agent_visible,
@@ -227,7 +226,7 @@ def test_failed_write_reraises_original_error_and_leaves_no_temp(
     def boom(*args: object, **kwargs: object) -> int:
         raise PermissionError("denied")
 
-    monkeypatch.setattr("py_brave_mcp.settings.os.open", boom)
+    monkeypatch.setattr("roamr_mcp.settings.os.open", boom)
     # The temp file was never created: cleanup must tolerate that and not mask the real error.
     with pytest.raises(PermissionError, match="denied"):
         update_settings(lambda settings: None, tmp_path / "settings.json")
@@ -263,7 +262,7 @@ def test_settings_path_honours_env_var(monkeypatch: pytest.MonkeyPatch, tmp_path
 def test_settings_path_default(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     monkeypatch.delenv("BRAVE_MCP_SETTINGS", raising=False)
     monkeypatch.setenv("HOME", str(tmp_path))
-    assert settings_path() == tmp_path / ".config" / "py-brave-mcp" / "settings.json"
+    assert settings_path() == tmp_path / ".config" / "roamr-mcp" / "settings.json"
 
 
 def test_agent_visible_malformed_url_fails_closed() -> None:
