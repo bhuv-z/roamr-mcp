@@ -1,8 +1,8 @@
-"""Tests for py_brave_mcp.search_engines (no real sleeping)."""
+"""Tests for roamr_mcp.search_engines (no real sleeping)."""
 
 import pytest
 
-from py_brave_mcp.search_engines import (
+from roamr_mcp.search_engines import (
     ALL_COOLING,
     BLOCK_MESSAGE,
     BOTCHECK_HINT,

@@ -4,8 +4,8 @@ from pathlib import Path
 
 import pytest
 
-from py_brave_mcp import local_view
-from py_brave_mcp.local_view import (
+from roamr_mcp import local_view
+from roamr_mcp.local_view import (
     MAX_BODY_BYTES,
     TEMP_ROOT,
     VIEW_DENIED,
@@ -92,11 +92,11 @@ def test_virtual_path_unquotes_once() -> None:
 
 
 def test_virtual_path_rejects_others() -> None:
-    assert virtual_path("http://local.py-brave-mcp.invalid/x") is None
+    assert virtual_path("http://local.roamr-mcp.invalid/x") is None
     assert virtual_path("https://example.com/x") is None
     assert virtual_path(VIRTUAL_ORIGIN) is None
     assert not is_virtual_origin("https://example.com/")
-    assert not is_virtual_origin("http://local.py-brave-mcp.invalid/")
+    assert not is_virtual_origin("http://local.roamr-mcp.invalid/")
     assert not is_virtual_origin("https://[bad/")
     assert virtual_path("https://[bad/") is None
     assert file_url_to_path("file://[bad/x") is None

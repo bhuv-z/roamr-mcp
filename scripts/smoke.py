@@ -1,4 +1,4 @@
-"""End-to-end smoke test for the py-brave-mcp stdio server.
+"""End-to-end smoke test for the roamr-mcp stdio server.
 
 Drives the real server over stdio plus its shared headless daemon (a headed Brave
 on a private Xvfb display) and the admin CLI in subprocesses, verifying the public
@@ -38,8 +38,8 @@ from mcp import ClientSession, StdioServerParameters, types
 from mcp.client.stdio import stdio_client
 from mcp.types import RequestParamsMeta
 
-from py_brave_mcp.local_view import virtual_url
-from py_brave_mcp.search_engines import SEARCH_NOTE
+from roamr_mcp.local_view import virtual_url
+from roamr_mcp.search_engines import SEARCH_NOTE
 
 REPO = Path(__file__).resolve().parent.parent
 
@@ -498,7 +498,7 @@ async def _run_cli(env: dict[str, str], *args: str) -> tuple[int, str]:
         "run",
         "--directory",
         str(REPO),
-        "py-brave-mcp",
+        "roamr-mcp",
         *args,
         env=env,
         stdout=asyncio.subprocess.PIPE,
@@ -509,13 +509,13 @@ async def _run_cli(env: dict[str, str], *args: str) -> tuple[int, str]:
 
 
 def _is_our_daemon(pid: int) -> bool:
-    """True if /proc/<pid>/cmdline identifies a py_brave_mcp bridge daemon."""
+    """True if /proc/<pid>/cmdline identifies a roamr_mcp bridge daemon."""
     try:
         raw = Path(f"/proc/{pid}/cmdline").read_bytes()
     except OSError:
         return False
     parts = [p for p in raw.split(b"\0") if p]
-    return any(b"py_brave_mcp" in p for p in parts) and any(b"--bridge" in p for p in parts)
+    return any(b"roamr_mcp" in p for p in parts) and any(b"--bridge" in p for p in parts)
 
 
 async def _terminate_daemon(pid: int) -> None:
@@ -631,7 +631,7 @@ async def _run_checks(
 ) -> tuple[int | None, set[int]]:
     params = StdioServerParameters(
         command="uv",
-        args=["run", "--directory", str(REPO), "py-brave-mcp"],
+        args=["run", "--directory", str(REPO), "roamr-mcp"],
         env=env,
     )
     daemon_pid: int | None = None
@@ -1234,7 +1234,7 @@ async def _run_checks(
         checker.check("brave_save_screenshot refuses ../", refuse_ok)
 
         # (q) audit trail writes when enabled
-        audit_root = tmp / "home" / ".local" / "share" / "py-brave-mcp" / "screenshots" / "_audit"
+        audit_root = tmp / "home" / ".local" / "share" / "roamr-mcp" / "screenshots" / "_audit"
         pngs = list(audit_root.rglob("*.png")) if audit_root.is_dir() else []
         indexes = list(audit_root.rglob("index.txt")) if audit_root.is_dir() else []
         index_text = "".join(p.read_text(encoding="utf-8", errors="replace") for p in indexes)
@@ -1363,7 +1363,7 @@ async def _run_checks(
 async def _run_part_b(env: dict[str, str], http_url: str, checker: Checker) -> None:
     params = StdioServerParameters(
         command="uv",
-        args=["run", "--directory", str(REPO), "py-brave-mcp"],
+        args=["run", "--directory", str(REPO), "roamr-mcp"],
         env=env,
     )
     daemon_a: int | None = None
@@ -1451,7 +1451,7 @@ async def _run_part_b(env: dict[str, str], http_url: str, checker: Checker) -> N
 async def _run_part_c(env: dict[str, str], http_url: str, checker: Checker) -> None:
     params = StdioServerParameters(
         command="uv",
-        args=["run", "--directory", str(REPO), "py-brave-mcp"],
+        args=["run", "--directory", str(REPO), "roamr-mcp"],
         env=env,
     )
     meta_a = _meta("session-A")
@@ -1508,7 +1508,7 @@ async def _run_part_c(env: dict[str, str], http_url: str, checker: Checker) -> N
 
 
 async def main() -> None:
-    parser = argparse.ArgumentParser(description="End-to-end smoke test for the py-brave-mcp stdio server.")
+    parser = argparse.ArgumentParser(description="End-to-end smoke test for the roamr-mcp stdio server.")
     parser.add_argument(
         "--offline",
         action="store_true",
@@ -1516,7 +1516,7 @@ async def main() -> None:
     )
     args = parser.parse_args()
 
-    tmp = Path(tempfile.mkdtemp(prefix="py-brave-mcp-smoke-"))
+    tmp = Path(tempfile.mkdtemp(prefix="roamr-mcp-smoke-"))
     checker = Checker()
     server: HTTPServer | None = None
     daemon_pid: int | None = None

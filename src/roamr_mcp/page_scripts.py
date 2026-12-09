@@ -1,14 +1,13 @@
-# ruff: noqa: E501, RUF001 - the JavaScript source must stay byte-identical to brave-mcp
-"""Page-side scripts copied verbatim from brave-mcp/src/browser.mjs.
+# ruff: noqa: E501, RUF001 - the JavaScript source must stay byte-identical
+"""Page-side scripts injected into the page to inspect and interact with it.
 
 ``DESCRIBE`` is the JS ``describe`` arrow function, ``COLLECT_FN`` the ``collect``
 function and ``CONTROLS`` the selector string. They must stay byte-identical to
 the originals (apart from what Python string literals require) so the CDP
-evaluation behaves exactly like the Node server. Any change there has to be
-reflected here.
+evaluation behaves consistently. Any change there has to be reflected here.
 
 ``COLLECT`` is the expression actually evaluated in the page: it inlines both
-functions and the JSON-encoded selector, exactly like the Node template literal
+functions and the JSON-encoded selector, exactly like the template literal
 ``(${collect})(${describe}, ${JSON.stringify(CONTROLS)})``.
 """
 
@@ -62,7 +61,7 @@ CONTROLS = "button,a[href],input:not([type=hidden]),textarea,select,summary,[rol
 
 COLLECT = f"({COLLECT_FN})({DESCRIBE}, {json.dumps(CONTROLS)})"
 
-# Python-only addition (NOT from the Node original brave-mcp/src/browser.mjs):
+# Python-only addition (not in the JS original):
 # serializes the live DOM with hidden/password input values removed.
 SOURCE = """(() => {
   const clone = document.documentElement.cloneNode(true);

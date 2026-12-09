@@ -1,11 +1,10 @@
-"""Tests for py_brave_mcp.browser.
+"""Tests for roamr_mcp.browser.
 
-Ports the applicable Node tests of brave-mcp/test/browser.test.mjs (element
-references, settle, closing user tabs, debug tools) and adds contract tests for
-status, URL rejection, key names, unknown methods, the missing-binary hint, the
-per-session contexts (idle and cap eviction), the visited map and tab cap, the
-history action, the measured viewport and the page scripts. No real browser is used; the
-Playwright layer is replaced with small fakes.
+Covers element references, settle, closing user tabs, debug tools, and contract
+tests for status, URL rejection, key names, unknown methods, the missing-binary
+hint, the per-session contexts (idle and cap eviction), the visited map and tab
+cap, the history action, the measured viewport and the page scripts. No real
+browser is used; the Playwright layer is replaced with small fakes.
 """
 
 import asyncio
@@ -19,7 +18,7 @@ from urllib.parse import quote
 
 import pytest
 
-from py_brave_mcp.browser import (
+from roamr_mcp.browser import (
     API_VERSION,
     CHANGED,
     HIDDEN,
@@ -30,10 +29,10 @@ from py_brave_mcp.browser import (
     _session_hash,
     _visit_key,
 )
-from py_brave_mcp.local_view import TEMP_ROOT, VIEW_DENIED, VIRTUAL_ORIGIN, file_url, virtual_url
-from py_brave_mcp.page_scripts import SOURCE
-from py_brave_mcp.search_engines import SEARCH_NOTE
-from py_brave_mcp.settings import agent_visible
+from roamr_mcp.local_view import TEMP_ROOT, VIEW_DENIED, VIRTUAL_ORIGIN, file_url, virtual_url
+from roamr_mcp.page_scripts import SOURCE
+from roamr_mcp.search_engines import SEARCH_NOTE
+from roamr_mcp.settings import agent_visible
 
 
 def _stub_page_sess(result: Any) -> Any:
@@ -341,7 +340,7 @@ async def test_tabs_are_per_session(monkeypatch: pytest.MonkeyPatch, tmp_path: A
 
 async def test_tab_cap_closes_lru_and_reports_closed_tab(monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> None:
     _settings(monkeypatch, tmp_path, "{}")
-    monkeypatch.setattr("py_brave_mcp.browser._TAB_CAP", 3)
+    monkeypatch.setattr("roamr_mcp.browser._TAB_CAP", 3)
     brave = Brave(headless=True)
     pages: list[Any] = [_FakeTab(f"https://example.com/{i}?token=secret{i}", f"T{i}") for i in range(5)]
     sess = _fake_session(context=_FakeContext(pages))
@@ -455,7 +454,7 @@ async def test_trace_redacts_submitted_url(monkeypatch: pytest.MonkeyPatch) -> N
 
 
 async def test_idle_context_is_evicted_and_forgotten(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr("py_brave_mcp.browser._IDLE_SECONDS", 0.000001)
+    monkeypatch.setattr("roamr_mcp.browser._IDLE_SECONDS", 0.000001)
     brave = Brave(headless=True)
     idle = _fake_session()
     idle.last_used = time.monotonic() - 10
@@ -468,7 +467,7 @@ async def test_idle_context_is_evicted_and_forgotten(monkeypatch: pytest.MonkeyP
 
 
 async def test_cap_eviction_marks_session_expired(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr("py_brave_mcp.browser._MAX_CONTEXTS", 2)
+    monkeypatch.setattr("roamr_mcp.browser._MAX_CONTEXTS", 2)
     brave = Brave(headless=True)
     now = time.monotonic()
     a = _fake_session()
@@ -572,7 +571,7 @@ async def test_capture_clip_scale_is_effective_scale_over_dpr() -> None:
 
 async def test_shot_reports_measured_scale_and_size(monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> None:
     _settings(monkeypatch, tmp_path, "{}")
-    monkeypatch.setattr("py_brave_mcp.browser.embeds_forbidden", lambda *a, **k: False)
+    monkeypatch.setattr("roamr_mcp.browser.embeds_forbidden", lambda *a, **k: False)
     brave = Brave(headless=True)
     monkeypatch.setattr(brave, "_visible", lambda url, settings: True)
     page = _FakeShotPage(2560, 1440, 1.0)
@@ -592,7 +591,7 @@ async def test_shot_reports_measured_scale_and_size(monkeypatch: pytest.MonkeyPa
 
 async def test_save_shot_native_by_default_and_width_capped(monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> None:
     _settings(monkeypatch, tmp_path, "{}")
-    monkeypatch.setattr("py_brave_mcp.browser.embeds_forbidden", lambda *a, **k: False)
+    monkeypatch.setattr("roamr_mcp.browser.embeds_forbidden", lambda *a, **k: False)
     brave = Brave(headless=True)
     page = _FakeShotPage(1600, 900, 1.0)
     _, w, h = await brave._save_shot(page, full_page=False, width=None, fmt="png")  # type: ignore[arg-type]
@@ -624,7 +623,7 @@ async def test_zoom_env_is_ignored_with_one_warning(
     def fail_start() -> Any:
         raise _Boom
 
-    monkeypatch.setattr("py_brave_mcp.browser.async_playwright", fail_start)
+    monkeypatch.setattr("roamr_mcp.browser.async_playwright", fail_start)
     for _ in range(2):
         with pytest.raises(_Boom):
             await brave._launch()
@@ -737,7 +736,7 @@ async def test_save_screenshot_refuses_embeds_blocked(monkeypatch: pytest.Monkey
     monkeypatch.setattr(brave, "_session_context", _stub_session(_fake_session()))
     monkeypatch.setattr(brave, "page", _stub_page_sess(FakePage()))
     # guards browser.py _save_shot: `if embeds_forbidden(...): raise BrowserError(...)` (real _save_shot runs)
-    monkeypatch.setattr("py_brave_mcp.browser.embeds_forbidden", lambda *a, **k: True)
+    monkeypatch.setattr("roamr_mcp.browser.embeds_forbidden", lambda *a, **k: True)
     with pytest.raises(BrowserError, match="embeds a site blocked"):
         await brave.call(
             "save_screenshot", {"tabId": "t", "path": "a.png"}, session="s", screenshot_dirs=[str(tmp_path)]
@@ -761,7 +760,7 @@ async def test_save_screenshot_wiring_fullpage_overwrite_jpeg(monkeypatch: pytes
 
     monkeypatch.setattr(brave, "_save_shot", save_shot)
     # guards browser.py save_screenshot: fullPage/overwrite pass-through and extension -> fmt mapping
-    monkeypatch.setattr("py_brave_mcp.browser.write_screenshot", write)
+    monkeypatch.setattr("roamr_mcp.browser.write_screenshot", write)
     dirs = [str(tmp_path)]
     await brave.call(
         "save_screenshot",
@@ -869,7 +868,7 @@ def test_screenshot_log_env_flag_is_parsed(monkeypatch: pytest.MonkeyPatch) -> N
 
 async def test_shot_audits_only_when_screenshot_log_on(monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> None:
     _settings(monkeypatch, tmp_path, "{}")
-    monkeypatch.setattr("py_brave_mcp.browser.embeds_forbidden", lambda *a, **k: False)
+    monkeypatch.setattr("roamr_mcp.browser.embeds_forbidden", lambda *a, **k: False)
     brave = Brave(headless=True)
     monkeypatch.setattr(brave, "_visible", lambda url, settings: True)
     page = _FakeShotPage(2560, 1440, 1.0)
@@ -896,7 +895,7 @@ def test_audit_screenshot_writes_png_and_index(monkeypatch: pytest.MonkeyPatch, 
     brave._screenshot_log = True
     page: Any = _AuditPage()
     brave._audit_screenshot("sess-key", page, b"PNGDATA")
-    default = tmp_path / ".local" / "share" / "py-brave-mcp" / "screenshots"
+    default = tmp_path / ".local" / "share" / "roamr-mcp" / "screenshots"
     audit_dir = default / "_audit" / datetime.now(UTC).strftime("%Y-%m-%d") / _session_hash("sess-key")
     assert (audit_dir / "000.png").read_bytes() == b"PNGDATA"
     index = (audit_dir / "index.txt").read_text()
@@ -914,9 +913,9 @@ def test_audit_screenshot_failure_is_swallowed(
     def boom(root: Any, parts: list[str], filename: str, data: bytes, *, overwrite: bool) -> Any:
         raise OSError("boom")
 
-    monkeypatch.setattr("py_brave_mcp.browser.write_screenshot", boom)
+    monkeypatch.setattr("roamr_mcp.browser.write_screenshot", boom)
     page: Any = _AuditPage()
-    with caplog.at_level(logging.ERROR, logger="py_brave_mcp.browser"):
+    with caplog.at_level(logging.ERROR, logger="roamr_mcp.browser"):
         brave._audit_screenshot("sess-key", page, b"x")
     assert any("audit screenshot write failed" in rec.getMessage() for rec in caplog.records)
 
@@ -1051,7 +1050,7 @@ class _FakeCoordPage(_FakeEvalPage):
 def _coord_brave(monkeypatch: pytest.MonkeyPatch, page: Any) -> Brave:
     brave = Brave(headless=True)
     monkeypatch.setattr(brave, "page", _stub_page_sess(page))
-    monkeypatch.setattr("py_brave_mcp.browser.embeds_forbidden", lambda *a, **k: False)
+    monkeypatch.setattr("roamr_mcp.browser.embeds_forbidden", lambda *a, **k: False)
     return brave
 
 
@@ -1087,7 +1086,7 @@ async def test_point_without_screenshot_uses_css_pixels(monkeypatch: pytest.Monk
 
 async def test_shot_stores_scale_and_save_shot_does_not(monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> None:
     _settings(monkeypatch, tmp_path, "{}")
-    monkeypatch.setattr("py_brave_mcp.browser.embeds_forbidden", lambda *a, **k: False)
+    monkeypatch.setattr("roamr_mcp.browser.embeds_forbidden", lambda *a, **k: False)
     brave = Brave(headless=True)
     monkeypatch.setattr(brave, "_visible", lambda url, settings: True)
     page = _FakeShotPage(2560, 1440, 1.0)
@@ -1132,7 +1131,7 @@ class FakeRoute:
 
 def _local_brave(monkeypatch: pytest.MonkeyPatch, root: Any, *, allow: bool = True) -> Brave:
     brave = Brave(headless=True)
-    monkeypatch.setattr("py_brave_mcp.browser.view_roots", lambda cwd=None, view_dirs=None: [root.resolve()])
+    monkeypatch.setattr("roamr_mcp.browser.view_roots", lambda cwd=None, view_dirs=None: [root.resolve()])
 
     async def gate(_request: Any) -> bool:
         return allow
@@ -1143,7 +1142,7 @@ def _local_brave(monkeypatch: pytest.MonkeyPatch, root: Any, *, allow: bool = Tr
 
 def _open_brave(monkeypatch: pytest.MonkeyPatch, root: Any) -> Brave:
     brave = Brave(headless=True)
-    monkeypatch.setattr("py_brave_mcp.browser.view_roots", lambda cwd=None, view_dirs=None: [root.resolve()])
+    monkeypatch.setattr("roamr_mcp.browser.view_roots", lambda cwd=None, view_dirs=None: [root.resolve()])
     return brave
 
 
@@ -1194,7 +1193,7 @@ async def test_route_local_serves_html(monkeypatch: pytest.MonkeyPatch, tmp_path
 
 async def test_route_local_oversize_body_is_404(monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> None:
     (tmp_path / "a.html").write_bytes(b"x" * 200_000)
-    monkeypatch.setattr("py_brave_mcp.browser.MAX_BODY_BYTES", 100_000)
+    monkeypatch.setattr("roamr_mcp.browser.MAX_BODY_BYTES", 100_000)
     brave = _local_brave(monkeypatch, tmp_path)
     route = FakeRoute(virtual_url(str(tmp_path.resolve() / "a.html")))
     await brave._route_local(_fake_session(), route)  # type: ignore[arg-type]
@@ -1221,7 +1220,7 @@ def test_open_target_refusals_are_path_free(monkeypatch: pytest.MonkeyPatch, tmp
 
 
 def test_open_target_roots_are_per_session(monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> None:
-    monkeypatch.setattr("py_brave_mcp.local_view.TEMP_ROOT", tmp_path / "temp")
+    monkeypatch.setattr("roamr_mcp.local_view.TEMP_ROOT", tmp_path / "temp")
     dir_a = tmp_path / "a"
     dir_a.mkdir()
     dir_b = tmp_path / "b"
@@ -1236,7 +1235,7 @@ def test_open_target_roots_are_per_session(monkeypatch: pytest.MonkeyPatch, tmp_
 
 
 async def test_route_local_roots_are_per_session(monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> None:
-    monkeypatch.setattr("py_brave_mcp.local_view.TEMP_ROOT", tmp_path / "temp")
+    monkeypatch.setattr("roamr_mcp.local_view.TEMP_ROOT", tmp_path / "temp")
 
     async def gate(_request: Any) -> bool:
         return True
@@ -1350,7 +1349,7 @@ async def test_watch_records_redacted_network_and_caps_ring(monkeypatch: pytest.
     assert "auth=REDACTED" in log["network"][1]["url"]
     assert "SECRET" not in log["network"][1]["url"].replace("REDACTED", "")
     # guards browser.py push: `if len(list_) > _RING: del list_[0]`
-    monkeypatch.setattr("py_brave_mcp.browser._RING", 5)
+    monkeypatch.setattr("roamr_mcp.browser._RING", 5)
     log["network"].clear()
     for i in range(7):
         handlers["response"](response(f"https://x.example/{i}"))
@@ -1717,10 +1716,10 @@ async def test_read_probable_logs_once_with_redacted_url_and_no_body(
 ) -> None:
     brave = Brave(headless=True)
     url = "https://search.brave.com/search?q=cats&token=SECRETVALUE"
-    with caplog.at_level(logging.WARNING, logger="py_brave_mcp.browser"):
+    with caplog.at_level(logging.WARNING, logger="roamr_mcp.browser"):
         result = await _read(monkeypatch, brave, url, "sparse body text")
     assert result["probable"] is True
-    warnings = [r for r in caplog.records if r.name == "py_brave_mcp.browser" and r.levelno >= logging.WARNING]
+    warnings = [r for r in caplog.records if r.name == "roamr_mcp.browser" and r.levelno >= logging.WARNING]
     assert len(warnings) == 1
     message = warnings[0].getMessage()
     assert "Brave" in message
@@ -1948,7 +1947,7 @@ async def test_shot_rechecks_visibility_after_capture(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Any, mode: str
 ) -> None:
     _settings(monkeypatch, tmp_path, _BLOCKED)
-    monkeypatch.setattr("py_brave_mcp.browser.embeds_forbidden", lambda *a, **k: False)
+    monkeypatch.setattr("roamr_mcp.browser.embeds_forbidden", lambda *a, **k: False)
     brave = Brave(headless=True)
     page = _SwitchingShotPage(mode)
     with pytest.raises(BrowserError) as exc:
@@ -2057,8 +2056,8 @@ async def test_read_evicts_stale_and_over_cap_refs(monkeypatch: pytest.MonkeyPat
     assert "ref-stale" not in sess.refs
     assert stale.disposed == 1
 
-    monkeypatch.setattr("py_brave_mcp.browser._REF_TTL_MS", 10**12)
-    monkeypatch.setattr("py_brave_mcp.browser._REF_CAP", 1)
+    monkeypatch.setattr("roamr_mcp.browser._REF_TTL_MS", 10**12)
+    monkeypatch.setattr("roamr_mcp.browser._REF_CAP", 1)
     sess = _fake_session()
     handles = [_FakeElementHandle() for _ in range(3)]
     for i, handle in enumerate(handles):

@@ -1,6 +1,6 @@
 # Contributing
 
-This guide covers setup, checks, branches, tests, dependencies and releases for `py-brave-mcp`. The README is the reference for what the project does. See [SECURITY.md](SECURITY.md) for the security model.
+This guide covers setup, checks, branches, tests, dependencies and releases for `roamr-mcp`. The README is the reference for what the project does. See [SECURITY.md](SECURITY.md) for the security model.
 
 ## 1. Setup
 
@@ -39,7 +39,7 @@ The pre-commit hooks (`.pre-commit-config.yaml`) run on each commit:
 
 `main` should be protected: require a pull request and passing CI before merge. **The hooks are still the local enforcement.** Nothing stops a push that skipped them, so do not use `--no-verify`. If a hook fails, fix the cause.
 
-**Mutation testing (optional).** Run it with `uv run --with mutmut mutmut run`. The configuration is in `pyproject.toml` under `[tool.mutmut]`: it mutates `src/py_brave_mcp/helpers.py`, `settings.py`, `search_engines.py` and `local_view.py`, selects tests from `tests/`, and copies `src/` along. Results go in `mutants/`, which is git-ignored. mutmut is not a project dependency; `--with` installs it only for that run.
+**Mutation testing (optional).** Run it with `uv run --with mutmut mutmut run`. The configuration is in `pyproject.toml` under `[tool.mutmut]`: it mutates `src/roamr_mcp/helpers.py`, `settings.py`, `search_engines.py` and `local_view.py`, selects tests from `tests/`, and copies `src/` along. Results go in `mutants/`, which is git-ignored. mutmut is not a project dependency; `--with` installs it only for that run.
 
 ## 3. Branches and merging
 
@@ -62,7 +62,7 @@ The pre-commit hooks (`.pre-commit-config.yaml`) run on each commit:
 
   It needs Brave for Linux on your `PATH` (or `BRAVE_BIN`), Xvfb and network access to `search.brave.com`. `--offline` skips the Brave Search open/read, throttle and controlFilter checks and uses a local page instead.
 
-`scripts/agent_check.py` proves the chain end to end: it writes a page with a random token into a temp dir, configures OpenCode to allow only the `brave-headless` tools, and asks a free model (`deepseek-v4.1-flash-free`, `hy4-flash-free`, `nemotron-3.5-lightning-free`) to read the page and return the token. It exits 0 on a match, 1 on a real failure, and 78 when every free model is unavailable; the E2E workflow treats 78 as a neutral skip.
+`scripts/agent_check.py` proves the chain end to end: it writes a page with a random token into a temp dir, configures OpenCode to allow only the `roamr-headless` tools, and asks a free model (`deepseek-v4.1-flash-free`, `hy4-flash-free`, `nemotron-3.5-lightning-free`) to read the page and return the token. It exits 0 on a match, 1 on a real failure, and 78 when every free model is unavailable; the E2E workflow treats 78 as a neutral skip.
 
 ## 5. Dependency updates
 

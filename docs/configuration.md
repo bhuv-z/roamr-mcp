@@ -1,6 +1,6 @@
 # Configuration reference
 
-Reference material for `py-brave-mcp`: the daemon and session model, settings, local web pages, commands, environment variables, the Kiro-on-WSL2 setup and per-agent permissions. See [../README.md](../README.md) for the overview and install steps.
+Reference material for `roamr-mcp`: the daemon and session model, settings, local web pages, commands, environment variables, the Kiro-on-WSL2 setup and per-agent permissions. See [../README.md](../README.md) for the overview and install steps.
 
 ## Daemon and session model
 
@@ -10,11 +10,13 @@ Reference material for `py-brave-mcp`: the daemon and session model, settings, l
 - **Modes.** Visible by default. Set `BRAVE_MCP_HEADLESS=1`, or start the server with `--headless`, for headless mode. Headless mode runs a headed Brave on a private Xvfb display (see [Requirements](../README.md#requirements)).
 - **One shared daemon per mode.** Each mode has one shared background daemon. It exits 30 seconds after the last session disconnects.
 - **One call at a time.** The daemon handles all browser calls through one queue, so only one browser call runs at a time, across all sessions.
-- **API version.** The daemon and client speak API version 3. If the running daemon is outdated, the client reports `Shared Brave connection is outdated (API <n>, client expects <n>). Restart with: py-brave-mcp --stop`.
+- **API version.** The daemon and client speak API version 3. If the running daemon is outdated, the client reports `Shared Brave connection is outdated (API <n>, client expects <n>). Restart with: roamr-mcp --stop`.
 
 ## Settings
 
-The settings file is JSON. It is read from `~/.config/py-brave-mcp/settings.json`, or from the path in the environment variable `BRAVE_MCP_SETTINGS` if that is set.
+The settings file is JSON. It is read from `~/.config/roamr-mcp/settings.json`, or from the path in the environment variable `BRAVE_MCP_SETTINGS` if that is set.
+
+On first start, `roamr-mcp` moves any legacy `~/.config/py-brave-mcp/` and `~/.local/share/py-brave-mcp/` folders to the `roamr-mcp` names (a rename, never a copy or merge); if the new folder already exists or the old one cannot be moved, it is left in place and a warning is printed.
 
 It has exactly two keys:
 
@@ -39,7 +41,7 @@ Rules:
 
 ## Local web pages
 
-`brave_open` and `brave_navigate` accept a `file://` absolute path as well as an HTTP(S) URL. The server serves the file from an isolated virtual origin, `https://local.py-brave-mcp.invalid/…`, through Playwright request interception. There is no server process and no listening port.
+`brave_open` and `brave_navigate` accept a `file://` absolute path as well as an HTTP(S) URL. The server serves the file from an isolated virtual origin, `https://local.roamr-mcp.invalid/…`, through Playwright request interception. There is no server process and no listening port.
 
 Allowed roots, in order:
 
@@ -68,24 +70,24 @@ Terminal commands:
 
 | Command | What it does |
 |---|---|
-| `py-brave-mcp` | Runs the MCP server over stdio. MCP clients start this as a subprocess. |
-| `py-brave-mcp --headless` | Runs the server in headless mode (Xvfb). The flag overrides `BRAVE_MCP_HEADLESS`. |
-| `py-brave-mcp --bridge` | Runs the shared daemon for the current mode. |
-| `py-brave-mcp --stop` | Stops the shared daemon for the current mode (add `--headless`, or set `BRAVE_MCP_HEADLESS=1`, to stop the headless one). |
-| `py-brave-mcp block` | Lists the blocked domains. |
-| `py-brave-mcp block add <domain>` | Adds a domain to the blocklist. |
-| `py-brave-mcp block remove <domain>` | Removes a domain from the blocklist. |
-| `py-brave-mcp debug` | Shows whether the debug tools are on or off. |
-| `py-brave-mcp debug on` / `py-brave-mcp debug off` | Switches the debug tools (`brave_console`, `brave_network`, `brave_eval`) on or off. |
+| `roamr-mcp` | Runs the MCP server over stdio. MCP clients start this as a subprocess. |
+| `roamr-mcp --headless` | Runs the server in headless mode (Xvfb). The flag overrides `BRAVE_MCP_HEADLESS`. |
+| `roamr-mcp --bridge` | Runs the shared daemon for the current mode. |
+| `roamr-mcp --stop` | Stops the shared daemon for the current mode (add `--headless`, or set `BRAVE_MCP_HEADLESS=1`, to stop the headless one). |
+| `roamr-mcp block` | Lists the blocked domains. |
+| `roamr-mcp block add <domain>` | Adds a domain to the blocklist. |
+| `roamr-mcp block remove <domain>` | Removes a domain from the blocklist. |
+| `roamr-mcp debug` | Shows whether the debug tools are on or off. |
+| `roamr-mcp debug on` / `roamr-mcp debug off` | Switches the debug tools (`brave_console`, `brave_network`, `brave_eval`) on or off. |
 
 Environment variables:
 
 | Variable | Default | Purpose |
 |---|---|---|
 | `BRAVE_MCP_HEADLESS` | unset (visible mode) | Set to `1` for headless mode (Xvfb). Set to `0` or leave unset for visible mode. The `--headless` flag overrides it. |
-| `BRAVE_MCP_SETTINGS` | `~/.config/py-brave-mcp/settings.json` | Path to the settings JSON file. |
-| `BRAVE_MCP_UPLOAD_DIR` | `~/.local/share/py-brave-mcp/uploads` | Folder that uploads are read from. You must create it; uploads fail until it exists. |
-| `BRAVE_MCP_RUNTIME_DIR` | `/tmp/py-brave-mcp-<uid>` | Runtime directory holding the daemon socket. |
+| `BRAVE_MCP_SETTINGS` | `~/.config/roamr-mcp/settings.json` | Path to the settings JSON file. |
+| `BRAVE_MCP_UPLOAD_DIR` | `~/.local/share/roamr-mcp/uploads` | Folder that uploads are read from. You must create it; uploads fail until it exists. |
+| `BRAVE_MCP_RUNTIME_DIR` | `/tmp/roamr-mcp-<uid>` | Runtime directory holding the daemon socket. |
 | `BRAVE_BIN` | `brave-browser` found on `PATH` | Path to the Brave executable. |
 | `BRAVE_MCP_SCREENSHOT_DIRS` | unset | Colon-separated list of **absolute** folders that screenshots may be saved into. Empty and relative entries are ignored. If none remain, the default folder is used. |
 | `BRAVE_MCP_VIEW_DIRS` | unset | Colon-separated list of **absolute** folders that local `file://` pages may be served from, in addition to the system temp directory and the project folder. Empty and relative entries are ignored. See [Local web pages](#local-web-pages). |
@@ -100,13 +102,13 @@ For Kiro on Windows connected to WSL2, the MCP server must run inside the WSL2 U
 ```json
 {
   "mcpServers": {
-    "brave-visible": {
+    "roamr-visible": {
       "command": "wsl.exe",
-      "args": ["-d", "<distro>", "--exec", "/usr/bin/env", "BRAVE_MCP_HEADLESS=0", "/home/<user>/.local/bin/py-brave-mcp"]
+      "args": ["-d", "<distro>", "--exec", "/usr/bin/env", "BRAVE_MCP_HEADLESS=0", "/home/<user>/.local/bin/roamr-mcp"]
     },
-    "brave-headless": {
+    "roamr-headless": {
       "command": "wsl.exe",
-      "args": ["-d", "<distro>", "--exec", "/usr/bin/env", "BRAVE_MCP_HEADLESS=1", "/home/<user>/.local/bin/py-brave-mcp"]
+      "args": ["-d", "<distro>", "--exec", "/usr/bin/env", "BRAVE_MCP_HEADLESS=1", "/home/<user>/.local/bin/roamr-mcp"]
     }
   }
 }

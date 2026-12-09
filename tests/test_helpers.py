@@ -1,8 +1,7 @@
-"""Tests for py_brave_mcp.helpers.
+"""Tests for roamr_mcp.helpers.
 
-Ports the browser helper tests of brave-mcp/test/browser.test.mjs (page controls,
-icon characters, uploads, frame visibility, URL redaction, key names) and adds
-contract tests for upload_root and blank control filters.
+Covers page controls, icon characters, uploads, frame visibility, URL redaction,
+key names, plus contract tests for upload_root and blank control filters.
 """
 
 import concurrent.futures
@@ -14,7 +13,7 @@ from typing import Any
 
 import pytest
 
-from py_brave_mcp.helpers import (
+from roamr_mcp.helpers import (
     _SCREENSHOT_DENIED,
     ScreenshotError,
     UploadError,
@@ -185,7 +184,7 @@ def test_upload_root_honours_env_var(monkeypatch: pytest.MonkeyPatch, tmp_path: 
 def test_upload_root_default(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     monkeypatch.delenv("BRAVE_MCP_UPLOAD_DIR", raising=False)
     monkeypatch.setenv("HOME", str(tmp_path))
-    assert upload_root() == tmp_path / ".local" / "share" / "py-brave-mcp" / "uploads"
+    assert upload_root() == tmp_path / ".local" / "share" / "roamr-mcp" / "uploads"
 
 
 # --- frameVisible / embedsForbidden: only http(s) is visible -----------------
@@ -389,7 +388,7 @@ def test_write_screenshot_symlinked_final_file(tmp_path: Path) -> None:
 def test_screenshot_roots_default_folder_created(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     monkeypatch.setenv("HOME", str(tmp_path))
     roots = screenshot_roots([])
-    default = tmp_path / ".local" / "share" / "py-brave-mcp" / "screenshots"
+    default = tmp_path / ".local" / "share" / "roamr-mcp" / "screenshots"
     assert roots == [default.resolve()]
     assert default.is_dir()
 
@@ -397,7 +396,7 @@ def test_screenshot_roots_default_folder_created(monkeypatch: pytest.MonkeyPatch
 def test_screenshot_roots_default_folder_mode_0700(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     monkeypatch.setenv("HOME", str(tmp_path))
     roots = screenshot_roots([])
-    default = tmp_path / ".local" / "share" / "py-brave-mcp" / "screenshots"
+    default = tmp_path / ".local" / "share" / "roamr-mcp" / "screenshots"
     assert roots == [default.resolve()]
     assert stat.S_IMODE(default.stat().st_mode) == 0o700
 
@@ -413,7 +412,7 @@ def test_screenshot_roots_ignores_empty_and_relative(tmp_path: Path, monkeypatch
     assert screenshot_roots(["", "relative", str(root)]) == [Path(root).resolve()]
     monkeypatch.setenv("HOME", str(tmp_path))
     assert screenshot_roots(["", "relative"]) == [
-        (tmp_path / ".local" / "share" / "py-brave-mcp" / "screenshots").resolve()
+        (tmp_path / ".local" / "share" / "roamr-mcp" / "screenshots").resolve()
     ]
 
 
@@ -461,7 +460,7 @@ def test_write_screenshot_writes_large_buffer(tmp_path: Path) -> None:
 
 def test_write_screenshot_caps_numbered_names(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     root, _ = _shot_roots(tmp_path)
-    monkeypatch.setattr("py_brave_mcp.helpers._MAX_CLASH_ATTEMPTS", 1)
+    monkeypatch.setattr("roamr_mcp.helpers._MAX_CLASH_ATTEMPTS", 1)
     (root / "a.png").write_bytes(b"x")
     (root / "a-1.png").write_bytes(b"x")
     with pytest.raises(ScreenshotError):
@@ -470,7 +469,7 @@ def test_write_screenshot_caps_numbered_names(tmp_path: Path, monkeypatch: pytes
 
 def test_write_screenshot_numbering_uses_every_allowed_attempt(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     root, _ = _shot_roots(tmp_path)
-    monkeypatch.setattr("py_brave_mcp.helpers._MAX_CLASH_ATTEMPTS", 1)
+    monkeypatch.setattr("roamr_mcp.helpers._MAX_CLASH_ATTEMPTS", 1)
     (root / "a.png").write_bytes(b"x")
     assert write_screenshot(root, [], "a.png", b"y", overwrite=False) == root / "a-1.png"
 

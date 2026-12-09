@@ -125,7 +125,7 @@ class VirtualDisplay:
     @staticmethod
     def _create_xauthority(number: int) -> str:
         """Create a private Xauthority file with a random MIT-MAGIC-COOKIE-1; return its path."""
-        fd, path = tempfile.mkstemp(prefix="py-brave-mcp-xauth-")
+        fd, path = tempfile.mkstemp(prefix="roamr-mcp-xauth-")
         number_bytes = str(number).encode()
         name = b"MIT-MAGIC-COOKIE-1"
         data = secrets.token_bytes(16)

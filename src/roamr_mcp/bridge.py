@@ -92,11 +92,11 @@ class BrowserLike(Protocol):
 
 
 def runtime_dir() -> Path:
-    """Runtime directory: ``BRAVE_MCP_RUNTIME_DIR``, else ``/tmp/py-brave-mcp-<uid>``."""
+    """Runtime directory: ``BRAVE_MCP_RUNTIME_DIR``, else ``/tmp/roamr-mcp-<uid>``."""
     env = os.getenv("BRAVE_MCP_RUNTIME_DIR")
     if env:
         return Path(env)
-    return Path(f"/tmp/py-brave-mcp-{os.getuid()}")  # noqa: S108 - created 0700, owner-checked, fail-closed  # nosec B108
+    return Path(f"/tmp/roamr-mcp-{os.getuid()}")  # noqa: S108 - created 0700, owner-checked, fail-closed  # nosec B108
 
 
 def ensure_runtime_dir() -> Path:
@@ -140,7 +140,7 @@ def _first_line(message: str) -> str:
 def _outdated(daemon_version: int, client_version: int) -> str:
     return (
         f"Shared Brave connection is outdated (API {daemon_version}, "
-        f"client expects {client_version}). Restart with: py-brave-mcp --stop"
+        f"client expects {client_version}). Restart with: roamr-mcp --stop"
     )
 
 
@@ -463,7 +463,7 @@ class Session:
 
     @staticmethod
     def _spawn(headless: bool, daemon_argv: Sequence[str] | None) -> None:
-        argv = list(daemon_argv) if daemon_argv is not None else [sys.executable, "-m", "py_brave_mcp", "--bridge"]
+        argv = list(daemon_argv) if daemon_argv is not None else [sys.executable, "-m", "roamr_mcp", "--bridge"]
         env = dict(os.environ)
         env["BRAVE_MCP_HEADLESS"] = "1" if headless else "0"
         log_fd = os.open(_log_path(headless), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)

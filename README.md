@@ -1,22 +1,24 @@
-# py-brave-mcp
+# Roamr MCP
 
-[![CI](https://github.com/bhuv-z/py-brave-mcp/actions/workflows/ci.yml/badge.svg)](https://github.com/bhuv-z/py-brave-mcp/actions/workflows/ci.yml)
-[![E2E](https://github.com/bhuv-z/py-brave-mcp/actions/workflows/e2e.yml/badge.svg)](https://github.com/bhuv-z/py-brave-mcp/actions/workflows/e2e.yml)
-[![Release](https://img.shields.io/github/v/release/bhuv-z/py-brave-mcp)](https://github.com/bhuv-z/py-brave-mcp/releases)
-[![Python](https://img.shields.io/python/required-version-toml?tomlFilePath=https%3A%2F%2Fraw.githubusercontent.com%2Fbhuv-z%2Fpy-brave-mcp%2Fmain%2Fpyproject.toml)](https://github.com/bhuv-z/py-brave-mcp/blob/main/pyproject.toml)
-[![License: MIT](https://img.shields.io/github/license/bhuv-z/py-brave-mcp)](LICENSE)
+*Watch your agent roam, or let it roam in the dark.*
+
+Roamr gives AI agents a dedicated Brave browser. Visible mode opens a window you can watch. Headless mode runs the same browser with no window on your screen.
+
+[![CI](https://github.com/bhuv-z/roamr-mcp/actions/workflows/ci.yml/badge.svg)](https://github.com/bhuv-z/roamr-mcp/actions/workflows/ci.yml)
+[![E2E](https://github.com/bhuv-z/roamr-mcp/actions/workflows/e2e.yml/badge.svg)](https://github.com/bhuv-z/roamr-mcp/actions/workflows/e2e.yml)
+[![Release](https://img.shields.io/github/v/release/bhuv-z/roamr-mcp)](https://github.com/bhuv-z/roamr-mcp/releases)
+[![Python](https://img.shields.io/python/required-version-toml?tomlFilePath=https%3A%2F%2Fraw.githubusercontent.com%2Fbhuv-z%2Froamr-mcp%2Fmain%2Fpyproject.toml)](https://github.com/bhuv-z/roamr-mcp/blob/main/pyproject.toml)
+[![License: MIT](https://img.shields.io/github/license/bhuv-z/roamr-mcp)](LICENSE)
 ![platform: Linux | WSL2](https://img.shields.io/badge/platform-Linux%20%7C%20WSL2-blue)
 ![MCP: stdio](https://img.shields.io/badge/MCP-stdio-blue)
-
-A local stdio MCP server that gives AI agents a dedicated Brave browser for open-web search and pages that need JavaScript, on Linux or WSL2; a Python port of brave-session-mcp (MIT).
 
 ## Install
 
 ```bash
-uv tool install git+https://github.com/bhuv-z/py-brave-mcp@<tag>
+uv tool install git+https://github.com/bhuv-z/roamr-mcp@<tag>
 ```
 
-Replace `<tag>` with a release tag from the [Releases page](https://github.com/bhuv-z/py-brave-mcp/releases).
+Replace `<tag>` with a release tag from the [Releases page](https://github.com/bhuv-z/roamr-mcp/releases).
 
 Needs `brave-browser` on your `PATH`, Xvfb only for headless mode, and [uv](https://docs.astral.sh/uv/), which installs Python 3.13 or newer. The command lands in `~/.local/bin`.
 
@@ -28,8 +30,8 @@ For OpenCode (`.opencode/opencode.jsonc`); replace `<user>`:
 {
   "mcp": {
     "servers": {
-      "brave-visible": { "type": "local", "command": ["/home/<user>/.local/bin/py-brave-mcp"] },
-      "brave-headless": { "type": "local", "command": ["/home/<user>/.local/bin/py-brave-mcp", "--headless"] }
+      "roamr-visible": { "type": "local", "command": ["/home/<user>/.local/bin/roamr-mcp"] },
+      "roamr-headless": { "type": "local", "command": ["/home/<user>/.local/bin/roamr-mcp", "--headless"] }
     }
   }
 }
@@ -40,13 +42,13 @@ For Kiro on Windows with WSL2, the server runs inside WSL2, so Kiro starts it th
 ```json
 {
   "mcpServers": {
-    "brave-visible": {
+    "roamr-visible": {
       "command": "wsl.exe",
-      "args": ["-d", "<distro>", "--exec", "/usr/bin/env", "BRAVE_MCP_HEADLESS=0", "/home/<user>/.local/bin/py-brave-mcp"]
+      "args": ["-d", "<distro>", "--exec", "/usr/bin/env", "BRAVE_MCP_HEADLESS=0", "/home/<user>/.local/bin/roamr-mcp"]
     },
-    "brave-headless": {
+    "roamr-headless": {
       "command": "wsl.exe",
-      "args": ["-d", "<distro>", "--exec", "/usr/bin/env", "BRAVE_MCP_HEADLESS=1", "/home/<user>/.local/bin/py-brave-mcp"]
+      "args": ["-d", "<distro>", "--exec", "/usr/bin/env", "BRAVE_MCP_HEADLESS=1", "/home/<user>/.local/bin/roamr-mcp"]
     }
   }
 }
@@ -83,7 +85,7 @@ The Python dependencies (`mcp`, `playwright`) are installed by uv from the lockf
 ## Known limits
 
 - Only one browser call runs at a time, across all sessions.
-- A session holds at most 10 tabs, and its context closes after 15 minutes without use; `py-brave-mcp --stop` stops the daemon for the current mode.
+- A session holds at most 10 tabs, and its context closes after 15 minutes without use; `roamr-mcp --stop` stops the daemon for the current mode.
 - Local pages are reached with `brave_open` or `brave_navigate` and a `file://` URL. `brave_history` back/forward into a local page from an http(s) page, and opening a local page in a new tab, are refused.
 - Headless and visible modes keep separate search-engine cool-down state.
 - CI runs lint, type, unit and security checks on every push and pull request; browser behaviour is covered by an E2E workflow on push to `main` (network-free smoke plus a real-model agent check) and locally (see [CONTRIBUTING.md](CONTRIBUTING.md)).
@@ -98,4 +100,4 @@ The Python dependencies (`mcp`, `playwright`) are installed by uv from the lockf
 
 ## License and credits
 
-MIT License (see [LICENSE](LICENSE)). A port of brave-session-mcp by Steven Noack, also MIT; the original notice is kept in [LICENSE](LICENSE).
+MIT License (see [LICENSE](LICENSE)). Originally derived from brave-session-mcp by Steven Noack (MIT); the original notice is kept in [LICENSE](LICENSE).

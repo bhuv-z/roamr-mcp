@@ -1,7 +1,7 @@
 [project]
-name = "py-brave-mcp"
+name = "roamr-mcp"
 version = "0.1.0"
-description = "MCP server that gives local AI agents token-efficient access to a dedicated Brave browser. Python port of brave-session-mcp."
+description = "MCP server that gives local AI agents token-efficient access to a dedicated Brave browser."
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
@@ -12,7 +12,7 @@ dependencies = [
 ]
 
 [project.scripts]
-py-brave-mcp = "py_brave_mcp.server:main"
+roamr-mcp = "roamr_mcp.server:main"
 
 [build-system]
 requires = ["uv_build>=0.11.2,<0.12"]
@@ -40,7 +40,7 @@ asyncio_default_fixture_loop_scope = "function"
 addopts = "--strict-markers"
 
 [tool.coverage.run]
-source = ["py_brave_mcp"]
+source = ["roamr_mcp"]
 branch = true
 
 [dependency-groups]
@@ -54,10 +54,10 @@ dev = [
 
 [tool.mutmut]
 source_paths = [
-    "src/py_brave_mcp/helpers.py",
-    "src/py_brave_mcp/settings.py",
-    "src/py_brave_mcp/search_engines.py",
-    "src/py_brave_mcp/local_view.py",
+    "src/roamr_mcp/helpers.py",
+    "src/roamr_mcp/settings.py",
+    "src/roamr_mcp/search_engines.py",
+    "src/roamr_mcp/local_view.py",
 ]
 pytest_add_cli_args_test_selection = ["tests/"]
 also_copy = ["src/"]

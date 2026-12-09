@@ -1,20 +1,21 @@
-"""Pure helpers ported from brave-mcp's browser.mjs.
+"""Pure helpers for page visibility, controls, uploads and URL redaction.
 
 Visibility checks (frame_visible, embeds_forbidden) build on settings.agent_visible
 and settings.is_forbidden; page_controls, strip_icons, upload_paths, redact_url and
-valid_key keep the semantics of their Node originals. Upload rejections share one
-message that never contains a path, so it cannot reveal whether a file exists.
+valid_key implement those behaviours. Upload rejections share one message that
+never contains a path, so it cannot reveal whether a file exists.
 """
 
 import os
 import re
 import stat
+import sys
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, Protocol
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
-from py_brave_mcp.settings import agent_visible, is_forbidden
+from roamr_mcp.settings import agent_visible, is_forbidden
 
 
 class UploadError(ValueError):
@@ -90,12 +91,56 @@ def strip_icons(text: str) -> str:
     return "\n".join(kept_lines)
 
 
+def _migrate_dir(old: Path, new: Path) -> None:
+    """Rename one legacy default folder to its new name; warn and leave it alone when that is not safe."""
+    try:
+        new.lstat()
+        return
+    except FileNotFoundError:
+        pass
+    except OSError:
+        return
+    try:
+        info = old.lstat()
+    except FileNotFoundError:
+        return
+    except OSError:
+        return
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+        print(f"roamr-mcp: not migrating {old} (not a plain directory); move it to {new} by hand.", file=sys.stderr)
+        return
+    if info.st_uid != os.getuid():
+        print(f"roamr-mcp: not migrating {old} (owned by another user); move it to {new} by hand.", file=sys.stderr)
+        return
+    try:
+        old.rename(new)
+    except OSError:
+        print(f"roamr-mcp: could not move {old}; move it to {new} by hand.", file=sys.stderr)
+
+
+def migrate_legacy_data() -> None:
+    """Move the old default py-brave-mcp config and data folders to their roamr-mcp names. Never raises.
+
+    Only the DEFAULT folders move, and only when the new one does not exist (no merge, no overwrite). A custom
+    location chosen via BRAVE_MCP_SETTINGS (config) or BRAVE_MCP_UPLOAD_DIR / BRAVE_MCP_SCREENSHOT_DIRS (data)
+    belongs to the user, so the matching default folder is left untouched.
+    """
+    try:
+        home = Path.home()
+        if not os.getenv("BRAVE_MCP_SETTINGS"):
+            _migrate_dir(home / ".config" / "py-brave-mcp", home / ".config" / "roamr-mcp")
+        if not (os.getenv("BRAVE_MCP_UPLOAD_DIR") or os.getenv("BRAVE_MCP_SCREENSHOT_DIRS")):
+            _migrate_dir(home / ".local" / "share" / "py-brave-mcp", home / ".local" / "share" / "roamr-mcp")
+    except Exception:  # never stop startup
+        return
+
+
 def upload_root() -> Path:
-    """Upload folder: BRAVE_MCP_UPLOAD_DIR, else ~/.local/share/py-brave-mcp/uploads."""
+    """Upload folder: BRAVE_MCP_UPLOAD_DIR, else ~/.local/share/roamr-mcp/uploads."""
     env = os.getenv("BRAVE_MCP_UPLOAD_DIR")
     if env:
         return Path(env)
-    return Path.home() / ".local" / "share" / "py-brave-mcp" / "uploads"
+    return Path.home() / ".local" / "share" / "roamr-mcp" / "uploads"
 
 
 # One message for missing, outside and folder: reveals neither real paths nor whether a file exists.
@@ -203,12 +248,12 @@ def screenshot_roots(dirs: list[str]) -> list[Path]:
     """The screenshot folders: absolute entries only, each realpath-resolved once.
 
     Empty and relative entries are dropped; with no absolute entry the default folder
-    (``~/.local/share/py-brave-mcp/screenshots``) is created 0700 and used.
+    (``~/.local/share/roamr-mcp/screenshots``) is created 0700 and used.
     """
     kept = [Path(d).resolve() for d in dirs if d and Path(d).is_absolute()]
     if kept:
         return kept
-    root = Path.home() / ".local" / "share" / "py-brave-mcp" / "screenshots"
+    root = Path.home() / ".local" / "share" / "roamr-mcp" / "screenshots"
     root.mkdir(parents=True, mode=0o700, exist_ok=True)
     return [root.resolve()]
 

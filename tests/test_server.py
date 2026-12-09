@@ -1,4 +1,4 @@
-"""Tests for py_brave_mcp.server (the MCP server and the CLI entry point).
+"""Tests for roamr_mcp.server (the MCP server and the CLI entry point).
 
 The MCP tools are exercised against a fake ``bridge.Session`` (monkeypatched in),
 so no real Brave or daemon runs. The CLI tests set ``BRAVE_MCP_SETTINGS`` and
@@ -16,8 +16,8 @@ import pytest
 from mcp.server.mcpserver import Context
 from mcp_types import CallToolResult, ImageContent, TextContent
 
-from py_brave_mcp import admin, bridge
-from py_brave_mcp.server import (
+from roamr_mcp import admin, bridge
+from roamr_mcp.server import (
     _FALLBACK_SESSION,
     _INSTRUCTIONS,
     _screenshot_dirs,
@@ -419,8 +419,8 @@ def test_cli_no_args_runs_mcp_server(monkeypatch: pytest.MonkeyPatch, tmp_env: P
         headless_seen.append(headless)
         return FakeServer()
 
-    monkeypatch.setattr(sys, "argv", ["py-brave-mcp"])
-    monkeypatch.setattr("py_brave_mcp.server.build_server", fake_build)
+    monkeypatch.setattr(sys, "argv", ["roamr-mcp"])
+    monkeypatch.setattr("roamr_mcp.server.build_server", fake_build)
     main()
     assert headless_seen == [False]
     assert transports == ["stdio"]
@@ -429,7 +429,7 @@ def test_cli_no_args_runs_mcp_server(monkeypatch: pytest.MonkeyPatch, tmp_env: P
 def test_cli_stop_prints_stopped_json(
     monkeypatch: pytest.MonkeyPatch, tmp_env: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    monkeypatch.setattr(sys, "argv", ["py-brave-mcp", "--stop"])
+    monkeypatch.setattr(sys, "argv", ["roamr-mcp", "--stop"])
     main()
     captured = capsys.readouterr()
     assert captured.out == '{"stopped": true}\n'
@@ -445,7 +445,7 @@ def test_cli_block_and_debug_delegate_to_admin(monkeypatch: pytest.MonkeyPatch, 
 
     monkeypatch.setattr(admin, "main", fake_admin_main)
     for argv in (["block", "add", "bank.de"], ["debug", "on"]):
-        monkeypatch.setattr(sys, "argv", ["py-brave-mcp", *argv])
+        monkeypatch.setattr(sys, "argv", ["roamr-mcp", *argv])
         with pytest.raises(SystemExit) as excinfo:
             main()
         assert excinfo.value.code == 3
@@ -455,7 +455,7 @@ def test_cli_block_and_debug_delegate_to_admin(monkeypatch: pytest.MonkeyPatch, 
 def test_cli_block_lists_through_real_admin(
     monkeypatch: pytest.MonkeyPatch, tmp_env: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    monkeypatch.setattr(sys, "argv", ["py-brave-mcp", "block"])
+    monkeypatch.setattr(sys, "argv", ["roamr-mcp", "block"])
     with pytest.raises(SystemExit) as excinfo:
         main()
     assert excinfo.value.code == 0
@@ -465,12 +465,12 @@ def test_cli_block_lists_through_real_admin(
 def test_cli_unknown_argument_prints_usage_and_exits_1(
     monkeypatch: pytest.MonkeyPatch, tmp_env: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    monkeypatch.setattr(sys, "argv", ["py-brave-mcp", "frobnicate"])
+    monkeypatch.setattr(sys, "argv", ["roamr-mcp", "frobnicate"])
     with pytest.raises(SystemExit) as excinfo:
         main()
     assert excinfo.value.code == 1
     captured = capsys.readouterr()
-    assert "Usage: py-brave-mcp" in captured.err
+    assert "Usage: roamr-mcp" in captured.err
     assert "--headless" in captured.err
     assert captured.out == ""
 
@@ -486,8 +486,8 @@ def test_cli_headless_flag_runs_mcp_server(monkeypatch: pytest.MonkeyPatch, tmp_
         headless_seen.append(headless)
         return FakeServer()
 
-    monkeypatch.setattr(sys, "argv", ["py-brave-mcp", "--headless"])
-    monkeypatch.setattr("py_brave_mcp.server.build_server", fake_build)
+    monkeypatch.setattr(sys, "argv", ["roamr-mcp", "--headless"])
+    monkeypatch.setattr("roamr_mcp.server.build_server", fake_build)
     main()
     assert headless_seen == [True]
 
@@ -504,8 +504,8 @@ def test_cli_headless_flag_wins_over_env(monkeypatch: pytest.MonkeyPatch, tmp_en
         return FakeServer()
 
     monkeypatch.setenv("BRAVE_MCP_HEADLESS", "0")
-    monkeypatch.setattr(sys, "argv", ["py-brave-mcp", "--headless"])
-    monkeypatch.setattr("py_brave_mcp.server.build_server", fake_build)
+    monkeypatch.setattr(sys, "argv", ["roamr-mcp", "--headless"])
+    monkeypatch.setattr("roamr_mcp.server.build_server", fake_build)
     main()
     assert headless_seen == [True]
 
@@ -522,8 +522,8 @@ def test_cli_env_headless_without_flag_runs_mcp_server(monkeypatch: pytest.Monke
         return FakeServer()
 
     monkeypatch.setenv("BRAVE_MCP_HEADLESS", "1")
-    monkeypatch.setattr(sys, "argv", ["py-brave-mcp"])
-    monkeypatch.setattr("py_brave_mcp.server.build_server", fake_build)
+    monkeypatch.setattr(sys, "argv", ["roamr-mcp"])
+    monkeypatch.setattr("roamr_mcp.server.build_server", fake_build)
     main()
     assert headless_seen == [True]
 
@@ -538,8 +538,8 @@ def test_cli_headless_bridge_runs_daemon(monkeypatch: pytest.MonkeyPatch, tmp_en
         def __init__(self, *, headless: bool) -> None:
             pass
 
-    monkeypatch.setattr(sys, "argv", ["py-brave-mcp", "--headless", "--bridge"])
+    monkeypatch.setattr(sys, "argv", ["roamr-mcp", "--headless", "--bridge"])
     monkeypatch.setattr(bridge, "serve", fake_serve)
-    monkeypatch.setattr("py_brave_mcp.server.Brave", FakeBrave)
+    monkeypatch.setattr("roamr_mcp.server.Brave", FakeBrave)
     main()
     assert headless_seen == [True]

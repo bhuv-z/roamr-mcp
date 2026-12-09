@@ -1,8 +1,8 @@
-"""Prove the ``brave-headless`` MCP server works through a real AI agent.
+"""Prove the ``roamr-headless`` MCP server works through a real AI agent.
 
 Writes a local HTML page containing a random token into a private temp directory,
 configures OpenCode (project config in that directory) to expose only the
-``brave-headless`` MCP tools, then asks a free zero-retention model to open the page
+``roamr-headless`` MCP tools, then asks a free zero-retention model to open the page
 through the browser tool and reply with the token. The token never appears in the
 prompt, so a matching reply proves the agent really drove the server.
 
@@ -50,26 +50,26 @@ _UNAVAILABLE = re.compile(
 
 
 def build_config() -> dict[str, Any]:
-    """OpenCode project config: deny everything, then allow only brave-headless tools (last match wins)."""
+    """OpenCode project config: deny everything, then allow only roamr-headless tools (last match wins)."""
     return {
         "mcp": {
             "servers": {
-                "brave-headless": {
+                "roamr-headless": {
                     "type": "local",
-                    "command": ["uv", "run", "--directory", str(REPO), "py-brave-mcp", "--headless"],
+                    "command": ["uv", "run", "--directory", str(REPO), "roamr-mcp", "--headless"],
                 }
             }
         },
         "permissions": [
             {"action": "*", "resource": "*", "effect": "deny"},
-            {"action": "brave-headless_*", "resource": "*", "effect": "allow"},
+            {"action": "roamr-headless_*", "resource": "*", "effect": "allow"},
         ],
     }
 
 
 def build_prompt(page_url: str) -> str:
     return (
-        f"Use the brave-headless browser tools to open this page: {page_url} "
+        f"Use the roamr-headless browser tools to open this page: {page_url} "
         "Read the visible page text. It contains a line of the form 'token:<value>'. "
         'Reply with ONLY this JSON object and nothing else: {"status":"ok","token":"<value>"} '
         "where <value> is the exact text that follows 'token:' on the page."
@@ -144,7 +144,7 @@ def run_model(model: str, tmp: Path, prompt: str, timeout: int) -> tuple[str, st
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Check that an AI agent can use the brave-headless MCP server (random-token proof).",
+        description="Check that an AI agent can use the roamr-headless MCP server (random-token proof).",
         epilog="Exit codes: 0 pass, 1 fail, 78 skipped (every free model unavailable).",
     )
     parser.add_argument("--timeout", type=int, default=150, help="seconds allowed per model run (default: 150)")

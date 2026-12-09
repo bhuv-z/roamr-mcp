@@ -1,4 +1,4 @@
-"""Tests for py_brave_mcp.display.
+"""Tests for roamr_mcp.display.
 
 Unit tests stand in tmp_path for /tmp and a fake /proc/net/unix, and replace
 the Xvfb binary plus asyncio.create_subprocess_exec with a fake process, so no
@@ -17,7 +17,7 @@ from pathlib import Path
 
 import pytest
 
-from py_brave_mcp.display import VirtualDisplay, XvfbError
+from roamr_mcp.display import VirtualDisplay, XvfbError
 
 _PROC_HEADER = "Num       RefCount Protocol Flags    Type St Inode Path\n"
 _INSTALL_HINT = (
@@ -238,7 +238,7 @@ def _path_exists(path: str) -> bool:
 
 
 def _xauth_files() -> list[Path]:
-    return list(Path(tempfile.gettempdir()).glob("py-brave-mcp-xauth-*"))
+    return list(Path(tempfile.gettempdir()).glob("roamr-mcp-xauth-*"))
 
 
 async def test_xauthority_file_mode_0600(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, proc_net_unix: Path) -> None:
