@@ -62,6 +62,7 @@ These are implemented in `src/roamr_mcp/` and have tests. The tools apply them.
 - **CI checks** (`.github/workflows/ci.yml`): `semgrep`, `bandit`, `pip-audit` (with hashes required), a license allowlist, and `gitleaks`.
 - **Local checks:** the pre-commit hooks run `gitleaks` and `semgrep`, and also `ruff`, `mypy` and `pytest`. See [CONTRIBUTING.md](CONTRIBUTING.md).
 - **Pinned actions:** GitHub Actions are pinned to full commit SHAs. Dependabot proposes updates weekly.
+- **E2E sign-in via GitHub OIDC:** the E2E workflow (`.github/workflows/e2e.yml`) mints a short-lived OpenCode Console access token by exchanging a GitHub OIDC token (audience `https://opencode.ai/console`) through RFC 8693 token exchange, using the `client_id` from the `OPENC_ROAMR_E2E_CLIENT_ID` secret. The service account's trust is restricted to this repository and its usage is budget-capped in the Console. The token is masked (`::add-mask::`) and never echoed. `id-token: write` is granted only in that workflow, which never runs on `pull_request`.
 - **Release artifacts:** each GitHub Release includes `SHA256SUMS` and a CycloneDX SBOM (`sbom.cdx.json`), so users can check downloads and see the dependency list.
 
 A clean scan does not prove the code is secure. Review changes to authentication, file access and data handling by hand.

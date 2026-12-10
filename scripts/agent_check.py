@@ -9,7 +9,7 @@ prompt, so a matching reply proves the agent really drove the server.
 Only synthetic data is sent to the model. Standard library only; needs ``uv`` and
 ``opencode`` on PATH, plus ``brave-browser`` for the server.
 
-Exit codes: 0 = token matched, 1 = real failure, 78 = skipped (every free model
+Exit codes: 0 = token matched, 1 = real failure, 78 = no model available (every free model
 unavailable, rate-limited or offline).
 """
 
@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import secrets
 import shutil
@@ -47,6 +48,12 @@ _UNAVAILABLE = re.compile(
     r"|ECONN|ENOTFOUND|EAI_AGAIN|fetch failed|capacity",
     re.IGNORECASE,
 )
+
+
+def _redact(text: str) -> str:
+    """Mask the OpenCode API key in relayed output so it never reaches logs."""
+    key = os.environ.get("OPENCODE_API_KEY")
+    return text.replace(key, "***") if key else text
 
 
 def build_config() -> dict[str, Any]:
@@ -120,7 +127,7 @@ def extract_reply(text: str) -> dict[str, Any] | None:
 
 def run_model(model: str, tmp: Path, prompt: str, timeout: int) -> tuple[str, str]:
     """Run one model. Returns (outcome, detail); outcome is 'reply', 'unavailable' or 'fail'."""
-    cmd = ["opencode", "run", "--auto", "--format", "json", "--model", model, "--archived", prompt]
+    cmd = ["opencode", "--standalone", "run", "--auto", "--format", "json", "--model", model, "--archived", prompt]
     try:
         proc = subprocess.run(cmd, cwd=tmp, capture_output=True, text=True, timeout=timeout, check=False)  # noqa: S603
     except subprocess.TimeoutExpired:
@@ -134,18 +141,18 @@ def run_model(model: str, tmp: Path, prompt: str, timeout: int) -> tuple[str, st
         return "reply", texts[-1]
     if errors:
         kind = "unavailable" if any(_UNAVAILABLE.search(e) for e in errors) else "fail"
-        return kind, f"{model}: {errors[-1].strip()[:300]}"
+        return kind, _redact(f"{model}: {errors[-1].strip()[:300]}")
     if proc.returncode != 0:
         tail = proc.stderr.strip()[-300:]
         kind = "unavailable" if _UNAVAILABLE.search(tail) else "fail"
-        return kind, f"{model}: exit {proc.returncode}: {tail}"
+        return kind, _redact(f"{model}: exit {proc.returncode}: {tail}")
     return "fail", f"{model}: no model reply in output"
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="Check that an AI agent can use the roamr-headless MCP server (random-token proof).",
-        epilog="Exit codes: 0 pass, 1 fail, 78 skipped (every free model unavailable).",
+        epilog="Exit codes: 0 pass, 1 fail, 78 no model available (the E2E workflow treats this as a failure).",
     )
     parser.add_argument("--timeout", type=int, default=150, help="seconds allowed per model run (default: 150)")
     args = parser.parse_args(argv)
@@ -175,7 +182,7 @@ def main(argv: list[str] | None = None) -> int:
             print(f"FAIL: {model} reply did not contain the expected token", file=sys.stderr)
             return EXIT_FAIL
 
-        print(f"SKIPPED: all {unavailable} free models unavailable", file=sys.stderr)
+        print(f"UNAVAILABLE: all {unavailable} free models unavailable", file=sys.stderr)
         return EXIT_SKIPPED
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
