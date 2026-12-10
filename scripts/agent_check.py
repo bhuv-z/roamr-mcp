@@ -2,7 +2,7 @@
 
 Writes a local HTML page containing a random token into a private temp directory,
 configures OpenCode (project config in that directory) to expose only the
-``roamr-headless`` MCP tools, then asks a free zero-retention model to open the page
+``roamr-headless`` MCP tools, then asks a free OpenCode model to open the page
 through the browser tool and reply with the token. The token never appears in the
 prompt, so a matching reply proves the agent really drove the server.
 
@@ -34,9 +34,9 @@ EXIT_PASS = 0
 EXIT_FAIL = 1
 EXIT_SKIPPED = 78
 
+# Must match the models the E2E service account is allowed to use in the OpenCode Console.
 FREE_MODELS = (
-    "opencode/deepseek-v4.1-flash-free",
-    "opencode/hy4-flash-free",
+    "opencode/muse-ember-1.1-free",
     "opencode/nemotron-3.5-lightning-free",
 )
 
