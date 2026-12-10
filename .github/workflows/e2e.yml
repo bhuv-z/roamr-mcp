@@ -154,13 +154,13 @@ jobs:
               ;;
             78)
               if [ -n "${OPENCODE_API_KEY:-}" ]; then
-                echo "::warning::E2E agent check skipped: free models unavailable with key"
-                echo "SKIPPED — free models unavailable with key" >> "$GITHUB_STEP_SUMMARY"
+                echo "::error::E2E agent check failed: no model available (with key)"
+                echo "FAIL — agent check: no model available (with key)" >> "$GITHUB_STEP_SUMMARY"
               else
-                echo "::warning::E2E agent check skipped: no free model"
-                echo "SKIPPED — no free model" >> "$GITHUB_STEP_SUMMARY"
+                echo "::error::E2E agent check failed: no model available (without key)"
+                echo "FAIL — agent check: no model available (without key)" >> "$GITHUB_STEP_SUMMARY"
               fi
-              exit 0
+              exit 1
               ;;
             *)
               echo "::error::E2E agent check failed (exit $agent_code)"

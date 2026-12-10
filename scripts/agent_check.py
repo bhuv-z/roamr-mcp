@@ -9,7 +9,7 @@ prompt, so a matching reply proves the agent really drove the server.
 Only synthetic data is sent to the model. Standard library only; needs ``uv`` and
 ``opencode`` on PATH, plus ``brave-browser`` for the server.
 
-Exit codes: 0 = token matched, 1 = real failure, 78 = skipped (every free model
+Exit codes: 0 = token matched, 1 = real failure, 78 = no model available (every free model
 unavailable, rate-limited or offline).
 """
 
@@ -152,7 +152,7 @@ def run_model(model: str, tmp: Path, prompt: str, timeout: int) -> tuple[str, st
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="Check that an AI agent can use the roamr-headless MCP server (random-token proof).",
-        epilog="Exit codes: 0 pass, 1 fail, 78 skipped (every free model unavailable).",
+        epilog="Exit codes: 0 pass, 1 fail, 78 no model available (the E2E workflow treats this as a failure).",
     )
     parser.add_argument("--timeout", type=int, default=150, help="seconds allowed per model run (default: 150)")
     args = parser.parse_args(argv)
@@ -182,7 +182,7 @@ def main(argv: list[str] | None = None) -> int:
             print(f"FAIL: {model} reply did not contain the expected token", file=sys.stderr)
             return EXIT_FAIL
 
-        print(f"SKIPPED: all {unavailable} free models unavailable", file=sys.stderr)
+        print(f"UNAVAILABLE: all {unavailable} free models unavailable", file=sys.stderr)
         return EXIT_SKIPPED
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
