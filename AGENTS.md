@@ -79,10 +79,21 @@ ROLES
 - Builders: implement exactly what the contract says.
   - Qwen4 (local, slow): any well-specified edit, single- or multi-file, that has clear acceptance checks and whose files in scope total under ~1,500 lines. Not for tasks that need design judgment. One task at a time.
   - Deepseek V4 Flash (fast): mechanical edits of any length (renames, boilerplate, bulk test writing) with clear acceptance checks, when speed matters or the task exceeds Qwen's size limit.
-  - Sonnet 5.5: tasks that need design judgment, subtle bugs, test design, and tasks escalated after failing on Qwen or Flash.
+  - Sonnet 5.5: tasks that need design judgment, subtle bugs, test design, and judgment tasks escalated after failing on Qwen or Flash. Never chores.
 - Runners: run tests, linters and semgrep, and report results. Never edit files.
-  - Qwen4 by default; Deepseek V4 Flash when speed matters; Sonnet 5.5 when the test setup is hard to get running.
+  - Qwen4 by default; Deepseek V4 Flash when speed matters. If the test setup will not run, report the failure to the Coordinator.
 - Scribe: Haiku 5.5 or Deepseek V4 Flash. Lookups, code search, and documentation files (README, docs/, CHANGELOG). Haiku for lookups and small, targeted doc edits; Flash for larger or multi-file doc changes. When writing docs, Flash acts as a Scribe: documentation files only. Never writes code, tests or config. Docstrings and comments in source files belong to the Builder changing that code.
+
+ROUTING
+A chore is repetitive work that needs little judgment: running or re-running test suites, fixing lint or format errors, bulk renames, updating fixtures, writing tests from an existing pattern, dependency bumps already approved.
+Judge "long" by what you can see up front: how many files or lines change, how many runs are needed, and whether the work repeats.
+
+| | Short or low output | Long or high output |
+|---|---|---|
+| Chore | Qwen | Qwen; Flash if Qwen is full or the task exceeds its size limit |
+| Needs judgment | Sonnet | Split it: Sonnet does the short design or spec part, Qwen does the long rest. Sonnet does the whole task only if the planners agree it cannot be split. |
+
+Chores never go to Sonnet: not by routing, overflow or escalation.
 
 WORKFLOW
 1. Plan together:
@@ -96,7 +107,7 @@ WORKFLOW
    b. A Builder implements it.
    c. A Runner runs the acceptance checks.
    d. The Coordinator verifies: reads the diff, reads the Runner's raw output, and confirms every point in the contract.
-   e. If a step fails verification twice, give it to the next Builder up (Qwen / Flash → Sonnet). If Sonnet also fails, stop and ask the Lead.
+   e. If a step fails verification twice, give it to the next Builder up: judgment work goes Qwen / Flash → Sonnet; chores go Qwen → Flash. If the last one also fails, stop and ask the Lead.
    f. If a step requires changing the plan, stop and ask the Lead.
    g. After each batch, a Runner runs the full test suite and semgrep on the combined tree before the next batch starts. If it fails, find the step that caused it and send it back through 2e.
 3. Final review: the Coordinator sends the Lead a review packet: the plan, the final diff, Runner outputs, semgrep results, the README diff, and any deviations from the plan with reasons.
@@ -116,7 +127,11 @@ RULES
 9. Steps run in parallel only if they touch different files and none needs another's output. If unsure, run them in order.
 10. Size each step as one coherent change with its own acceptance check (roughly ≤200 changed lines). Do not split below that; every step adds a contract to write and check.
 11. Steps or Runners that use the same port, browser, Xvfb display, database or fixed temp path run one at a time.
-12. At most 4 subagents run at once. Qwen takes one task at a time; when more steps are ready, give mechanical ones to Flash and judgment ones to Sonnet instead of waiting.
+12. At most 7 subagents run at once. Qwen takes upto three tasks at a time; when more steps are ready, give mechanical ones to Flash and judgment ones to Sonnet instead of waiting.
+13. Scripts, not loops: repeated runs (test matrices, more than ~5 similar runs, anything that starts and stops services repeatedly) are first scripted by a Builder, then run by a Runner as one command. A model must not drive the loop itself.
+14. One role per contract. Split mixed work: lookups go to the Scribe, running to a Runner, interpretation stays with the Coordinator.
+15. Long chores: at most 5 run/fix passes per contract; then the Coordinator starts a fresh Qwen subagent from the current state.
+16. Test scripts may run cases in parallel worker processes, but only if each worker is fully isolated: no port, display, profile, temp path, database or service instance is shared between workers. Rule 11 does not apply to resources a worker owns alone. Leave CPU and RAM headroom for any local model: use at most half the CPU cores unless the project says otherwise. If cases cannot be isolated, run them in order.
 
 ## Documentation (always up to date)
 

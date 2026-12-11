@@ -22,8 +22,9 @@ reports/
 .env.*
 
 # Local OpenCode config (machine-specific model/provider settings)
-.opencode/opencode.jsonc
-.opencode/plan/
+.opencode/
 
 # Exported agent session traces (local analysis only)
 session-traces/
+# Logo source file (large GIMP project; only the exported PNG is committed)
+assets/*.xcf
