@@ -1,6 +1,6 @@
 # Roamr MCP
 
-<p align="center"><img src="assets/logo.png" alt="Roamr logo" width="160"></p>
+<img src="assets/logo.png" alt="Roamr logo" width="140" align="right">
 
 *Watch your agent roam, or let it roam in the dark.*
 
