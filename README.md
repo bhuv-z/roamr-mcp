@@ -1,5 +1,7 @@
 # Roamr MCP
 
+<p align="center"><img src="assets/logo.png" alt="Roamr logo" width="160"></p>
+
 *Watch your agent roam, or let it roam in the dark.*
 
 Roamr gives AI agents a dedicated Brave browser. Visible mode opens a window you can watch. Headless mode runs the same browser with no window on your screen.
