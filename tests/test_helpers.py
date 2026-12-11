@@ -1,7 +1,7 @@
 """Tests for roamr_mcp.helpers.
 
-Covers page controls, icon characters, uploads, frame visibility, URL redaction,
-key names, plus contract tests for upload_root and blank control filters.
+Covers page controls, icon characters, uploads, frame visibility, URL redaction and
+validation, key names, plus contract tests for upload_root and blank control filters.
 """
 
 import concurrent.futures
@@ -27,6 +27,7 @@ from roamr_mcp.helpers import (
     upload_paths,
     upload_root,
     valid_key,
+    validate_url,
     write_screenshot,
 )
 
@@ -254,6 +255,47 @@ def test_redact_url_returns_schemeless_or_hostless_input_verbatim() -> None:
 
 def test_redact_url_keeps_url_without_fragment_unchanged() -> None:
     assert redact_url("https://x.example/p?q=1") == "https://x.example/p?q=1"
+
+
+# --- validateUrl: only safe absolute http(s)/file URLs ------------------------
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "http://example.com",
+        "https://example.com/path?q=1",
+        "file:///tmp/x.html",
+        "http://example.com:8080/",
+    ],
+)
+def test_validate_url_accepts_and_returns_unchanged(url: str) -> None:
+    assert validate_url(url) == url
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        "",  # empty
+        "https://exa mple.com/",  # whitespace anywhere is rejected
+        "https://example.com/\x00",  # control character
+        "https://example.com/\n",  # newline (urlsplit would strip it; the scan rejects first)
+        "javascript:alert(1)",  # scheme outside http/https/file
+        "ftp://x",
+        "http://x:0/",  # port must be within 1..65535
+        "http://x:65536/",
+        "http://user:pass@host/",  # embedded credentials
+        "http://[::1",  # malformed IPv6 literal (urlsplit raises)
+        "https://example.com/" + "y" * 8200,  # longer than 8192 characters
+    ],
+)
+def test_validate_url_rejects_with_fixed_message(bad: str) -> None:
+    with pytest.raises(ValueError) as excinfo:
+        validate_url(bad)
+    message = str(excinfo.value)
+    assert message == "Invalid URL."
+    if bad:  # the empty string is a substring of everything; there is nothing to leak
+        assert bad not in message
 
 
 # --- validKey: only named keys and combinations ------------------------------

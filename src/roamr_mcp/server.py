@@ -1,7 +1,8 @@
 """Command-line entry point: the MCP server, the shared daemon and the admin CLI.
 
 With no arguments the process speaks MCP over stdio; ``--bridge`` runs the shared
-daemon, ``--stop`` stops it, ``block``/``debug`` delegate to :mod:`roamr_mcp.admin`.
+daemon, ``--stop`` stops it, ``block``/``allow``/``disallow``/``debug`` delegate to
+:mod:`roamr_mcp.admin`.
 """
 
 from __future__ import annotations
@@ -22,13 +23,17 @@ from pydantic import BaseModel, Field
 
 from roamr_mcp import __version__, admin, bridge
 from roamr_mcp.browser import API_VERSION, Brave
-from roamr_mcp.helpers import migrate_legacy_data
+from roamr_mcp.helpers import migrate_legacy_data, validate_url
 
 _LOST = "Lost the local Brave connection; try again."
 
+# Fixed rejection text for invalid tool URLs; never echoes the rejected value.
+_INVALID_URL = "Invalid URL."
+
 _USAGE = (
     "Usage: roamr-mcp [(no args) MCP server | --headless | --stop | "
-    "block [add <domain> | remove <domain>] | debug [on | off]]\n"
+    "block [add <domain> | remove <domain>] | allow [<host:port> | --list] | "
+    "disallow <host:port> | debug [on | off]]\n"
 )
 
 _INSTRUCTIONS = (
@@ -89,8 +94,11 @@ def _view_dirs() -> list[str]:
     return [part for part in raw.split(":") if part and os.path.isabs(part)]  # noqa: PTH117
 
 
-_TabId = Annotated[str, Field(min_length=1, description="Stable tab ID from brave_tabs.")]
-_Ref = Annotated[str, Field(min_length=1, description="Element reference from brave_read for exactly this tab.")]
+_TabId = Annotated[str, Field(min_length=1, max_length=128, description="Stable tab ID from brave_tabs.")]
+_Ref = Annotated[
+    str, Field(min_length=1, max_length=128, description="Element reference from brave_read for exactly this tab.")
+]
+_FrameId = Annotated[str, Field(max_length=128)]
 _Wait = Annotated[
     int,
     Field(
@@ -260,7 +268,7 @@ def build_server(headless: bool) -> MCPServer:
 
     async def brave_read(
         tabId: _TabId,
-        frameId: str | None = None,
+        frameId: _FrameId | None = None,
         maxChars: Annotated[int, Field(ge=100, le=12000)] = 6000,
         charOffset: _CharOffset = 0,
         controlOffset: _ControlOffset = 0,
@@ -499,7 +507,7 @@ def build_server(headless: bool) -> MCPServer:
     async def brave_eval(
         tabId: _TabId,
         expression: Annotated[str, Field(min_length=1, max_length=20000)],
-        frameId: str | None = None,
+        frameId: _FrameId | None = None,
         *,
         ctx: Context,
     ) -> CallToolResult:
@@ -584,6 +592,10 @@ def build_server(headless: bool) -> MCPServer:
     async def brave_navigate(
         tabId: _TabId, url: str, wait: _Wait | None = None, screenshot: _Screenshot | None = None, *, ctx: Context
     ) -> CallToolResult:
+        try:
+            validate_url(url)
+        except ValueError:
+            return CallToolResult(content=[TextContent(type="text", text=_INVALID_URL)], is_error=True)
         return await forward(
             "navigate",
             {"tabId": tabId, "url": url, "wait": wait, "screenshot": screenshot},
@@ -604,6 +616,10 @@ def build_server(headless: bool) -> MCPServer:
     async def brave_open(
         url: str, wait: _Wait | None = None, screenshot: _Screenshot | None = None, *, ctx: Context
     ) -> CallToolResult:
+        try:
+            validate_url(url)
+        except ValueError:
+            return CallToolResult(content=[TextContent(type="text", text=_INVALID_URL)], is_error=True)
         return await forward("open", {"url": url, "wait": wait, "screenshot": screenshot}, session=session_key(ctx))
 
     tool(
@@ -729,7 +745,7 @@ def main() -> None:
         asyncio.run(bridge.serve(headless=headless, api_version=API_VERSION, browser=Brave(headless=headless)))
     elif "--stop" in argv:
         print(json.dumps(asyncio.run(bridge.stop_daemon(headless=headless))))
-    elif argv and argv[0] in ("block", "debug"):
+    elif argv and argv[0] in ("block", "debug", "allow", "disallow"):
         sys.exit(admin.main(argv))
     elif argv:
         print(_USAGE, file=sys.stderr, end="")

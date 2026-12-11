@@ -1,4 +1,4 @@
-"""Tests for roamr_mcp.admin (the block and debug CLI commands).
+"""Tests for roamr_mcp.admin (the block, allow/disallow and debug CLI commands).
 
 There is no "mode" command, no agent profile and no front-tab lookup, so
 ``block add`` without a domain is a usage error. Every test points BRAVE_MCP_SETTINGS
@@ -13,8 +13,12 @@ import pytest
 from roamr_mcp.admin import main
 
 _BLOCK_USAGE = "Usage: block [add <domain> | remove <domain>]\n"
+_ALLOW_USAGE = "Usage: allow [<host:port> | --list]\nUsage: disallow <host:port>\n"
 _DEBUG_USAGE = "Usage: debug [on | off]\n"
-_MAIN_USAGE = "Usage: roamr-mcp [block [add <domain> | remove <domain>] | debug [on | off]]\n"
+_MAIN_USAGE = (
+    "Usage: roamr-mcp [block [add <domain> | remove <domain>] | debug [on | off] "
+    "| allow [<host:port> | --list] | disallow <host:port>]\n"
+)
 _DEBUG_ON = (
     "Debug tools ON: agents can read console and network logs and run JavaScript in agent tabs. "
     "Switch off with: roamr-mcp debug off\n"
@@ -105,6 +109,150 @@ def test_block_remove_absent_domain_still_prints_and_keeps_file_valid(
     assert captured.out == "No longer blocked: other.example\n"
     assert captured.err == ""
     assert _read_settings(settings_file)["blocked"] == ["bank.de"]
+
+
+# --- allow/disallow: listing ----------------------------------------------------
+
+
+def test_allow_without_arguments_lists_nothing_allowed(settings_file: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    assert main(["allow"]) == 0
+    captured = capsys.readouterr()
+    assert captured.out == "Nothing allowed.\n"
+    assert captured.err == ""
+    assert not settings_file.exists(), "listing must not create or write the file"
+
+
+def test_allow_list_flag_matches_no_argument(settings_file: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    _write_settings(settings_file, {"allow": ["127.0.0.1:8080"]})
+    assert main(["allow", "--list"]) == 0
+    captured = capsys.readouterr()
+    assert captured.out == "127.0.0.1:8080\n"
+    assert captured.err == ""
+
+
+# --- allow ------------------------------------------------------------------------
+
+
+def test_allow_ip_literal_stores_and_prints(settings_file: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    assert main(["allow", "127.0.0.1:8080"]) == 0
+    captured = capsys.readouterr()
+    assert captured.out == "127.0.0.1:8080\n"
+    assert captured.err == ""
+    assert _read_settings(settings_file)["allow"] == ["127.0.0.1:8080"]
+
+
+def test_allow_localhost_stores_both_stack_entries_deterministically(
+    settings_file: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert main(["allow", "localhost:8080"]) == 0
+    captured = capsys.readouterr()
+    assert captured.out == "127.0.0.1:8080\n[::1]:8080\n"
+    assert captured.err == ""
+    assert _read_settings(settings_file)["allow"] == ["127.0.0.1:8080", "[::1]:8080"]
+
+
+def test_allow_ipv6_literal_stores_bracketed_entry(settings_file: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    assert main(["allow", "[::1]:8080"]) == 0
+    captured = capsys.readouterr()
+    assert captured.out == "[::1]:8080\n"
+    assert captured.err == ""
+    assert _read_settings(settings_file)["allow"] == ["[::1]:8080"]
+
+
+def test_allow_twice_keeps_one_entry(settings_file: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    assert main(["allow", "127.0.0.1:8080"]) == 0
+    assert main(["allow", "127.0.0.1:8080"]) == 0
+    captured = capsys.readouterr()
+    assert captured.out == "127.0.0.1:8080\n127.0.0.1:8080\n"
+    assert _read_settings(settings_file)["allow"] == ["127.0.0.1:8080"]
+
+
+def test_allow_then_list_prints_one_per_line(settings_file: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    assert main(["allow", "127.0.0.1:8080"]) == 0
+    capsys.readouterr()
+    assert main(["allow", "[::1]:9090"]) == 0
+    capsys.readouterr()
+    assert main(["allow"]) == 0
+    captured = capsys.readouterr()
+    assert captured.out == "127.0.0.1:8080\n[::1]:9090\n"
+    assert captured.err == ""
+
+
+# --- disallow -----------------------------------------------------------------------
+
+
+def test_disallow_localhost_removes_both_stack_entries(settings_file: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    _write_settings(settings_file, {"allow": ["127.0.0.1:8080", "[::1]:8080"]})
+    assert main(["disallow", "localhost:8080"]) == 0
+    captured = capsys.readouterr()
+    assert captured.out == "No longer allowed: 127.0.0.1:8080\nNo longer allowed: [::1]:8080\n"
+    assert captured.err == ""
+    assert _read_settings(settings_file)["allow"] == []
+
+
+def test_disallow_absent_entry_prints_note_and_keeps_file_valid(
+    settings_file: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _write_settings(settings_file, {"allow": ["127.0.0.1:8080"]})
+    assert main(["disallow", "127.0.0.1:9999"]) == 0
+    captured = capsys.readouterr()
+    assert captured.out == "Not in allowlist: 127.0.0.1:9999\n"
+    assert captured.err == ""
+    assert _read_settings(settings_file)["allow"] == ["127.0.0.1:8080"]
+
+
+# --- allow/disallow: errors -----------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["allow", "127.0.0.1"],  # missing port
+        ["allow", "127.0.0.1:"],  # empty port
+        ["allow", "127.0.0.1:0"],  # port 0
+        ["allow", "127.0.0.1:65536"],  # port too large
+        ["allow", "::1:8080"],  # bare IPv6 without brackets
+        ["allow", "http://x:80"],  # scheme
+        ["allow", "[fe80::1%eth0]:80"],  # zone id
+        ["disallow", "127.0.0.1"],  # missing port
+    ],
+)
+def test_allow_bad_target_fails_without_writing(
+    settings_file: Path, argv: list[str], capsys: pytest.CaptureFixture[str]
+) -> None:
+    _write_settings(settings_file, {"allow": ["127.0.0.1:9"]})
+    before = settings_file.read_text(encoding="utf-8")
+    assert main(argv) == 1
+    captured = capsys.readouterr()
+    assert captured.err != ""
+    assert captured.out == ""
+    assert settings_file.read_text(encoding="utf-8") == before
+
+
+def test_allow_unresolvable_host_fails_without_writing(settings_file: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    _write_settings(settings_file, {"allow": ["127.0.0.1:9"]})
+    before = settings_file.read_text(encoding="utf-8")
+    assert main(["allow", "badhost:80"]) == 1
+    captured = capsys.readouterr()
+    assert "badhost" in captured.err
+    assert captured.out == ""
+    assert settings_file.read_text(encoding="utf-8") == before
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["allow", "--list", "extra"],  # --list takes no argument
+        ["allow", "127.0.0.1:80", "extra"],  # extra arguments
+        ["disallow"],  # missing target
+        ["disallow", "a:1", "b:2"],  # extra arguments
+    ],
+)
+def test_allow_usage_errors(settings_file: Path, argv: list[str], capsys: pytest.CaptureFixture[str]) -> None:
+    assert main(argv) == 1
+    captured = capsys.readouterr()
+    assert captured.err == _ALLOW_USAGE
+    assert captured.out == ""
 
 
 # --- usage errors ---------------------------------------------------------------

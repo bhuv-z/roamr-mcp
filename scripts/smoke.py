@@ -1529,6 +1529,8 @@ async def main() -> None:
             + '" onload="window.__done=\'loaded\'" onerror="window.__done=\'error\'"></script></body></html>'
         ).encode()
         server, http_url = _start_http_server()
+        rc, _ = await _run_cli(env, "allow", f"127.0.0.1:{server.server_port}")
+        checker.check("allow local server port", rc == 0, f"rc={rc}")
 
         daemon_pid, desc = await _run_checks(env, http_url, checker, tmp, offline=args.offline)
         if daemon_pid is not None:
@@ -1540,6 +1542,7 @@ async def main() -> None:
         await _run_part_c(env, http_url, checker)
     finally:
         if server is not None:
+            await _run_cli(env, "disallow", f"127.0.0.1:{server.server_port}")
             server.shutdown()
             server.server_close()
         if daemon_pid is not None:

@@ -15,6 +15,7 @@ from roamr_mcp.settings import (
     Settings,
     SettingsError,
     agent_visible,
+    allow_entries,
     is_blocked,
     is_forbidden,
     is_local_port,
@@ -217,7 +218,10 @@ def test_update_creates_nested_parent_directories(tmp_path: Path) -> None:
 def test_written_file_format_is_indented_json_with_newline(tmp_path: Path) -> None:
     path = tmp_path / "settings.json"
     update_settings(lambda settings: settings.blocked.append("bank.de"), path)
-    assert path.read_text(encoding="utf-8") == '{\n  "blocked": [\n    "bank.de"\n  ],\n  "debug": false\n}\n'
+    assert (
+        path.read_text(encoding="utf-8")
+        == '{\n  "blocked": [\n    "bank.de"\n  ],\n  "debug": false,\n  "allow": []\n}\n'
+    )
 
 
 def test_failed_write_reraises_original_error_and_leaves_no_temp(
@@ -287,3 +291,88 @@ def test_blob_and_filesystem_inner_origin_without_scheme_prefix(scheme: str) -> 
 
 def test_blob_without_inner_is_not_blocked() -> None:
     assert not is_blocked("blob:", ["bank.de"])
+
+
+# --- Test 6: the allow list holds exact ip:port entries ------------------------
+
+
+def test_allow_roundtrip(tmp_path: Path) -> None:
+    path = tmp_path / "settings.json"
+    _write(path, {"allow": ["127.0.0.1:8080", "[::1]:8080"]})
+    assert load_settings(path).allow == ["127.0.0.1:8080", "[::1]:8080"]
+
+
+def test_allow_deduplicates_preserving_order(tmp_path: Path) -> None:
+    path = tmp_path / "settings.json"
+    _write(path, {"allow": ["[::1]:8080", "127.0.0.1:8080", "[::1]:8080"]})
+    assert load_settings(path).allow == ["[::1]:8080", "127.0.0.1:8080"]
+
+
+def test_allow_stores_canonical_form(tmp_path: Path) -> None:
+    path = tmp_path / "settings.json"
+    _write(path, {"allow": ["[0:0:0:0:0:0:0:1]:80", "127.0.0.1:080"]})
+    assert load_settings(path).allow == ["[::1]:80", "127.0.0.1:80"]
+
+
+def test_allow_survives_unrelated_updates(tmp_path: Path) -> None:
+    path = tmp_path / "settings.json"
+    _write(path, {"allow": ["127.0.0.1:8080"]})
+
+    def toggle(settings: Settings) -> None:
+        settings.debug = True
+
+    saved = update_settings(toggle, path)
+    assert saved.allow == ["127.0.0.1:8080"]
+    assert load_settings(path).allow == ["127.0.0.1:8080"]
+
+
+def test_update_writes_allow_key(tmp_path: Path) -> None:
+    path = tmp_path / "settings.json"
+
+    def add(settings: Settings) -> None:
+        settings.allow.append("127.0.0.1:8080")
+
+    saved = update_settings(add, path)
+    assert saved.allow == ["127.0.0.1:8080"]
+    data = json.loads(path.read_text(encoding="utf-8"))
+    assert data["allow"] == ["127.0.0.1:8080"]
+
+
+def test_allow_entries_parses_to_ip_port_tuples() -> None:
+    settings = Settings(allow=["127.0.0.1:8080", "[::1]:8080"])
+    assert allow_entries(settings) == {("127.0.0.1", 8080), ("::1", 8080)}
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        {"allow": "x"},
+        {"allow": [42]},
+        {"allow": ["127.0.0.1"]},  # no port
+        {"allow": ["127.0.0.1:0"]},  # port 0
+        {"allow": ["127.0.0.1:65536"]},  # port too large
+        {"allow": ["example.com:80"]},  # hostname
+        {"allow": ["10.0.0.0/8:80"]},  # range
+        {"allow": ["fe80::1%eth0:80"]},  # zone id
+        {"allow": ["http://x:80"]},  # scheme
+        {"allow": ["::1:8080"]},  # bare IPv6 without brackets
+    ],
+)
+def test_invalid_allow_raises(tmp_path: Path, bad: object) -> None:
+    path = tmp_path / "settings.json"
+    _write(path, bad)
+    with pytest.raises(SettingsError) as excinfo:
+        load_settings(path)
+    assert str(excinfo.value).startswith(f"Settings file {path}")
+
+
+def test_update_rejects_invalid_allow_change_without_writing(tmp_path: Path) -> None:
+    path = tmp_path / "settings.json"
+
+    def bad(settings: Settings) -> None:
+        settings.allow.append("example.com:80")
+
+    with pytest.raises(SettingsError, match="Settings file"):
+        update_settings(bad, path)
+    assert not path.exists()
+    assert [entry.name for entry in tmp_path.iterdir() if entry.name.endswith(".tmp")] == []

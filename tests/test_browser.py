@@ -17,8 +17,11 @@ from typing import Any, cast
 from urllib.parse import quote
 
 import pytest
+from playwright.async_api import Error
 
 from roamr_mcp.browser import (
+    _FULL_PAGE_MAX_HEIGHT,
+    _READ_HARD_CAP,
     API_VERSION,
     CHANGED,
     HIDDEN,
@@ -29,6 +32,7 @@ from roamr_mcp.browser import (
     _session_hash,
     _visit_key,
 )
+from roamr_mcp.egress import MAX_REFUSALS, EgressProxy
 from roamr_mcp.local_view import TEMP_ROOT, VIEW_DENIED, VIRTUAL_ORIGIN, file_url, virtual_url
 from roamr_mcp.page_scripts import SOURCE
 from roamr_mcp.search_engines import SEARCH_NOTE
@@ -134,18 +138,22 @@ class _FakeHistoryPage:
         self.reloaded = False
         self.went_back = False
         self.went_forward = False
+        self.response: Any = None
 
     async def new_cdp_session(self, page: Any) -> _FakeCDPSession:
         return _FakeCDPSession(self._nav)
 
-    async def reload(self, wait_until: str = "domcontentloaded", timeout: int = 15000) -> None:  # noqa: ASYNC109
+    async def reload(self, wait_until: str = "domcontentloaded", timeout: int = 15000) -> Any:  # noqa: ASYNC109
         self.reloaded = True
+        return self.response
 
-    async def go_back(self, wait_until: str = "domcontentloaded", timeout: int = 15000) -> None:  # noqa: ASYNC109
+    async def go_back(self, wait_until: str = "domcontentloaded", timeout: int = 15000) -> Any:  # noqa: ASYNC109
         self.went_back = True
+        return self.response
 
-    async def go_forward(self, wait_until: str = "domcontentloaded", timeout: int = 15000) -> None:  # noqa: ASYNC109
+    async def go_forward(self, wait_until: str = "domcontentloaded", timeout: int = 15000) -> Any:  # noqa: ASYNC109
         self.went_forward = True
+        return self.response
 
 
 def _settings(monkeypatch: pytest.MonkeyPatch, tmp_path: Any, content: str) -> None:
@@ -254,7 +262,7 @@ async def test_open_and_navigate_reject_bad_urls_without_launching(
 ) -> None:
     _settings(monkeypatch, tmp_path, "{}")
     brave = Brave(headless=True)
-    with pytest.raises(BrowserError, match="without embedded credentials"):
+    with pytest.raises(BrowserError, match=r"^Invalid URL\.$"):
         await brave.call(method, {"url": url})
     assert brave.launches == 0
 
@@ -309,6 +317,111 @@ async def test_missing_brave_binary_raises_install_hint(monkeypatch: pytest.Monk
     brave = Brave(headless=True)
     with pytest.raises(BrowserError, match="brave-browser not found"):
         await brave._launch()
+
+
+# --- chromium sandbox --------------------------------------------------------
+
+
+class _FakeChromium:
+    """Records launch() kwargs; returns a minimal browser or raises the given error."""
+
+    def __init__(self, error: Exception | None = None) -> None:
+        self.error = error
+        self.calls: list[dict[str, Any]] = []
+
+    async def launch(self, **kwargs: Any) -> Any:
+        self.calls.append(kwargs)
+        if self.error is not None:
+            raise self.error
+        return SimpleNamespace(on=lambda event, handler: None)
+
+
+class _FakeProxy:
+    """Stand-in for EgressProxy: records what the browser layer asks of it."""
+
+    port = 4321
+    username = "proxy-user"
+    password = "proxy-pass"  # noqa: S105 - fake
+
+    def __init__(self, **kwargs: Any) -> None:
+        self.kwargs = kwargs
+        self.started = False
+        self.stopped = False
+        self.allowed_origins: set[str] = set()
+        self.navigations: list[tuple[str, int]] = []
+        self.refusal: str | None = None
+        self.refused_at = float("inf")  # when ``refusal`` was recorded; by default, always recent enough
+        self.asked: list[tuple[str, int]] = []
+        self.refusal_count = 0
+
+    async def start(self) -> None:
+        self.started = True
+
+    async def stop(self) -> None:
+        self.stopped = True
+
+    def register_navigation(self, ip: str, port: int) -> None:
+        self.navigations.append((ip, port))
+
+    def recent_refusal(self, host: str, port: int, since: float = 0.0) -> str | None:
+        self.asked.append((host, port))
+        return self.refusal if self.refused_at >= since else None
+
+
+def _fake_playwright(monkeypatch: pytest.MonkeyPatch, chromium: _FakeChromium) -> None:
+    async def stop() -> None:
+        pass
+
+    async def start() -> Any:
+        return SimpleNamespace(chromium=chromium, stop=stop)
+
+    monkeypatch.setenv("BRAVE_BIN", "/usr/bin/brave-browser")
+    monkeypatch.setattr("roamr_mcp.browser.async_playwright", lambda: SimpleNamespace(start=start))
+    monkeypatch.setattr("roamr_mcp.browser.EgressProxy", _FakeProxy)
+
+
+async def test_launch_requests_chromium_sandbox(monkeypatch: pytest.MonkeyPatch) -> None:
+    async def no_sweep(_self: Brave) -> None:
+        return None
+
+    chromium = _FakeChromium()
+    _fake_playwright(monkeypatch, chromium)
+    monkeypatch.setattr("roamr_mcp.browser.Brave._idle_sweeper", no_sweep)
+    brave = Brave(headless=False)
+    await brave._launch()
+    assert brave._idle_task is not None
+    await brave._idle_task
+    assert len(chromium.calls) == 1
+    assert chromium.calls[0]["chromium_sandbox"] is True
+    assert not any("--no-sandbox" in arg for arg in chromium.calls[0]["args"])
+
+
+async def test_launch_failure_raises_sandbox_hint_without_retry(monkeypatch: pytest.MonkeyPatch) -> None:
+    cause = Error("No usable sandbox!")
+    chromium = _FakeChromium(cause)
+    _fake_playwright(monkeypatch, chromium)
+    brave = Brave(headless=False)
+    with pytest.raises(BrowserError, match="sandbox") as exc:
+        await brave._launch()
+    assert "No usable sandbox!" in str(exc.value)
+    assert "If it is a sandbox error" in str(exc.value)
+    assert exc.value.__cause__ is cause
+    assert len(chromium.calls) == 1
+    assert brave.browser is None
+    assert brave.launches == 0
+    assert brave._proxy is None  # the guard does not outlive a failed launch
+
+
+async def test_launch_failure_truncates_cause_to_first_line(monkeypatch: pytest.MonkeyPatch) -> None:
+    chromium = _FakeChromium(Error("x" * 300 + "y" * 200 + "\nsecond line"))
+    _fake_playwright(monkeypatch, chromium)
+    brave = Brave(headless=False)
+    with pytest.raises(BrowserError) as exc:
+        await brave._launch()
+    message = str(exc.value)
+    assert f": {'x' * 300}. If it is a sandbox error" in message
+    assert "y" * 2 not in message
+    assert "second line" not in message
 
 
 # --- per-session: status hash, tab isolation, visited map, tab cap -----------
@@ -2132,3 +2245,519 @@ async def test_session_isolation_rejects_other_sessions_ref(monkeypatch: pytest.
     result = await brave.call("click", args, session="A")
     assert result["clicked"] is True
     assert element.clicked == 1
+
+
+# --- network guard: launch, downloads, status ---------------------------------
+
+
+async def test_launch_routes_all_traffic_through_the_proxy(monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> None:
+    _settings(monkeypatch, tmp_path, '{"allow": ["10.0.0.5:8080"]}')
+    chromium = _FakeChromium()
+    _fake_playwright(monkeypatch, chromium)
+    brave = Brave(headless=False)
+    await brave._launch()
+    proxy = cast(_FakeProxy, brave._proxy)
+    assert proxy.started is True
+    assert proxy.kwargs["allowlist"]() == {("10.0.0.5", 8080)}
+    assert isinstance(proxy.kwargs["local_addrs"], list)
+    launch = chromium.calls[0]
+    assert launch["proxy"] == {
+        "server": "http://127.0.0.1:4321",
+        "username": "proxy-user",
+        "password": "proxy-pass",
+        "bypass": "",
+    }
+    assert launch["chromium_sandbox"] is True
+    for flag in (
+        "--proxy-bypass-list=<-loopback>",
+        "--webrtc-ip-handling-policy=disable_non_proxied_udp",
+        "--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1",
+        "--disable-quic",
+        "--dns-prefetch-disable",
+        "--disable-background-networking",
+        "--disable-component-update",
+        "--disable-sync",
+        "--metrics-recording-only",
+    ):
+        assert flag in launch["args"]
+    assert not any(arg.startswith("--force-webrtc-ip-handling-policy") for arg in launch["args"])
+    [disabled] = [arg for arg in launch["args"] if arg.startswith("--disable-features=")]
+    features = disabled.removeprefix("--disable-features=").split(",")
+    assert "WebRtcHideLocalIpsWithMdns" in features
+    assert "HttpsUpgrades" in features
+    # Playwright drops a default arg only on an exact match: its flag is ours minus the added feature.
+    assert launch["ignore_default_args"] == [
+        "--enable-automation",
+        disabled.removesuffix(",WebRtcHideLocalIpsWithMdns"),
+    ]
+    brave.browser = None  # as after a disconnect: relaunching replaces the proxy
+    await brave._launch()
+    assert proxy.stopped is True
+    second = cast(_FakeProxy, brave._proxy)
+    assert second is not proxy
+    brave.browser = None
+    await brave.close()
+    assert second.stopped is True
+    assert brave._proxy is None
+
+
+class _DownloadContext:
+    def __init__(self) -> None:
+        self.pages: list[Any] = []
+        self.handlers: dict[str, Any] = {}
+
+    async def route(self, pattern: str, handler: Any) -> None:
+        pass
+
+    def on(self, event: str, handler: Any) -> None:
+        self.handlers[event] = handler
+
+
+async def test_session_context_refuses_downloads(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    brave = Brave(headless=False)
+    context = _DownloadContext()
+    options: list[dict[str, Any]] = []
+    cancelled: list[bool] = []
+
+    async def new_context(**kwargs: Any) -> Any:
+        options.append(kwargs)
+        return context
+
+    async def launch() -> Any:
+        return SimpleNamespace(new_context=new_context)
+
+    async def cancel() -> None:
+        cancelled.append(True)
+        raise RuntimeError("already gone")  # must be swallowed
+
+    monkeypatch.setattr(brave, "_launch", launch)
+    await brave._create_session("s")
+    assert options == [{"no_viewport": True, "accept_downloads": False}]
+    await context.handlers["download"](SimpleNamespace(url="https://x.example/f?token=SECRETVALUE", cancel=cancel))
+    assert cancelled == [True]
+    assert capsys.readouterr().err == "Download refused: https://x.example/f?token=REDACTED\n"
+
+
+async def test_status_reports_network_guard(monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> None:
+    _settings(monkeypatch, tmp_path, "{}")
+    brave = Brave(headless=True)
+    assert (await brave.call("status", {}))["networkGuard"] == {"running": False, "refusals": 0}
+    proxy = _FakeProxy()
+    proxy.refusal_count = 3
+    brave._proxy = proxy  # type: ignore[assignment]
+    assert (await brave.call("status", {}))["networkGuard"] == {"running": True, "refusals": 3}
+
+
+def test_egress_refusal_count() -> None:
+    proxy = EgressProxy(allowlist=set)
+    assert proxy.refusal_count == 0
+    proxy._refusals.append((0.0, "10.0.0.1", 80, "private"))
+    assert proxy.refusal_count == 1
+
+
+# --- network guard: navigation token and refusals -----------------------------
+
+
+def _guarded(monkeypatch: pytest.MonkeyPatch, page: Any) -> tuple[Brave, _FakeProxy]:
+    brave = Brave(headless=True)
+    proxy = _FakeProxy()
+    brave._proxy = proxy  # type: ignore[assignment]
+    sess = _fake_session(context=_NavContext(page))
+    monkeypatch.setattr(brave, "_session_context", _stub_session(sess))
+    monkeypatch.setattr(brave, "page", _stub_page_sess(page))
+    return brave, proxy
+
+
+@pytest.mark.parametrize("method", ["open", "navigate"])
+@pytest.mark.parametrize(
+    ("allow", "url", "expected"),
+    [
+        ("10.0.0.5:8080", "http://10.0.0.5:8080/a", [("10.0.0.5", 8080)]),
+        ("[::1]:443", "https://[::1]/", [("::1", 443)]),
+        ("127.0.0.1:80", "http://127.1/", [("127.0.0.1", 80)]),
+        ("10.0.0.5:8080", "http://10.0.0.5:81/", []),
+        ("93.184.215.14:443", "https://93.184.215.14/", []),
+    ],
+)
+async def test_token_registered_before_goto_only_for_allowlisted_private(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Any,
+    method: str,
+    allow: str,
+    url: str,
+    expected: list[tuple[str, int]],
+) -> None:
+    _settings(monkeypatch, tmp_path, f'{{"allow": ["{allow}"]}}')
+    seen: list[list[tuple[str, int]]] = []
+
+    class _Page(_NavPage):
+        async def goto(self, *args: Any, **kwargs: Any) -> Any:
+            seen.append(list(proxy.navigations))
+            return None
+
+    brave, proxy = _guarded(monkeypatch, _Page(url))
+    await brave.call(method, {"url": url, "tabId": "t"}, session="s")
+    assert seen == [expected]
+
+
+async def test_token_for_hostname_uses_resolved_addresses(monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> None:
+    _settings(monkeypatch, tmp_path, '{"allow": ["10.0.0.5:80"]}')
+    answers = ["10.0.0.5", "93.184.215.14"]
+
+    async def getaddrinfo(host: str, port: int, **kwargs: Any) -> list[Any]:
+        return [(0, 0, 0, "", (ip, port)) for ip in answers]
+
+    monkeypatch.setattr(asyncio.get_running_loop(), "getaddrinfo", getaddrinfo)
+    brave = Brave(headless=True)
+    proxy = _FakeProxy()
+    brave._proxy = proxy  # type: ignore[assignment]
+    await brave._register_private_navigation("http://nas.home/")
+    assert proxy.navigations == [("10.0.0.5", 80)]
+    assert brave._private_hosts == {("nas.home", 80): {"10.0.0.5"}}
+
+
+@pytest.mark.parametrize("method", ["open", "navigate"])
+@pytest.mark.parametrize(
+    ("url", "target"),
+    [
+        ("https://10.0.0.5/secret/path?token=SECRETVALUE", "10.0.0.5:443"),
+        ("http://[fd00::1]:8080/secret", "[fd00::1]:8080"),
+    ],
+)
+async def test_refused_navigation_suggests_allow(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Any, method: str, url: str, target: str
+) -> None:
+    _settings(monkeypatch, tmp_path, "{}")
+    error = RuntimeError(f"net::ERR_TUNNEL_CONNECTION_FAILED at {url}")
+    brave, proxy = _guarded(monkeypatch, _RefusedPage(url, error=error))
+    proxy.refusal = "private"
+    with pytest.raises(BrowserError) as exc:
+        await brave.call(method, {"url": url, "tabId": "t"}, session="s")
+    assert str(exc.value) == f"{target} is a private address. The user can allow it with `roamr-mcp allow {target}`."
+
+
+async def test_refusal_that_allow_cannot_lift_names_the_guard(monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> None:
+    _settings(monkeypatch, tmp_path, "{}")
+    brave, proxy = _guarded(monkeypatch, _RefusedPage("https://10.0.0.5/", error=RuntimeError("x")))
+    proxy.refusal = "private-gate"
+    with pytest.raises(BrowserError) as exc:
+        await brave.call("open", {"url": "https://10.0.0.5/"}, session="s")
+    assert str(exc.value) == "10.0.0.5:443 was blocked by the network guard (private-gate)."
+
+
+class _RefusedPage(_NavPage):
+    closed = False
+
+    async def close(self) -> None:
+        self.closed = True
+
+
+@pytest.mark.parametrize("new_refusal", [True, False])
+async def test_plain_http_refusal_page_is_an_error_only_if_the_proxy_just_refused(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Any, new_refusal: bool
+) -> None:
+    _settings(monkeypatch, tmp_path, "{}")
+
+    class _Page(_RefusedPage):
+        async def goto(self, *args: Any, **kwargs: Any) -> Any:
+            proxy.refusal_count += int(new_refusal)
+            return SimpleNamespace(status=403)
+
+    page = _Page("http://10.0.0.5/")
+    brave, proxy = _guarded(monkeypatch, page)
+    proxy.refusal = "private"
+    if new_refusal:
+        with pytest.raises(BrowserError, match=r"roamr-mcp allow 10\.0\.0\.5:80"):
+            await brave.call("open", {"url": "http://10.0.0.5/"}, session="s")
+        assert page.closed is True
+    else:
+        assert (await brave.call("open", {"url": "http://10.0.0.5/"}, session="s"))["url"] == "http://10.0.0.5/"
+
+
+@pytest.mark.parametrize("download", [True, False])
+async def test_stale_refusal_is_not_blamed_on_a_later_navigation(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Any, download: bool
+) -> None:
+    """Refused, then allowed: a later download or the site's own 403 must not report the old refusal."""
+    _settings(monkeypatch, tmp_path, '{"allow": ["10.0.0.5:80"]}')
+
+    class _Page(_RefusedPage):
+        async def goto(self, *args: Any, **kwargs: Any) -> Any:
+            if download:
+                raise RuntimeError("Download is starting")
+            return SimpleNamespace(status=403)
+
+    brave, proxy = _guarded(monkeypatch, _Page("http://10.0.0.5/"))
+    proxy.refusal = "private"
+    proxy.refused_at = time.time() - 60
+    proxy.refusal_count = MAX_REFUSALS  # a full ring: the count alone cannot rule out a new refusal
+    call = brave.call("open", {"url": "http://10.0.0.5/"}, session="s")
+    if download:
+        with pytest.raises(RuntimeError, match="Download is starting"):  # the goto error itself
+            await call
+    else:
+        assert (await call)["url"] == "http://10.0.0.5/"
+    assert proxy.asked == [("10.0.0.5", 80)]
+
+
+# --- network guard: history actions -------------------------------------------
+
+
+_HISTORY_NAV = {
+    "currentIndex": 1,
+    "entries": [{"url": "http://10.0.0.5/back"}, {"url": "http://10.0.0.5/now"}, {"url": "http://10.0.0.5/fwd"}],
+}
+
+
+@pytest.mark.parametrize("failure", [None, "403", "error"])
+@pytest.mark.parametrize(
+    ("action", "method", "target"),
+    [
+        ("reload", "reload", "http://10.0.0.5/now"),
+        ("back", "go_back", "http://10.0.0.5/back"),
+        ("forward", "go_forward", "http://10.0.0.5/fwd"),
+    ],
+)
+async def test_history_registers_target_before_acting_and_surfaces_refusals(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Any, action: str, method: str, target: str, failure: str | None
+) -> None:
+    _settings(monkeypatch, tmp_path, '{"allow": ["10.0.0.5:80"]}')
+    events: list[str] = []
+
+    async def act(**kwargs: Any) -> Any:
+        events.append(method)
+        if failure == "error":
+            raise RuntimeError("net::ERR_FAILED")
+        if failure == "403":
+            proxy.refusal_count += 1
+            return SimpleNamespace(status=403)
+        return SimpleNamespace(status=200)
+
+    page = _FakeHistoryPage(_HISTORY_NAV, url="http://10.0.0.5/now")
+    setattr(page, method, act)
+    brave, proxy = _guarded(monkeypatch, page)
+    register = brave._register_private_navigation
+
+    async def record(url: str) -> None:
+        events.append(url)
+        await register(url)
+
+    monkeypatch.setattr(brave, "_register_private_navigation", record)
+    call = brave.call("history", {"tabId": "t", "action": action}, session="s")
+    if failure is None:
+        assert (await call)["tabId"] == "t"
+    else:
+        proxy.refusal = "private"
+        with pytest.raises(BrowserError, match=r"roamr-mcp allow 10\.0\.0\.5:80"):
+            await call
+    assert events == [target, method]
+    assert proxy.navigations == [("10.0.0.5", 80)]
+
+
+async def test_history_error_without_a_refusal_is_unchanged(monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> None:
+    _settings(monkeypatch, tmp_path, "{}")
+    error = RuntimeError("Timeout 15000ms exceeded")
+
+    async def reload(**kwargs: Any) -> Any:
+        raise error
+
+    page = _FakeHistoryPage(_HISTORY_NAV, url="http://10.0.0.5/now")
+    monkeypatch.setattr(page, "reload", reload)
+    brave, _ = _guarded(monkeypatch, page)
+    with pytest.raises(RuntimeError) as exc:
+        await brave.call("history", {"tabId": "t", "action": "reload"}, session="s")
+    assert exc.value is error
+
+
+# --- network guard: allowed_origins -------------------------------------------
+
+
+class _OriginPage:
+    def __init__(self) -> None:
+        self.main_frame = FakeFrame("about:blank")
+        self.handlers: dict[str, Any] = {}
+
+    def on(self, event: str, handler: Any) -> None:
+        self.handlers[event] = handler
+
+    async def title(self) -> str:
+        return "t"
+
+    def load(self, url: str, status: int | None = 200) -> None:
+        """A main-frame navigation: the response (if observed), then the commit."""
+        if status is not None:
+            request = SimpleNamespace(
+                url=url,
+                method="GET",
+                resource_type="document",
+                frame=self.main_frame,
+                is_navigation_request=lambda: True,
+            )
+            self.handlers["response"](SimpleNamespace(request=request, status=status))
+        self.main_frame.url = url
+        self.handlers["framenavigated"](self.main_frame)
+
+
+def _origin_setup(monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> tuple[Brave, _FakeProxy, _Session]:
+    _settings(monkeypatch, tmp_path, '{"allow": ["10.0.0.5:443", "[fd00::1]:8080"]}')
+    brave = Brave(headless=True)
+    proxy = _FakeProxy()
+    brave._proxy = proxy  # type: ignore[assignment]
+    return brave, proxy, _fake_session()
+
+
+async def test_allowed_origins_follow_the_main_frame(monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> None:
+    brave, proxy, sess = _origin_setup(monkeypatch, tmp_path)
+    first, second = _OriginPage(), _OriginPage()
+    for page in (first, second):
+        brave._watch(sess, page)  # type: ignore[arg-type]
+    first.load("https://10.0.0.5/app")
+    assert proxy.allowed_origins == {"https://10.0.0.5:443"}
+    second.load("http://[fd00::1]:8080/")
+    assert proxy.allowed_origins == {"https://10.0.0.5:443", "http://[fd00::1]:8080"}
+    second.load("https://example.com/")
+    assert proxy.allowed_origins == {"https://10.0.0.5:443"}
+    second.load("https://10.0.0.5/other")
+    await brave._forget_page(sess, first, "t")  # type: ignore[arg-type]
+    assert proxy.allowed_origins == {"https://10.0.0.5:443"}  # the second tab still holds it
+    second.handlers["close"](second)
+    assert proxy.allowed_origins == set()
+
+
+@pytest.mark.parametrize(
+    ("url", "status"),
+    [
+        ("https://10.0.0.5:444/", 200),  # port not allowlisted
+        ("https://10.0.0.5/", 403),  # the proxy's refusal page commits the URL too
+        ("https://10.0.0.5/", None),  # no response observed (e.g. a popup's first load)
+        ("https://rebind.example/", 200),  # a name the server never resolved to a private address
+    ],
+)
+async def test_allowed_origins_stay_empty_when_in_doubt(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Any, url: str, status: int | None
+) -> None:
+    brave, proxy, sess = _origin_setup(monkeypatch, tmp_path)
+    page = _OriginPage()
+    brave._watch(sess, page)  # type: ignore[arg-type]
+    page.load(url, status)
+    assert proxy.allowed_origins == set()
+
+
+async def test_allowed_origins_for_a_navigated_hostname(monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> None:
+    brave, proxy, sess = _origin_setup(monkeypatch, tmp_path)
+    brave._private_hosts[("nas.home", 443)] = {"10.0.0.5"}
+    page = _OriginPage()
+    brave._watch(sess, page)  # type: ignore[arg-type]
+    page.load("https://nas.home/")
+    assert proxy.allowed_origins == {"https://10.0.0.5:443"}
+
+
+# --- per-call caps -----------------------------------------------------------
+
+
+class _LongTextResult:
+    """COLLECT handle fake: long visible text and no controls."""
+
+    def __init__(self, text: str) -> None:
+        self.text = text
+
+    async def evaluate(self, expression: str) -> dict[str, Any]:
+        return {"href": "https://example.com", "text": self.text, "items": []}
+
+    async def get_property(self, name: str) -> "_LongTextResult":
+        return self
+
+    async def get_properties(self) -> dict[str, Any]:
+        return {}
+
+    async def dispose(self) -> None:
+        pass
+
+
+class _LongFrame:
+    url = "https://example.com"
+    parent_frame = None
+
+    def __init__(self, length: int) -> None:
+        self.body = "a" * length
+
+    async def evaluate(self, expression: str) -> dict[str, str]:
+        return {"href": self.url, "html": self.body}
+
+    async def evaluate_handle(self, expression: str) -> _LongTextResult:
+        return _LongTextResult(self.body)
+
+
+@pytest.mark.parametrize(("source", "key"), [(True, "html"), (False, "text")])
+async def test_read_clamps_to_hard_cap(monkeypatch: pytest.MonkeyPatch, source: bool, key: str) -> None:
+    brave = Brave(headless=True)
+    fake_frame = _LongFrame(_READ_HARD_CAP + 50)
+
+    async def frame(sess: Any, tab_id: str, frame_id: str | None) -> tuple[Any, Any, Any]:
+        return _SourcePage(), fake_frame, SimpleNamespace(blocked=[])
+
+    monkeypatch.setattr(brave, "frame", frame)
+    monkeypatch.setattr(brave, "_visible", lambda url, settings: True)
+    monkeypatch.setattr(brave, "unchanged", lambda page, frame, settings: True)
+    args = {"tabId": "t", "source": source, "maxChars": _READ_HARD_CAP * 2}
+    first = await brave.read(_fake_session(), args)
+    assert len(first[key]) == _READ_HARD_CAP
+    assert first["charsTotal"] == _READ_HARD_CAP + 50
+    assert first["nextCharOffset"] == _READ_HARD_CAP
+    rest = await brave.read(_fake_session(), {**args, "charOffset": first["nextCharOffset"]})
+    assert len(rest[key]) == 50
+    assert rest["nextCharOffset"] is None
+
+
+class _FakeFullPage:
+    """Answers the scroll-size and viewport scripts and records screenshot() arguments."""
+
+    def __init__(self, scroll_height: int, data: bytes = b"PNG") -> None:
+        self.scroll_height = scroll_height
+        self.data = data
+        self.shots: list[dict[str, Any]] = []
+
+    async def evaluate(self, expression: str) -> dict[str, float]:
+        if "scrollHeight" in expression:
+            return {"w": 1600, "h": self.scroll_height}
+        return {"width": 1600, "height": 900, "dpr": 2.0, "x": 0, "y": 0}
+
+    async def screenshot(self, **kwargs: Any) -> bytes:
+        self.shots.append(kwargs)
+        return self.data
+
+
+def _full_page_brave(monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> Brave:
+    _settings(monkeypatch, tmp_path, "{}")
+    monkeypatch.setattr("roamr_mcp.browser.embeds_forbidden", lambda *a, **k: False)
+    return Brave(headless=True)
+
+
+async def test_save_shot_full_page_clips_tall_page(monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> None:
+    brave = _full_page_brave(monkeypatch, tmp_path)
+    page = _FakeFullPage(_FULL_PAGE_MAX_HEIGHT + 1000)
+    data, w, h = await brave._save_shot(page, full_page=True, width=None, fmt="png")  # type: ignore[arg-type]
+    clip = {"x": 0, "y": 0, "width": 1600, "height": _FULL_PAGE_MAX_HEIGHT}
+    # full_page accompanies the clip, otherwise Playwright would trim it to the viewport
+    assert page.shots == [{"type": "png", "full_page": True, "clip": clip}]
+    assert (data, w, h) == (b"PNG", 3200, _FULL_PAGE_MAX_HEIGHT * 2)
+
+
+async def test_save_shot_full_page_within_limit_is_unclipped(monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> None:
+    brave = _full_page_brave(monkeypatch, tmp_path)
+    page = _FakeFullPage(_FULL_PAGE_MAX_HEIGHT)
+    _, w, h = await brave._save_shot(page, full_page=True, width=None, fmt="png")  # type: ignore[arg-type]
+    assert page.shots == [{"type": "png", "full_page": True}]
+    assert (w, h) == (3200, _FULL_PAGE_MAX_HEIGHT * 2)
+
+
+async def test_save_shot_full_page_refuses_oversized_data(monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> None:
+    monkeypatch.setattr("roamr_mcp.browser._FULL_PAGE_MAX_BYTES", 4)
+    brave = _full_page_brave(monkeypatch, tmp_path)
+    at_limit = _FakeFullPage(900, b"1234")
+    data, _, _ = await brave._save_shot(at_limit, full_page=True, width=None, fmt="png")  # type: ignore[arg-type]
+    assert data == b"1234"
+    with pytest.raises(BrowserError, match=r"^Screenshot too large\.$"):
+        await brave._save_shot(_FakeFullPage(900, b"12345"), full_page=True, width=None, fmt="png")  # type: ignore[arg-type]

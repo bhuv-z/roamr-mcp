@@ -87,6 +87,8 @@ The Python dependencies (`mcp`, `playwright`) are installed by uv from the lockf
 - Only one browser call runs at a time, across all sessions.
 - A session holds at most 10 tabs, and its context closes after 15 minutes without use; `roamr-mcp --stop` stops the daemon for the current mode.
 - Local pages are reached with `brave_open` or `brave_navigate` and a `file://` URL. `brave_history` back/forward into a local page from an http(s) page, and opening a local page in a new tab, are refused.
+- A local dev server must be allowlisted by the user, e.g. `roamr-mcp allow localhost:5173`; loopback works over http, other LAN addresses need https. See [SECURITY.md](SECURITY.md#containment).
+- Brave must be able to start its sandbox (the setuid helper installed with the `brave-browser` package, or unprivileged user namespaces); Roamr refuses to run Brave without it.
 - Headless and visible modes keep separate search-engine cool-down state.
 - CI runs lint, type, unit and security checks on every push and pull request; browser behaviour is covered by an E2E workflow on push to `main` (network-free smoke plus a real-model agent check) and locally (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 
