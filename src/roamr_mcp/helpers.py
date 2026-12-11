@@ -217,6 +217,39 @@ def redact_url(raw: str) -> str:
     return urlunsplit((parts.scheme, netloc, parts.path, urlencode(pairs), fragment))
 
 
+def validate_url(url: str) -> str:
+    """Return ``url`` unchanged when valid; otherwise raise ValueError with the fixed message "Invalid URL.".
+
+    Valid means: at most 8192 characters, no control character or whitespace anywhere, scheme http,
+    https or file (file may have an empty netloc but needs a path), port within 1..65535 when given,
+    and no embedded credentials. The message never contains the rejected value.
+    """
+    if len(url) > 8192:
+        raise ValueError("Invalid URL.")
+    for char in url:
+        if ord(char) < 0x20 or ord(char) == 0x7F or char.isspace():
+            raise ValueError("Invalid URL.")
+    try:
+        parts = urlsplit(url)
+        port = parts.port  # raises ValueError on malformed or out-of-range ports
+    except ValueError:
+        raise ValueError("Invalid URL.") from None
+    scheme = parts.scheme.lower()
+    if scheme not in ("http", "https", "file"):
+        raise ValueError("Invalid URL.")
+    if parts.username or parts.password:
+        raise ValueError("Invalid URL.")
+    if port is not None and not 1 <= port <= 65535:
+        raise ValueError("Invalid URL.")
+    if scheme == "file":
+        # file:///path has an empty netloc; any file URL still needs a path.
+        if not parts.path:
+            raise ValueError("Invalid URL.")
+    elif not parts.netloc:
+        raise ValueError("Invalid URL.")
+    return url
+
+
 # Key names like Enter, ArrowDown, Control+a, Meta+Shift+P; no free strings.
 _KEY_RE = re.compile(
     r"((Control|Shift|Alt|Meta|ControlOrMeta)\+){0,3}"

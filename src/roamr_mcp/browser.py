@@ -10,11 +10,13 @@ import asyncio
 import base64
 import contextlib
 import hashlib
+import ipaddress
 import json
 import logging
 import math
 import os
 import shutil
+import socket
 import sys
 import time
 from dataclasses import dataclass, field
@@ -31,8 +33,10 @@ from playwright.async_api import (
     BrowserContext,
     CDPSession,
     ConsoleMessage,
+    Download,
     ElementHandle,
     Error,
+    FloatRect,
     Frame,
     Page,
     Playwright,
@@ -43,6 +47,7 @@ from playwright.async_api import (
 )
 
 from roamr_mcp.display import VirtualDisplay
+from roamr_mcp.egress import MAX_REFUSALS, EgressProxy, classify, parse_literal_host
 from roamr_mcp.helpers import (
     embeds_forbidden,
     frame_visible,
@@ -53,6 +58,7 @@ from roamr_mcp.helpers import (
     strip_icons,
     upload_paths,
     valid_key,
+    validate_url,
     write_screenshot,
 )
 from roamr_mcp.local_view import (
@@ -69,7 +75,7 @@ from roamr_mcp.local_view import (
 )
 from roamr_mcp.page_scripts import COLLECT, DESCRIBE, SOURCE
 from roamr_mcp.search_engines import SEARCH_NOTE, SearchState, bot_check_engine, engine_for, probable_challenge
-from roamr_mcp.settings import Settings, agent_visible, load_settings
+from roamr_mcp.settings import Settings, agent_visible, allow_entries, load_settings
 
 _log = logging.getLogger(__name__)
 
@@ -91,8 +97,41 @@ _VISITED_CAP = 40
 _SESSION_EXPIRED = "Session expired; its tabs were closed. Open a page again."
 _SOURCES_MAX_URLS = 8
 _SOURCES_MAX_CHARS = 600
+_READ_HARD_CAP = 200_000  # chars one read call can return, whatever maxChars says
+_FULL_PAGE_MAX_HEIGHT = 16384  # CSS px captured by a full-page screenshot
+_FULL_PAGE_MAX_BYTES = 50 * 1024 * 1024
 _NO_BACK = "No page to go back to."
 _NO_FORWARD = "No page to go forward to."
+
+_RESOLVE_SECONDS = 5.0
+# Statuses the egress proxy answers with itself: such a document never counts as a loaded private origin.
+_PROXY_STATUSES = (400, 403, 407, 413, 502)
+# Proxy refusal reasons that `roamr-mcp allow` cannot lift; every other reason is an address rule.
+_GUARD_REASONS = ("proxy-self", "private-gate", "unsupported-upgrade", "body-too-large")
+# Playwright 1.65's own --disable-features list (disabledFeatures in its chromiumSwitches.ts). Hardcoded:
+# re-copy it when upgrading Playwright. Chromium honours one --disable-features, so ours must carry theirs.
+_PLAYWRIGHT_DISABLED_FEATURES = (
+    "AvoidUnnecessaryBeforeUnloadCheckSync,DestroyProfileOnBrowserClose,HttpsUpgrades,"
+    "HttpsFirstBalancedModeAutoEnable,LensOverlay,MediaRouter,PaintHolding,ThirdPartyStoragePartitioning,"
+    "AvoidCorsURLLoaderRestartOnRedirect,TcpPortRandomizationWin,OptimizationHints,NetworkTimeServiceQuerying,"
+    "AimEnabled,PreconnectToSearch,msForceBrowserSignIn,msEdgeUpdateLaunchServicesPreferredVersion"
+)
+_LAUNCH_GUARDS = (
+    # Intentionally duplicates Playwright's bypass="" injection: defence in depth if a future version drops it.
+    "--proxy-bypass-list=<-loopback>",
+    # W1: no WebRTC UDP outside the proxy. Brave ignores the "--force-" spelling of this switch.
+    "--webrtc-ip-handling-policy=disable_non_proxied_udp",
+    # W1: every hostname maps to NOTFOUND, so the browser does no DNS itself; 127.0.0.1 (the proxy) is excluded.
+    "--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1",
+    # W1: no mDNS traffic to hide WebRTC local IPs. Must stay the only --disable-features (see _launch).
+    f"--disable-features={_PLAYWRIGHT_DISABLED_FEATURES},WebRtcHideLocalIpsWithMdns",
+    "--disable-quic",
+    "--dns-prefetch-disable",
+    "--disable-background-networking",
+    "--disable-component-update",
+    "--disable-sync",
+    "--metrics-recording-only",
+)
 
 _PIXEL_BUDGET = 1280 * 720  # soft target for returned screenshots (used by the capture step)
 MIN_SCALE = 0.75  # readability floor: output px per CSS px
@@ -142,6 +181,36 @@ def _visit_key(url: str) -> str:
     return urlunsplit((parts.scheme, parts.netloc, parts.path, parts.query, ""))
 
 
+def _local_addresses() -> list[ipaddress.IPv4Address | ipaddress.IPv6Address]:
+    """This machine's own interface addresses, best effort (loopback is in the deny table anyway)."""
+    try:
+        infos = socket.getaddrinfo(socket.gethostname(), None, type=socket.SOCK_STREAM)
+        return list(dict.fromkeys(ipaddress.ip_address(str(info[4][0])) for info in infos))
+    except (OSError, ValueError):
+        return []
+
+
+def _endpoint(url: str) -> tuple[str, str, int] | None:
+    """``(scheme, host, port)`` of an http(s) URL; the host has no brackets, an IP literal is canonical."""
+    try:
+        parts = urlsplit(url)
+        port = parts.port
+        scheme = parts.scheme.lower()
+        host = parts.hostname
+        if scheme not in ("http", "https") or not host:
+            return None
+        literal = parse_literal_host(host)
+    except ValueError:
+        return None
+    if port is None:
+        port = 443 if scheme == "https" else 80
+    return scheme, host if literal is None else str(literal), port
+
+
+def _bracketed(host: str) -> str:
+    return f"[{host}]" if ":" in host else host
+
+
 def _session_hash(key: str) -> str:
     return hashlib.sha256(key.encode("utf-8")).hexdigest()[:8]
 
@@ -184,6 +253,14 @@ class Brave:
         # Last returned screenshot per tab: {"scale", "cssWidth", "cssHeight"}; drives x/y conversion.
         self._shot_scale: WeakKeyDictionary[Page, dict[str, float]] = WeakKeyDictionary()
         self._search = SearchState()  # daemon-wide search throttle and bot-check cool-down
+        self._proxy: EgressProxy | None = None
+        self._local_addrs: list[ipaddress.IPv4Address | ipaddress.IPv6Address] = []
+        # Hostnames the server itself navigated to that resolved to allowlisted private addresses.
+        self._private_hosts: dict[tuple[str, int], set[str]] = {}
+        # Per open tab: the allowlisted origins it contributes to the proxy's allowed_origins.
+        self._page_origins: dict[Page, set[str]] = {}
+        # Per tab: (scheme, host, port) of the last main-frame document the proxy did not answer itself.
+        self._loaded: WeakKeyDictionary[Page, tuple[str, str, int] | None] = WeakKeyDictionary()
 
     def _bot_check_fields(self, url: str, text: str = "", status: int | None = None) -> dict[str, Any]:
         """Result fields flagging a bot check (and recording the cool-down), or ``{}``."""
@@ -294,7 +371,95 @@ class Brave:
             return True
         return is_virtual_origin(frame.url)  # subresource: requesting frame must be virtual
 
+    async def _register_private_navigation(self, url: str) -> None:
+        """Give the proxy a one-shot token when a server navigation targets an allowlisted private address."""
+        endpoint = _endpoint(url)
+        if self._proxy is None or endpoint is None or is_virtual_origin(url):
+            return
+        _, host, port = endpoint
+        literal = parse_literal_host(host)
+        if literal is not None:
+            addresses = [literal]
+        else:
+            try:
+                loop = asyncio.get_running_loop()
+                infos = await asyncio.wait_for(loop.getaddrinfo(host, port, type=socket.SOCK_STREAM), _RESOLVE_SECONDS)
+                addresses = list(dict.fromkeys(ipaddress.ip_address(str(info[4][0])) for info in infos))
+            except (OSError, TimeoutError, ValueError):
+                return
+        allowed = allow_entries(load_settings())
+        private = {
+            str(ip)
+            for ip in addresses
+            if not classify(ip, local_addrs=self._local_addrs)[0] and (str(ip), port) in allowed
+        }
+        for ip in private:
+            self._proxy.register_navigation(ip, port)
+        if literal is None:
+            if private:
+                self._private_hosts[(host, port)] = private
+            else:
+                self._private_hosts.pop((host, port), None)
+
+    def _origins_of(self, page: Page, url: str) -> set[str]:
+        """Allowlisted ``scheme://ip:port`` origins of a committed main-frame URL; empty when in doubt.
+
+        Names are never resolved here (a rebinding name could point anywhere by now): only IP
+        literals and names recorded by ``_register_private_navigation`` count. The document must
+        also have been served, not refused: a refusal page commits the private URL too.
+        """
+        endpoint = _endpoint(url)
+        if endpoint is None or self._loaded.get(page) != endpoint:
+            return set()
+        scheme, host, port = endpoint
+        addresses = {host} if parse_literal_host(host) is not None else self._private_hosts.get((host, port), set())
+        if not addresses:
+            return set()
+        allowed = allow_entries(load_settings())
+        return {f"{scheme}://{_bracketed(ip)}:{port}" for ip in addresses if (ip, port) in allowed}
+
+    def _track_origin(self, page: Page, url: str | None) -> None:
+        """Replace this tab's contribution to ``allowed_origins``; ``url=None`` removes it."""
+        if self._proxy is None:
+            return
+        origins: set[str] = set()
+        if url is not None:
+            try:
+                origins = self._origins_of(page, url)
+            except ValueError:  # unreadable settings: fail closed
+                origins = set()
+        if origins:
+            self._page_origins[page] = origins
+        else:
+            self._page_origins.pop(page, None)
+        self._proxy.allowed_origins.clear()
+        self._proxy.allowed_origins.update(*self._page_origins.values())
+
+    def _refusal(self, url: str, since: float) -> BrowserError | None:
+        """A fixed, helpful error if the proxy refused this URL's host and port since ``since``, else None."""
+        endpoint = _endpoint(url)
+        if self._proxy is None or endpoint is None:
+            return None
+        _, host, port = endpoint
+        reason = self._proxy.recent_refusal(host, port, since)
+        if reason is None:
+            return None
+        target = f"{_bracketed(host)}:{port}"
+        if reason in _GUARD_REASONS:
+            return BrowserError(f"{target} was blocked by the network guard ({reason}).")
+        return BrowserError(f"{target} is a private address. The user can allow it with `roamr-mcp allow {target}`.")
+
+    def _refused_page(self, url: str, status: int | None, refusals_before: int, since: float) -> BrowserError | None:
+        """A plain-http refusal does not fail goto: it loads the proxy's own 403 page."""
+        if self._proxy is None or status != 403:
+            return None
+        count = self._proxy.refusal_count
+        if count <= refusals_before and count < MAX_REFUSALS:  # nothing new was refused: the site's own 403
+            return None
+        return self._refusal(url, since)
+
     async def _goto(self, page: Page, href: str) -> int | None:
+        await self._register_private_navigation(href)
         self._pending_nav[page] = href
         response: Response | None = None
         try:
@@ -308,7 +473,13 @@ class Brave:
         """Map a file:// URL to the virtual URL (pre-checking it), else validate http(s)."""
         path = file_url_to_path(url)
         if path is None:
-            return self._http_url(url)
+            try:
+                valid = validate_url(url)
+            except ValueError:
+                raise BrowserError("Invalid URL.") from None
+            if urlsplit(valid).scheme.lower() == "file":  # a file URL that names no local path
+                raise BrowserError("Invalid URL.")
+            return valid
         try:
             fd, _ = resolve_and_open(path, view_roots(cwd, view_dirs))
         except ViewError as error:
@@ -323,6 +494,7 @@ class Brave:
         if binary is None:
             raise BrowserError("brave-browser not found. Install Brave for Linux: https://brave.com/linux/")
         # A previous instance may have ended (the user closed the window); tear it down.
+        await self._stop_proxy()
         playwright, self.playwright = self.playwright, None
         if playwright is not None:
             await playwright.stop()
@@ -330,7 +502,7 @@ class Brave:
         if display is not None:
             await display.stop()
         env = None
-        args = [f"--window-size={_HEADLESS_CSS_WIDTH},{_HEADLESS_CSS_HEIGHT}", "--no-first-run"]
+        args = [f"--window-size={_HEADLESS_CSS_WIDTH},{_HEADLESS_CSS_HEIGHT}", "--no-first-run", *_LAUNCH_GUARDS]
         if self.headless:
             self.display = VirtualDisplay()
             display_name = await self.display.start()
@@ -343,19 +515,46 @@ class Brave:
             self._zoom_warned = True
             sys.stderr.write(f"{_ZOOM_REMOVED}\n")
         self.playwright = await async_playwright().start()
-        browser = await self.playwright.chromium.launch(
-            executable_path=binary,
-            headless=False,
-            ignore_default_args=["--enable-automation"],
-            args=args,
-            env=env,
-        )
+        self._local_addrs = _local_addresses()
+        proxy = EgressProxy(allowlist=lambda: allow_entries(load_settings()), local_addrs=self._local_addrs)
+        await proxy.start()
+        self._proxy = proxy
+        try:
+            browser = await self.playwright.chromium.launch(
+                executable_path=binary,
+                headless=False,
+                chromium_sandbox=True,
+                # Playwright matches these exactly, so its --disable-features needs the whole value.
+                ignore_default_args=["--enable-automation", f"--disable-features={_PLAYWRIGHT_DISABLED_FEATURES}"],
+                args=args,
+                env=env,
+                proxy={
+                    "server": f"http://127.0.0.1:{proxy.port}",
+                    "username": proxy.username,
+                    "password": proxy.password,
+                    "bypass": "",
+                },
+            )
+        except Exception as error:
+            await self._stop_proxy()
+            cause = str(error).split("\n", 1)[0][:300]
+            raise BrowserError(
+                f"Brave could not start with the sandbox enabled: {cause}. "
+                "If it is a sandbox error, allow unprivileged user namespaces (AppArmor) or install the setuid sandbox."
+            ) from error
         self.browser = browser
         browser.on("disconnected", self._on_browser_disconnected)
         self.launches += 1
         if self._idle_task is None:
             self._idle_task = asyncio.create_task(self._idle_sweeper())
         return browser
+
+    async def _stop_proxy(self) -> None:
+        proxy, self._proxy = self._proxy, None
+        self._page_origins.clear()
+        self._private_hosts.clear()
+        if proxy is not None:
+            await proxy.stop()
 
     async def _size_headless_window(self, context: BrowserContext) -> None:
         """Size this context's own window so its content area is 1600x900 CSS px (headless only).
@@ -390,6 +589,9 @@ class Brave:
         self.browser = None
         self.contexts = {}
         self._expired = set()
+        self._page_origins.clear()
+        if self._proxy is not None:
+            self._proxy.allowed_origins.clear()
 
     def _watch(self, sess: _Session, page: Page) -> None:
         if page in sess.logs:
@@ -410,6 +612,10 @@ class Brave:
 
         def on_response(response: Response) -> None:
             request = response.request
+            with contextlib.suppress(Exception):  # request.frame can throw
+                if request.is_navigation_request() and request.frame is page.main_frame:
+                    served = response.status not in _PROXY_STATUSES and not 300 <= response.status < 400
+                    self._loaded[page] = _endpoint(request.url) if served else None
             push(
                 log["network"],
                 {
@@ -437,13 +643,18 @@ class Brave:
                 path = virtual_path(url)
                 if path is not None:
                     url = file_url(path)
+                self._track_origin(page, frame.url)
                 self._record_visit(sess, page, url)
+
+        def on_close(_page: Page) -> None:
+            self._track_origin(page, None)
 
         page.on("console", on_console)
         page.on("pageerror", on_pageerror)
         page.on("response", on_response)
         page.on("requestfailed", on_requestfailed)
         page.on("framenavigated", on_framenavigated)
+        page.on("close", on_close)
 
     def _record_visit(self, sess: _Session, page: Page, url: str) -> None:
         url = _visit_key(url)
@@ -485,6 +696,7 @@ class Brave:
         display, self.display = self.display, None
         if display is not None:
             await display.stop()
+        await self._stop_proxy()
 
     def _idle_sessions(self) -> list[str]:
         now = time.monotonic()
@@ -512,7 +724,7 @@ class Brave:
 
     async def _create_session(self, session: str) -> _Session:
         browser = await self._launch()
-        context = await browser.new_context(no_viewport=True)
+        context = await browser.new_context(no_viewport=True, accept_downloads=False)
         sess = _Session(context=context, last_used=time.monotonic())
 
         async def route_local(route: Route) -> None:
@@ -524,6 +736,13 @@ class Brave:
             self._watch(sess, page)
 
         context.on("page", on_page)
+
+        async def on_download(download: Download) -> None:
+            sys.stderr.write(f"Download refused: {redact_url(download.url)}\n")
+            with contextlib.suppress(Exception):
+                await download.cancel()
+
+        context.on("download", on_download)
         for page in context.pages:
             self._watch(sess, page)
         if self.headless:
@@ -612,7 +831,7 @@ class Brave:
     async def read(self, sess: _Session, args: dict[str, Any]) -> dict[str, Any]:
         tab_id: str = args["tabId"]
         frame_id: str | None = args.get("frameId")
-        max_chars: int = args.get("maxChars", 6000)
+        limit: int = min(args.get("maxChars", 6000), _READ_HARD_CAP)
         char_offset: int = args.get("charOffset", 0)
         control_offset: int = args.get("controlOffset", 0)
         max_controls: int = args.get("maxControls", 50)
@@ -628,7 +847,7 @@ class Brave:
             html: str = extracted["html"]
             if not self._visible(source_href, settings):
                 raise BrowserError(CHANGED)
-            text = html[char_offset : char_offset + max_chars]
+            text = html[char_offset : char_offset + limit]
             next_char_offset = char_offset + len(text) if char_offset + len(text) < len(html) else None
             if not self.unchanged(page, frame, settings):
                 raise BrowserError(CHANGED)
@@ -675,7 +894,7 @@ class Brave:
             if not self._visible(href, settings):
                 raise BrowserError(CHANGED)
             full = strip_icons(raw)
-            text = full[char_offset : char_offset + max_chars]
+            text = full[char_offset : char_offset + limit]
             next_char_offset = char_offset + len(text) if char_offset + len(text) < len(full) else None
             chosen, controls_total, next_control_offset = page_controls(
                 [{"index": index, **item} for index, item in enumerate(items)],
@@ -868,12 +1087,21 @@ class Brave:
         if embeds_forbidden(page, settings.blocked, None):
             raise BrowserError("This page embeds a site blocked for agents; screenshots are disabled on it.")
         if full_page:
-            data = await page.screenshot(type=cast(Literal["jpeg", "png", "webp"], fmt), full_page=True)
             dims = await page.evaluate(
                 "() => ({w: document.documentElement.scrollWidth, h: document.documentElement.scrollHeight})"
             )
+            height = min(dims["h"], _FULL_PAGE_MAX_HEIGHT)
+            kind = cast(Literal["jpeg", "png", "webp"], fmt)
+            if dims["h"] > _FULL_PAGE_MAX_HEIGHT:
+                # full_page stays on: without it Playwright trims the clip to the viewport.
+                clip: FloatRect = {"x": 0, "y": 0, "width": dims["w"], "height": height}
+                data = await page.screenshot(type=kind, full_page=True, clip=clip)
+            else:
+                data = await page.screenshot(type=kind, full_page=True)
+            if len(data) > _FULL_PAGE_MAX_BYTES:
+                raise BrowserError("Screenshot too large.")
             dpr = (await self._measure_viewport(page))["dpr"]
-            return data, round(dims["w"] * dpr), round(dims["h"] * dpr)
+            return data, round(dims["w"] * dpr), round(height * dpr)
         view = await self._measure_viewport(page)
         # Native resolution by default (e = dpr); an explicit width never upscales past native.
         e = view["dpr"] if width is None else min(view["dpr"], width / view["width"])
@@ -964,7 +1192,8 @@ class Brave:
         except Exception:
             return None
 
-    async def _can_go(self, page: Page, direction: str) -> bool:
+    async def _history_url(self, page: Page, direction: str) -> str | None:
+        """The URL of the history entry one step ``back`` or ``forward``, or None if there is none."""
         session = await page.context.new_cdp_session(page)
         try:
             nav = await session.send("Page.getNavigationHistory")
@@ -973,14 +1202,16 @@ class Brave:
                 await session.detach()
         current = int(nav.get("currentIndex", 0))
         entries = nav.get("entries") or []
-        if direction == "back":
-            return current > 0
-        return current < len(entries) - 1
+        index = current - 1 if direction == "back" else current + 1
+        if not 0 <= index < len(entries):
+            return None
+        return str(entries[index].get("url") or "")
 
     async def _forget_page(self, sess: _Session, page: Page, tab_id: str | None) -> None:
         sess.opened.discard(page)
         sess.tab_use.pop(page, None)
         self._shot_scale.pop(page, None)
+        self._track_origin(page, None)
         for key, candidate in list(sess.pages.items()):
             if candidate is page:
                 del sess.pages[key]
@@ -1011,16 +1242,6 @@ class Brave:
         await lru.close()
         await self._forget_page(sess, lru, tab_id)
         return {"tabId": tab_id, "url": url, "title": title}
-
-    @staticmethod
-    def _http_url(url: str) -> str:
-        try:
-            parts = urlsplit(url)
-        except ValueError:
-            parts = None
-        if parts is None or parts.scheme.lower() not in ("http", "https") or parts.username or parts.password:
-            raise BrowserError("Only HTTP(S) URLs without embedded credentials.")
-        return parts.geturl()
 
     async def call(
         self,
@@ -1055,6 +1276,10 @@ class Brave:
                 "session": _session_hash(session),
                 "tabs": tabs,
                 "viewRoots": [str(root) for root in view_roots(cwd, view_dirs)],
+                "networkGuard": {
+                    "running": self._proxy is not None,
+                    "refusals": self._proxy.refusal_count if self._proxy is not None else 0,
+                },
             }
         # navigate/open reject bad or blocked URLs before any session (and launch) is needed.
         href: str | None = None
@@ -1293,6 +1518,8 @@ class Brave:
             status: int | None = None
             if engine_for(href) is not None:
                 await self._search.wait_gap()
+            refusals_before = self._proxy.refusal_count if self._proxy is not None else 0
+            nav_started = time.time()
             if method == "open":
                 page = await sess.context.new_page()
                 sess.opened.add(page)
@@ -1319,16 +1546,19 @@ class Brave:
                     status = await self._goto(page, href)
                 except Exception as error:
                     failed = error
+            refused: BrowserError | None = None
             if failed is None:
-                await self.settle(page, args.get("wait") or 0)
-            if failed is not None or not self._visible(page.url, settings):
+                refused = self._refused_page(page.url, status, refusals_before, nav_started)
+                if refused is None:
+                    await self.settle(page, args.get("wait") or 0)
+            if failed is not None or refused is not None or not self._visible(page.url, settings):
                 if method == "open":
                     sess.opened.discard(page)
                     with contextlib.suppress(Exception):
                         await page.close()
                 if failed is not None:
-                    raise self._goto_failure(href, failed)
-                raise BrowserError(HIDDEN)
+                    raise self._refusal(href, nav_started) or self._goto_failure(href, failed)
+                raise refused or BrowserError(HIDDEN)
             closed: dict[str, str] | None = None
             if method == "open":
                 sess.tab_use[page] = time.monotonic()
@@ -1356,18 +1586,26 @@ class Brave:
                 raise BrowserError("Unknown history action.")
             page = await self.page(sess, tab_id)
             before = set(sess.visited)
-            if action == "back":
-                if not await self._can_go(page, "back"):
-                    raise BrowserError(_NO_BACK)
-                await page.go_back(wait_until="domcontentloaded", timeout=15000)
-            elif action == "forward":
-                if not await self._can_go(page, "forward"):
-                    raise BrowserError(_NO_FORWARD)
-                await page.go_forward(wait_until="domcontentloaded", timeout=15000)
-            else:
-                await page.reload(wait_until="domcontentloaded", timeout=15000)
+            refusals_before = self._proxy.refusal_count if self._proxy is not None else 0
+            nav_started = time.time()
+            target_url = page.url if action == "reload" else await self._history_url(page, action)
+            if target_url is None:
+                raise BrowserError(_NO_BACK if action == "back" else _NO_FORWARD)
+            await self._register_private_navigation(target_url)
+            navigate = {"back": page.go_back, "forward": page.go_forward, "reload": page.reload}[action]
+            try:
+                response = await navigate(wait_until="domcontentloaded", timeout=15000)
+            except Exception as error:
+                refused = self._refusal(target_url, nav_started)
+                if refused is None:
+                    raise
+                raise refused from error
+            status = response.status if response is not None else None
             self._shot_scale.pop(page, None)
             await self.settle(page, args.get("wait") or 0)
+            refused = self._refused_page(page.url, status, refusals_before, nav_started)
+            if refused is not None:
+                raise refused
             return await self._attach_screenshot(
                 page,
                 {

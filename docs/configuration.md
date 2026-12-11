@@ -18,30 +18,32 @@ The settings file is JSON. It is read from `~/.config/roamr-mcp/settings.json`, 
 
 On first start, `roamr-mcp` moves any legacy `~/.config/py-brave-mcp/` and `~/.local/share/py-brave-mcp/` folders to the `roamr-mcp` names (a rename, never a copy or merge); if the new folder already exists or the old one cannot be moved, it is left in place and a warning is printed.
 
-It has exactly two keys:
+It has exactly three keys:
 
 - `blocked`: a list of domains. A domain also blocks its subdomains, so `google.com` blocks `mail.google.com`. Entries are normalised, so `https://www.Bank.de/login` is stored as `bank.de`.
 - `debug`: `true` or `false`. The default is `false`.
+- `allow`: a list of exact `ip:port` destinations that the browser's network guard may reach even though they are private or reserved, such as a local dev server. IPv6 entries use `[addr]:port`. Hostnames, ranges, schemes and zone ids are rejected, and the port must be 1–65535. The default is empty. See [Containment](../SECURITY.md#containment).
 
 Example:
 
 ```json
 {
   "blocked": ["bank.de", "example.com"],
-  "debug": false
+  "debug": false,
+  "allow": ["127.0.0.1:3000"]
 }
 ```
 
 Rules:
 
 - Settings are re-read on every action, so a change takes effect without restarting.
-- An invalid file (bad JSON, an unknown key, a wrong type, or an entry that is not a domain) is rejected with an error. It never falls back to allowing everything, so every tool will fail until it is fixed.
+- An invalid file (bad JSON, an unknown key, a wrong type, an entry that is not a domain, or an `allow` entry that is not an exact `ip:port`) is rejected with an error. It never falls back to allowing everything, so every tool will fail until it is fixed.
 - Agents see only http(s) pages. Other URLs (such as `about:`, `blob:`, `data:` and `brave://`) stay hidden, because the blocklist cannot cover them.
 - Agents have no tool for the settings. Change them with the commands below, or by editing the file.
 
 ## Local web pages
 
-`brave_open` and `brave_navigate` accept a `file://` absolute path as well as an HTTP(S) URL. The server serves the file from an isolated virtual origin, `https://local.roamr-mcp.invalid/…`, through Playwright request interception. There is no server process and no listening port.
+`brave_open` and `brave_navigate` accept a `file://` absolute path as well as an HTTP(S) URL. The server serves the file from an isolated virtual origin, `https://local.roamr-mcp.invalid/…`, through Playwright request interception. There is no file server and no port opened for these pages (the browser's egress proxy is a separate, authenticated loopback listener; see [Containment](../SECURITY.md#containment)).
 
 Allowed roots, in order:
 
@@ -77,6 +79,9 @@ Terminal commands:
 | `roamr-mcp block` | Lists the blocked domains. |
 | `roamr-mcp block add <domain>` | Adds a domain to the blocklist. |
 | `roamr-mcp block remove <domain>` | Removes a domain from the blocklist. |
+| `roamr-mcp allow` / `roamr-mcp allow --list` | Lists the allowlisted `ip:port` destinations. |
+| `roamr-mcp allow <host:port>` | Adds an exact private destination (IPv6 as `[addr]:port`). `localhost` adds both `127.0.0.1` and `[::1]`; a hostname is resolved once, now. |
+| `roamr-mcp disallow <host:port>` | Removes that destination from the allowlist. |
 | `roamr-mcp debug` | Shows whether the debug tools are on or off. |
 | `roamr-mcp debug on` / `roamr-mcp debug off` | Switches the debug tools (`brave_console`, `brave_network`, `brave_eval`) on or off. |
 

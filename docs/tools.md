@@ -6,7 +6,7 @@ Reference for the 19 `brave_*` tools, how screenshots are sized and saved, and t
 
 All 19 tools are named `brave_*`.
 
-- **Status and tabs:** `brave_status` (reports a short hash of the session key as `session` and the tab count as `tabs`, never the raw id), `brave_tabs`, `brave_open`, `brave_close`, `brave_navigate`, `brave_history`. `brave_open` and `brave_navigate` also accept a `file://` absolute path under the allowed roots; see [Local web pages](configuration.md#local-web-pages).
+- **Status and tabs:** `brave_status` (reports a short hash of the session key as `session`, the tab count as `tabs`, and the network guard as `networkGuard`, never the raw id), `brave_tabs`, `brave_open`, `brave_close`, `brave_navigate`, `brave_history`. `brave_open` and `brave_navigate` also accept a `file://` absolute path under the allowed roots; see [Local web pages](configuration.md#local-web-pages).
 - **Reading and capture:** `brave_read`, `brave_screenshot`, `brave_save_screenshot`, `brave_trace`
 - **Interaction:** `brave_click`, `brave_hover`, `brave_drag`, `brave_key`, `brave_fill`, `brave_upload`
 - **Debug (off by default; the user turns them on with `roamr-mcp debug on`):** `brave_console`, `brave_network`, `brave_eval`
@@ -18,6 +18,17 @@ All 19 tools are named `brave_*`.
 - `brave_screenshot` is marked read-only. See the audit-trail note under [Screenshots and saving](#screenshots-and-saving).
 
 `brave_tabs` and `brave_close` act only on the calling session's tabs.
+
+### `brave_status` and the network guard
+
+`brave_status` reports `networkGuard` as `{"running": bool, "refusals": N}`. `running` is true once the browser has launched and its egress proxy is up. `refusals` is how many refused requests the proxy still remembers (at most 256), not a lifetime total.
+
+When the proxy refuses a navigation, the tool returns one of two errors. `<target>` is the host in brackets when it is IPv6, then `:` and the port.
+
+- `<target> is a private address. The user can allow it with `roamr-mcp allow <target>`.` — the address is in the deny table and no allowlist entry covers it.
+- `<target> was blocked by the network guard (reason).` — the address rule is not the whole story. The reason is `private-gate` (allowlisted, but the request did not prove it was meant for that destination), `proxy-self`, `unsupported-upgrade` or `body-too-large`.
+
+The user adds destinations with `roamr-mcp allow <host:port>` (see [configuration.md](configuration.md#commands-and-environment-variables)). A plain-http navigation to an allowlisted non-loopback private address is refused; use https (loopback works over http).
 
 ### `brave_read` source mode
 

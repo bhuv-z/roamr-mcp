@@ -1,11 +1,13 @@
 """User settings that the CLI changes at runtime; re-read on every access.
 
 Agents deliberately have no tool for this. There is no control page, agent mode
-or profile: settings have exactly two keys, ``blocked`` and ``debug``. Unknown
-keys are an error (fail closed) instead of being ignored.
+or profile: settings have three keys, ``blocked``, ``debug`` and ``allow`` (the
+fail-closed allowlist of exact ``ip:port`` entries for private destinations).
+Unknown keys are an error (fail closed) instead of being ignored.
 """
 
 import fcntl
+import ipaddress
 import json
 import os
 import re
@@ -15,7 +17,7 @@ from pathlib import Path
 from urllib.parse import urlparse
 from uuid import uuid4
 
-_KNOWN_KEYS = ("blocked", "debug")
+_KNOWN_KEYS = ("blocked", "debug", "allow")
 _LOCAL_HOSTS = ("127.0.0.1", "localhost", "::1")
 
 
@@ -27,6 +29,7 @@ class SettingsError(ValueError):
 class Settings:
     blocked: list[str] = field(default_factory=list)
     debug: bool = False
+    allow: list[str] = field(default_factory=list)
 
 
 def settings_path() -> Path:
@@ -58,6 +61,7 @@ def load_settings(path: Path | None = None) -> Settings:
     return Settings(
         blocked=_normalize_blocked(data.get("blocked", []), target),
         debug=_validate_debug(data.get("debug", False), target),
+        allow=_normalize_allow(data.get("allow", []), target),
     )
 
 
@@ -78,6 +82,7 @@ def update_settings(change: Callable[[Settings], None], path: Path | None = None
         saved = Settings(
             blocked=_normalize_blocked(settings.blocked, target),
             debug=_validate_debug(settings.debug, target),
+            allow=_normalize_allow(settings.allow, target),
         )
         _write_atomic(saved, target)
     return saved
@@ -155,6 +160,19 @@ def is_forbidden(url: str, blocked: list[str], devtools_port: int | None) -> boo
     return devtools_port is not None and is_local_port(url, devtools_port)
 
 
+def allow_entries(settings: Settings) -> set[tuple[str, int]]:
+    """The parsed allowlist as ``(canonical ip string, port)`` tuples.
+
+    The proxy/daemon re-reads this; entries come from a validated settings file,
+    so the canonical IP is ``str(ipaddress.ip_address(...))`` (IPv6 without brackets).
+    """
+    entries: set[tuple[str, int]] = set()
+    for entry in settings.allow:
+        addr, port = parse_endpoint(entry)
+        entries.add((str(addr), port))
+    return entries
+
+
 def _normalize_blocked(entries: object, path: Path) -> list[str]:
     if not isinstance(entries, list):
         raise SettingsError(f'Settings file {path}: "blocked" must be a list of domains.')
@@ -177,13 +195,69 @@ def _validate_debug(value: object, path: Path) -> bool:
     return value
 
 
+def _normalize_allow(entries: object, path: Path) -> list[str]:
+    """Fail-closed validation of the allowlist; returns canonical ``ip:port`` strings, deduplicated."""
+    if not isinstance(entries, list):
+        raise SettingsError(f'Settings file {path}: "allow" must be a list of ip:port entries.')
+    result: list[str] = []
+    for entry in entries:
+        if not isinstance(entry, str):
+            raise SettingsError(f'Settings file {path}: "allow" must contain only ip:port strings.')
+        try:
+            addr, port = parse_endpoint(entry)
+        except ValueError as error:
+            raise SettingsError(f"Settings file {path}: {error}") from error
+        canonical = endpoint_text(addr, port)
+        if canonical not in result:
+            result.append(canonical)
+    return result
+
+
+def parse_endpoint(entry: str) -> tuple[ipaddress.IPv4Address | ipaddress.IPv6Address, int]:
+    """Parse an exact ``ip:port`` (IPv6 as ``[addr]:port``); ValueError on anything else.
+
+    No hostnames, ranges, zone ids or schemes; the port must be 1..65535.
+    """
+    invalid = f'"{entry}" is not an exact ip:port (IPv6 as [addr]:port; no hostnames, ranges or zone ids).'
+    if entry.startswith("["):
+        end = entry.find("]")
+        if end < 0 or not entry[end + 1 :].startswith(":"):
+            raise ValueError(invalid)
+        addr_text, port_text = entry[1:end], entry[end + 2 :]
+    else:
+        addr_text, sep, port_text = entry.partition(":")
+        if not sep or ":" in addr_text or ":" in port_text:
+            raise ValueError(invalid)
+    if not addr_text or "%" in addr_text:
+        raise ValueError(invalid)
+    if not (port_text.isascii() and port_text.isdigit()):
+        raise ValueError(f'"{entry}" does not have a numeric port.')
+    port = int(port_text)
+    if not 1 <= port <= 65535:
+        raise ValueError(f'"{entry}" has a port outside 1-65535.')
+    try:
+        addr = ipaddress.ip_address(addr_text)
+    except ValueError as error:
+        raise ValueError(invalid) from error
+    return addr, port
+
+
+def endpoint_text(addr: ipaddress.IPv4Address | ipaddress.IPv6Address, port: int) -> str:
+    """Canonical stored form: ``ip:port`` for IPv4, ``[addr]:port`` for IPv6."""
+    if isinstance(addr, ipaddress.IPv6Address):
+        return f"[{addr}]:{port}"
+    return f"{addr}:{port}"
+
+
 def _write_atomic(settings: Settings, target: Path) -> None:
     temp = target.with_name(f"{target.name}.{os.getpid()}.{uuid4().hex}.tmp")
     try:
         fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
             os.fchmod(handle.fileno(), 0o600)
-            handle.write(json.dumps({"blocked": settings.blocked, "debug": settings.debug}, indent=2))
+            handle.write(
+                json.dumps({"blocked": settings.blocked, "debug": settings.debug, "allow": settings.allow}, indent=2)
+            )
             handle.write("\n")
         temp.replace(target)
     except OSError:

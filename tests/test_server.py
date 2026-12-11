@@ -20,6 +20,7 @@ from roamr_mcp import admin, bridge
 from roamr_mcp.server import (
     _FALLBACK_SESSION,
     _INSTRUCTIONS,
+    _USAGE,
     _screenshot_dirs,
     _view_dirs,
     build_server,
@@ -286,6 +287,18 @@ async def test_brave_trace_entries_limits(fake_session: type[FakeSession]) -> No
     assert schema["$defs"]["_TraceEntry"]["properties"]["summary"]["maxLength"] == 200
 
 
+async def test_id_params_are_capped_at_128_chars(fake_session: type[FakeSession]) -> None:
+    tools = await build_server(headless=True).list_tools()
+    by_name = {tool.name: tool for tool in tools}
+    read_schema = by_name["brave_read"].input_schema
+    assert read_schema["properties"]["tabId"]["maxLength"] == 128
+    frame_id = read_schema["properties"]["frameId"]
+    string_arm = next(arm for arm in frame_id["anyOf"] if arm.get("type") == "string")
+    assert string_arm["maxLength"] == 128
+    fill_schema = by_name["brave_fill"].input_schema
+    assert fill_schema["properties"]["ref"]["maxLength"] == 128
+
+
 def test_server_instructions_mention_all_tools_and_phrases() -> None:
     for name in _EXPECTED_NAMES:
         assert name in _INSTRUCTIONS
@@ -404,6 +417,31 @@ async def test_brave_trace_forwards_entries(fake_session: type[FakeSession]) -> 
     assert result.is_error is False
 
 
+@pytest.mark.parametrize(
+    ("tool", "arguments"),
+    [
+        ("brave_open", {"url": "javascript:alert(1)"}),
+        ("brave_navigate", {"tabId": "t1", "url": "http://x:0/"}),
+    ],
+)
+async def test_invalid_url_is_rejected_with_fixed_message(
+    fake_session: type[FakeSession], tool: str, arguments: dict[str, Any]
+) -> None:
+    server = build_server(headless=False)
+    result = _call_result(await server.call_tool(tool, arguments))
+    assert result.is_error is True
+    assert cast(TextContent, result.content[0]).text == "Invalid URL."
+    assert fake_session.created == []  # rejected before the bridge was contacted
+
+
+async def test_brave_open_forwards_valid_url(fake_session: type[FakeSession]) -> None:
+    FakeSession.results = [{"tabId": "t1"}]
+    server = build_server(headless=False)
+    result = _call_result(await server.call_tool("brave_open", {"url": "https://example.com/path?q=1"}))
+    assert fake_session.created[0].requests == [("open", {"url": "https://example.com/path?q=1"})]
+    assert result.is_error is False
+
+
 # --- CLI -----------------------------------------------------------------------
 
 
@@ -452,6 +490,22 @@ def test_cli_block_and_debug_delegate_to_admin(monkeypatch: pytest.MonkeyPatch, 
     assert calls == [["block", "add", "bank.de"], ["debug", "on"]]
 
 
+def test_cli_allow_and_disallow_delegate_to_admin(monkeypatch: pytest.MonkeyPatch, tmp_env: Path) -> None:
+    calls: list[list[str]] = []
+
+    def fake_admin_main(argv: list[str]) -> int:
+        calls.append(argv)
+        return 0
+
+    monkeypatch.setattr(admin, "main", fake_admin_main)
+    for argv in (["allow", "127.0.0.1:9222"], ["disallow", "127.0.0.1:9223"]):
+        monkeypatch.setattr(sys, "argv", ["roamr-mcp", *argv])
+        with pytest.raises(SystemExit) as excinfo:
+            main()
+        assert excinfo.value.code == 0
+    assert calls == [["allow", "127.0.0.1:9222"], ["disallow", "127.0.0.1:9223"]]
+
+
 def test_cli_block_lists_through_real_admin(
     monkeypatch: pytest.MonkeyPatch, tmp_env: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -473,6 +527,11 @@ def test_cli_unknown_argument_prints_usage_and_exits_1(
     assert "Usage: roamr-mcp" in captured.err
     assert "--headless" in captured.err
     assert captured.out == ""
+
+
+def test_usage_lists_the_admin_subcommands() -> None:
+    for command in ("block", "allow", "disallow", "debug"):
+        assert command in _USAGE
 
 
 def test_cli_headless_flag_runs_mcp_server(monkeypatch: pytest.MonkeyPatch, tmp_env: Path) -> None:
