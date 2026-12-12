@@ -23,6 +23,7 @@ from pydantic import BaseModel, Field
 
 from roamr_mcp import __version__, admin, bridge
 from roamr_mcp.browser import API_VERSION, Brave
+from roamr_mcp.detect import WARNING, detect
 from roamr_mcp.helpers import migrate_legacy_data, validate_url
 from roamr_mcp.sanitize import clean_text, split_untrusted
 
@@ -31,15 +32,67 @@ _LOST = "Lost the local Brave connection; try again."
 # Fixed rejection text for invalid tool URLs; never echoes the rejected value.
 _INVALID_URL = "Invalid URL."
 
+# Methods whose page-derived strings are scanned for prompt-injection signals.
+SCANNED = ("read", "trace", "console", "eval", "tabs")
+
+
+def _walk_strings(value: Any, out: list[str]) -> None:
+    """Append every ``str`` value inside ``value`` (dict values and list items, never keys), depth-first."""
+    if isinstance(value, str):
+        out.append(value)
+    elif isinstance(value, dict):
+        for item in value.values():
+            _walk_strings(item, out)
+    elif isinstance(value, list):
+        for item in value:
+            _walk_strings(item, out)
+
+
+def build_scan_input(method: str, trusted: dict[str, Any], untrusted: dict[str, Any]) -> tuple[str, int, bool]:
+    """``(text, visible_length, html)`` for :func:`detect`: the page strings a method returns.
+
+    ``read``: the returned slice (``untrusted["text"]``) or, in source mode, the HTML
+    (``untrusted["html"]``), with ``charsTotal`` as the visible length when it is an int.
+    The other scanned methods: every ``str`` value anywhere in ``untrusted``, joined with
+    newlines. Detection is best effort and flag-only; it is never a security boundary.
+    """
+    if method == "read":
+        total = trusted.get("charsTotal")
+        for key, html in (("text", False), ("html", True)):
+            raw = untrusted.get(key)
+            if isinstance(raw, str):
+                return raw, total if isinstance(total, int) else len(raw), html
+        return "", 0, False
+    found: list[str] = []
+    for value in untrusted.values():
+        _walk_strings(value, found)
+    text = "\n".join(found)
+    return text, len(text), False
+
 
 def _json_result(method: str, result: Any) -> str:
     """Sanitize a tool result and serialise it with the ``untrusted`` envelope."""
+    hidden: str = ""
+    sr_only: int = 0
+    if method == "read" and isinstance(result, dict):
+        result = dict(result)  # shallow copy: the internal keys are popped, never shown
+        hidden = result.pop("hiddenSample", "")
+        sr_only = result.pop("hiddenSrOnly", 0)
+    hidden = hidden if isinstance(hidden, str) else ""
+    sr_only = sr_only if isinstance(sr_only, int) and not isinstance(sr_only, bool) else 0
     trusted, untrusted, removed = split_untrusted(method, result)
     body = dict(trusted)
     if untrusted:
         body["untrusted"] = untrusted
     if removed:
         body["invisibleRemoved"] = removed
+    if method in SCANNED:
+        text, visible_length, html = build_scan_input(method, trusted, untrusted)
+        hidden_clean = clean_text(hidden)[0]
+        cats = detect(text, hidden_clean, removed, visible_length, sr_only, html)
+        if cats:  # flag-only: nothing is blocked because of a flag; the model decides
+            body["suspicious"] = cats
+            body["warning"] = WARNING
     return json.dumps(body)
 
 

@@ -80,6 +80,8 @@ _TRUSTED: dict[str, frozenset[str]] = {
             "nextControlOffset",
             "note",
             *_BOT,
+            "hiddenTextRemoved",
+            "detectionCapped",
         )
     ),
     "click": frozenset(("clicked", "x", "y", "checked", *_BOT, *_SHOT)),
