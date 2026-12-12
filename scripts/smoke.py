@@ -2,14 +2,15 @@
 
 Drives the real server over stdio plus its shared headless daemon (a headed Brave
 on a private Xvfb display) and the admin CLI in subprocesses, verifying the public
-behaviour of the 19 ``brave_*`` tools against a live browser (Part A) and the
-multi-client shared-daemon lifecycle (Parts B and C).
+behaviour of the 21 ``brave_*`` tools against a live browser (Part A) and the
+multi-client shared-daemon lifecycle (Parts B and C). Part A also covers the
+brave_wait, brave_search and brave_read article-mode checks.
 
 Requires ``uv`` and ``brave-browser`` on PATH and network access to
 ``search.brave.com``. Pass ``--offline`` to skip the internet checks (the Brave
-Search open/read, the throttle check and controlFilter) and use a locally served
-page instead, so no network access is needed in offline mode. Standalone: imports
-only the standard library and ``mcp``.
+Search open/read, the throttle check, controlFilter and brave_search) and use a
+locally served page instead, so no network access is needed in offline mode.
+Standalone: imports only the standard library and ``mcp``.
 """
 
 from __future__ import annotations
@@ -70,6 +71,8 @@ _EXPECTED_TOOLS = (
     "brave_history",
     "brave_trace",
     "brave_save_screenshot",
+    "brave_search",
+    "brave_wait",
 )
 
 _PAGE = (
@@ -109,6 +112,11 @@ _ROUTES = {
     ),
     "/console": b'<html><body>console<script>console.log("SMOKE_CONSOLE");</script></body></html>',
     "/net": b'<html><body>net<img src="/track.gif?token=SECRETVALUE"></body></html>',
+    "/article": (
+        b"<html><head><title>Smoke Article</title></head><body><article><h1>Smoke Article</h1>"
+        b"<p>This is the smoke article body paragraph.</p><p>Second paragraph of the article.</p>"
+        b"</article></body></html>"
+    ),
 }
 
 
@@ -659,12 +667,12 @@ async def _run_checks(
     async with stdio_client(params) as (read, write), ClientSession(read, write) as session:
         await session.initialize()
 
-        # (a) exactly 19 tools
+        # (a) exactly 21 tools
         tools = await session.list_tools()
         names = [tool.name for tool in tools.tools]
         checker.check(
-            "exactly 19 tools",
-            len(names) == 19 and set(names) == set(_EXPECTED_TOOLS),
+            "exactly 21 tools",
+            len(names) == 21 and set(names) == set(_EXPECTED_TOOLS),
             f"got {sorted(names)}",
         )
 
@@ -1029,6 +1037,63 @@ async def _run_checks(
                 await session.call_tool("brave_close", {"tabId": tab})
         rc, _ = await _run_cli(env, "debug", "off")
         checker.check("debug off (input/pointer/log tools)", rc == 0, f"rc={rc}")
+
+        # (k2c) brave_wait waits for text on a local page
+        wait_open = await session.call_tool("brave_open", {"url": http_url + "a"})
+        wait_tab = _tab_id(wait_open)
+        wait_ok = False
+        wait_detail = "no tab"
+        if wait_tab:
+            wait_res = await session.call_tool("brave_wait", {"tabId": wait_tab, "text": "PAGE A", "timeout": 10000})
+            if not wait_res.is_error:
+                data = _json(wait_res)
+                wait_ok = data.get("met") is True and isinstance(data.get("waitedMs"), int)
+                wait_detail = f"met={data.get('met')} waitedMs={data.get('waitedMs')}"
+        checker.check("brave_wait text met", wait_ok, wait_detail)
+        if wait_tab:
+            await session.call_tool("brave_close", {"tabId": wait_tab})
+
+        # (k2d) brave_read article mode extracts the local /article fixture
+        art_open = await session.call_tool("brave_open", {"url": http_url + "article"})
+        art_tab = _tab_id(art_open)
+        art_ok = False
+        art_detail = "no tab"
+        if art_tab:
+            art_res = await session.call_tool("brave_read", {"tabId": art_tab, "mode": "article"})
+            if not art_res.is_error:
+                art = _json(art_res)
+                text = art.get("text") or ""
+                art_ok = (
+                    art.get("title") == "Smoke Article"
+                    and "smoke article body paragraph" in text
+                    and isinstance(art.get("articleHiddenRemoved"), int)
+                )
+                art_detail = f"title={art.get('title')!r} hidden={art.get('articleHiddenRemoved')}"
+        checker.check("brave_read article mode", art_ok, art_detail)
+        if art_tab:
+            await session.call_tool("brave_close", {"tabId": art_tab})
+
+        # (k2e) brave_search returns the result shape (online only; the result count is not
+        # asserted because engines may bot-check and return empty results)
+        if offline:
+            print("SKIP: brave_search (offline)")
+        else:
+            search_res = await session.call_tool("brave_search", {"query": "python", "maxResults": 5})
+            search_ok = False
+            search_detail = ""
+            if not search_res.is_error:
+                data = _json(search_res)
+                results = data.get("results")
+                search_ok = (
+                    isinstance(data.get("engine"), str)
+                    and isinstance(data.get("tried"), list)
+                    and isinstance(results, list)
+                    and isinstance(data.get("count"), int)
+                )
+                search_detail = f"engine={data.get('engine')!r} tried={data.get('tried')!r} count={data.get('count')}"
+            else:
+                search_detail = _text(search_res)
+            checker.check("brave_search returns result shape", search_ok, search_detail)
 
         # (k3) local page viewing through the virtual origin
         view = tmp / "view"
@@ -1544,7 +1609,8 @@ async def main() -> None:
     parser.add_argument(
         "--offline",
         action="store_true",
-        help="skip the checks that contact the internet (Brave Search open/read, throttle, controlFilter)",
+        help="skip the checks that contact the internet (Brave Search open/read, "
+        "throttle, controlFilter, brave_search)",
     )
     args = parser.parse_args()
 

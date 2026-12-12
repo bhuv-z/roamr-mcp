@@ -1,10 +1,10 @@
 # Tools and screenshots
 
-Reference for the 19 `brave_*` tools, how screenshots are sized and saved, and the Sources line. Back to the [README](../README.md).
+Reference for the 21 `brave_*` tools, how screenshots are sized and saved, and the Sources line. Back to the [README](../README.md).
 
 ## Result shape and output protection
 
-Every tool returns its result as a single JSON object per text item. Server-generated fields (`tabId`, offsets, counts, `botCheck`, `hint`, `note`, `scale`, `viewport`, `imageWidth`, `imageHeight`, `hiddenTextRemoved`, `detectionCapped`, `suspicious`, `warning`, and so on) stay top-level. Page-derived fields — page `text`, `html`, titles, `url`, `controls`, `frames`, `visited`, `closedTab`, console/network `entries`, `brave_eval`'s `result`, screenshot-refusal text, and `brave_trace`'s `accepted` and `sourcesLine` — are moved under one top-level key, `untrusted`.
+Every tool returns its result as a single JSON object per text item. Server-generated fields (`tabId`, offsets, counts, `botCheck`, `hint`, `note`, `scale`, `viewport`, `imageWidth`, `imageHeight`, `hiddenTextRemoved`, `articleHiddenRemoved`, `hiddenResultsRemoved`, `engine`, `tried`, `count`, `met`, `waitedMs`, `detectionCapped`, `suspicious`, `warning`, and so on) stay top-level. Page-derived fields — page `text`, `html`, titles, `author`, `date`, `url`, `controls`, `frames`, `visited`, `closedTab`, console/network `entries`, `brave_eval`'s `result`, `brave_search`'s results (each with `title`, `url` and `snippet`), screenshot-refusal text, and `brave_trace`'s `accepted` and `sourcesLine` — are moved under one top-level key, `untrusted`.
 
 - Strings are sanitized before they reach the model: invisible and control characters (Unicode tag characters, variation selectors, bidi controls, zero-width and filler characters, control characters, and ANSI escape sequences) are removed, and runs of zero-width characters collapse to one. Legible text — including emoji and right-to-left scripts — is unchanged.
 - When anything is removed, the result carries `invisibleRemoved` with the count.
@@ -13,9 +13,10 @@ Every tool returns its result as a single JSON object per text item. Server-gene
 
 ## Tools
 
-All 19 tools are named `brave_*`.
+All 21 tools are named `brave_*`.
 
 - **Status and tabs:** `brave_status` (reports a short hash of the session key as `session`, the tab count as `tabs`, and the network guard as `networkGuard`, never the raw id), `brave_tabs`, `brave_open`, `brave_close`, `brave_navigate`, `brave_history`. `brave_open` and `brave_navigate` also accept a `file://` absolute path under the allowed roots; see [Local web pages](configuration.md#local-web-pages).
+- **Search and waiting:** `brave_search`, `brave_wait`
 - **Reading and capture:** `brave_read`, `brave_screenshot`, `brave_save_screenshot`, `brave_trace`
 - **Interaction:** `brave_click`, `brave_hover`, `brave_drag`, `brave_key`, `brave_fill`, `brave_upload`
 - **Debug (off by default; the user turns them on with `roamr-mcp debug on`):** `brave_console`, `brave_network`, `brave_eval`. In strict protection mode (the default), these and `brave_upload` are refused even with debug on; switch with `roamr-mcp protection standard`.
@@ -47,6 +48,18 @@ By default `brave_read` returns the visible text and controls of a tab or frame.
 From version 0.4.0, `brave_read` text no longer includes text a page hides from users. Treated as hidden: zero or 1px size, clipping to 1px or less, off-document positions (including transform and fixed), `opacity: 0`, a fully transparent colour, a text colour with contrast below 1.05 against a resolved solid background, font size under 2px, and `text-indent` that pushes text out of its box. Always kept as visible: `aria-hidden`, `inert`, `content-visibility: auto`, below-the-fold text, and low-contrast text with contrast of at least 1.05. The text is rebuilt from the page's composed tree: open shadow roots are included and closed ones are not, `::before`/`::after` generated content is dropped (which differs from `innerText`), and `<input>`/`<textarea>` values appear only in `controls`.
 
 In text mode the result adds `hiddenTextRemoved` (characters removed; a lower bound when `detectionCapped` is true) and `detectionCapped` (true when the extractor hit its 20,000-element or 300 ms cap). When detection fires it also adds `suspicious`, a list of category strings, with a fixed `warning`. The categories are `hidden-text`, `invisible-unicode`, `fake-role-markup`, `spoofed-envelope`, `instruction-phrases`, `credential-request` and `link-injection`. `suspicious` and `warning` are computed server-side after sanitizing, are never taken from the browser and never allow-listed, and matched text is never returned. Source mode is scanned with the same categories, but nothing is removed there and link-injection is not evaluated. Detection is flag-only and best effort: nothing is blocked because of a flag, a page can evade it, and it is not a security boundary. With `roamr-mcp datamark on`, every run of spaces and tabs in the returned text is replaced with `ˆ` (newlines are kept), and a top-level `datamark` field set to `"ˆ"` signals it.
+
+### `brave_read` article mode
+
+`mode` is `"text"` (default) or `"article"`. Article mode extracts the main article from the frame's live DOM with trafilatura in a separate, isolated worker process; it never fetches, so the HTML comes only from the browser. The title, author, date and body are returned; title, author, date and the body `text` are under `untrusted`. CSS-hidden text is dropped: only paragraphs whose whitespace-normalised text occurs in the page's rendered visible text are kept, and the dropped character count is reported as `articleHiddenRemoved`. A leading body paragraph that repeats the title is removed. Page the body with `charOffset` and `nextCharOffset`; `charsTotal` is the body length. Detection runs on the body, and datamark, when on, applies to it. Article mode never returns controls or frames, and it cannot be combined with `source: true`. Over 2 MB of HTML raises an error that suggests text mode; no article found returns `"No article found; use mode text."`.
+
+### `brave_search`
+
+`brave_search` takes `query` (1–500 characters), an optional `engine` (one of `Brave`, `DuckDuckGo`, `Google`, `Bing`, `Yahoo`), and `maxResults` (1–10, default 8). It opens the chosen engine's results page in a new agent tab through the normal open path, so the 2-second throttle, the per-engine 5-minute cool-down after a bot check, the blocklist, the egress proxy and the strict port rule all apply; it uses no separate HTTP client. On a bot check, cool-down or block it falls back to the next engine in the engine order, skipping engines that are cooling down, and tries at most 3 engines per call. The result carries `tabId`, `engine`, `tried`, `count`, `note`, `url` (the engine results URL), `hiddenResultsRemoved`, and the bot-check fields; the results themselves are under `untrusted`, each with `title` (at most 300 characters), `url` (http/https, at most 2048) and `snippet` (at most 500). A result is dropped whole, and counted in `hiddenResultsRemoved`, when its whitespace-normalised title is not in the page's visible text (a hidden injected span breaks the match) or its URL is not http/https; a snippet that is not in the visible text is emptied. Google `/url?q=`, DuckDuckGo `/l/?uddg=` and Bing `/ck/a?u=a1<base64>` wrapper URLs are unwrapped offline, and the wrapper is kept when the target is not http/https; no redirect is followed. Results are leads, not sources: open the result pages to confirm. Search results are scanned by prompt-injection detection.
+
+### `brave_wait`
+
+`brave_wait` takes `tabId`, an optional `frameId`, and exactly one of `text` (at most 200 characters), `selector` (at most 500 characters, plain CSS only) or `networkIdle: true`, with `timeout` between 100 and 30000 ms (default 10000). The `text=`/`xpath=` selector engines and `>>` chaining are rejected. It returns only `{met, waitedMs}` and never page content; `met: false` when the condition did not occur within the timeout is a normal result, not an error. `text` polls the visible text in an isolated world every 500 ms with a page-identity check each poll; `selector` waits for the element to become visible; `networkIdle` waits for network idle. A page change during the wait returns the page-changed error.
 
 ### Browser or plain fetch
 

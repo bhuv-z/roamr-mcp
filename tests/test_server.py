@@ -34,6 +34,8 @@ _EXPECTED_NAMES = [
     "brave_status",
     "brave_tabs",
     "brave_read",
+    "brave_search",
+    "brave_wait",
     "brave_click",
     "brave_hover",
     "brave_drag",
@@ -56,6 +58,7 @@ _READ_ONLY = {
     "brave_status",
     "brave_tabs",
     "brave_read",
+    "brave_wait",
     "brave_console",
     "brave_network",
     "brave_screenshot",
@@ -222,9 +225,9 @@ async def test_build_server_forwards_cwd_and_view_dirs(
 # --- list_tools ---------------------------------------------------------------
 
 
-async def test_list_tools_registers_exactly_nineteen_tools(fake_session: type[FakeSession]) -> None:
+async def test_list_tools_registers_exactly_twenty_one_tools(fake_session: type[FakeSession]) -> None:
     tools = await build_server(headless=True).list_tools()
-    assert len(tools) == 19
+    assert len(tools) == 21
     assert [tool.name for tool in tools] == _EXPECTED_NAMES
 
 
@@ -251,6 +254,52 @@ async def test_brave_read_schema(fake_session: type[FakeSession]) -> None:
     assert schema["properties"]["source"]["type"] == "boolean"
     assert schema["properties"]["source"]["default"] is False
     assert "source" not in schema["required"]
+    mode = schema["properties"]["mode"]
+    assert mode["default"] == "text"
+    assert mode["enum"] == ["text", "article"]
+    assert "mode" not in schema["required"]
+
+
+async def test_brave_wait_schema(fake_session: type[FakeSession]) -> None:
+    tools = await build_server(headless=True).list_tools()
+    wait = next(tool for tool in tools if tool.name == "brave_wait")
+    schema = wait.input_schema
+    assert "tabId" in schema["required"]
+    assert "text" not in schema["required"]
+    assert "selector" not in schema["required"]
+    assert "networkIdle" not in schema["required"]
+    assert "timeout" not in schema["required"]
+    timeout = schema["properties"]["timeout"]
+    assert timeout["default"] == 10000
+    assert timeout["minimum"] == 100
+    assert timeout["maximum"] == 30000
+    text = schema["properties"]["text"]
+    text_arm = next(arm for arm in text["anyOf"] if arm.get("type") == "string")
+    assert text_arm["maxLength"] == 200
+    selector = schema["properties"]["selector"]
+    selector_arm = next(arm for arm in selector["anyOf"] if arm.get("type") == "string")
+    assert selector_arm["maxLength"] == 500
+    network_idle = schema["properties"]["networkIdle"]
+    assert network_idle["type"] == "boolean"
+    assert network_idle["default"] is False
+
+
+async def test_brave_search_schema(fake_session: type[FakeSession]) -> None:
+    tools = await build_server(headless=True).list_tools()
+    search = next(tool for tool in tools if tool.name == "brave_search")
+    schema = search.input_schema
+    assert "query" in schema["required"]
+    query = schema["properties"]["query"]
+    assert query["minLength"] == 1
+    assert query["maxLength"] == 500
+    assert "engine" not in schema["required"]
+    engine = schema["properties"]["engine"]
+    engine_arm = next(arm for arm in engine["anyOf"] if arm.get("type") == "string")
+    assert engine_arm["enum"] == ["Brave", "DuckDuckGo", "Google", "Bing", "Yahoo"]
+    max_results = schema["properties"]["maxResults"]
+    assert max_results["default"] == 8
+    assert max_results["minimum"] == 1
+    assert max_results["maximum"] == 10
 
 
 async def test_brave_screenshot_width_limits(fake_session: type[FakeSession]) -> None:
@@ -304,6 +353,8 @@ async def test_id_params_are_capped_at_128_chars(fake_session: type[FakeSession]
 def test_server_instructions_mention_all_tools_and_phrases() -> None:
     for name in _EXPECTED_NAMES:
         assert name in _INSTRUCTIONS
+    assert "There is no search tool" not in _INSTRUCTIONS
+    assert "brave_search" in _INSTRUCTIONS
     assert "https://search.brave.com/search?q=<query>" in _INSTRUCTIONS
     assert "Sources: <url> · <url>" in _INSTRUCTIONS
     assert "never vendor names" in _INSTRUCTIONS
@@ -317,7 +368,8 @@ async def test_brave_open_description_mentions_search(fake_session: type[FakeSes
     open_tool = next(tool for tool in tools if tool.name == "brave_open")
     description = open_tool.description
     assert description is not None
-    assert "https://search.brave.com/search?q=<query>" in description
+    assert "brave_search" in description
+    assert "Search-engine loads are spaced out by the server" in description
 
 
 async def test_brave_trace_description_mentions_sources_rule(fake_session: type[FakeSession]) -> None:
@@ -341,7 +393,15 @@ async def test_call_tool_forwards_and_drops_none(fake_session: type[FakeSession]
     assert session.requests == [
         (
             "read",
-            {"tabId": "t1", "maxChars": 6000, "charOffset": 5, "controlOffset": 0, "maxControls": 50, "source": False},
+            {
+                "tabId": "t1",
+                "maxChars": 6000,
+                "charOffset": 5,
+                "controlOffset": 0,
+                "maxControls": 50,
+                "mode": "text",
+                "source": False,
+            },
         )
     ]
     assert result.is_error is False
