@@ -52,6 +52,8 @@ _EXPECTED_NAMES = [
     "brave_history",
     "brave_trace",
     "brave_save_screenshot",
+    "brave_errors",
+    "brave_device",
 ]
 
 _READ_ONLY = {
@@ -63,6 +65,7 @@ _READ_ONLY = {
     "brave_network",
     "brave_screenshot",
     "brave_trace",
+    "brave_errors",
 }
 
 
@@ -225,9 +228,9 @@ async def test_build_server_forwards_cwd_and_view_dirs(
 # --- list_tools ---------------------------------------------------------------
 
 
-async def test_list_tools_registers_exactly_twenty_one_tools(fake_session: type[FakeSession]) -> None:
+async def test_list_tools_registers_exactly_twenty_three_tools(fake_session: type[FakeSession]) -> None:
     tools = await build_server(headless=True).list_tools()
-    assert len(tools) == 21
+    assert len(tools) == 23
     assert [tool.name for tool in tools] == _EXPECTED_NAMES
 
 
@@ -336,6 +339,34 @@ async def test_brave_trace_entries_limits(fake_session: type[FakeSession]) -> No
     assert entries["maxItems"] == 20
     assert entries["minItems"] == 1
     assert schema["$defs"]["_TraceEntry"]["properties"]["summary"]["maxLength"] == 200
+
+
+async def test_brave_errors_schema(fake_session: type[FakeSession]) -> None:
+    tools = await build_server(headless=True).list_tools()
+    errors = next(tool for tool in tools if tool.name == "brave_errors")
+    schema = errors.input_schema
+    assert "tabId" in schema["required"]
+    limit = schema["properties"]["limit"]
+    assert limit["default"] == 50
+    assert limit["minimum"] == 1
+    assert limit["maximum"] == 100
+    assert "limit" not in schema["required"]
+
+
+async def test_brave_device_schema(fake_session: type[FakeSession]) -> None:
+    tools = await build_server(headless=True).list_tools()
+    device = next(tool for tool in tools if tool.name == "brave_device")
+    schema = device.input_schema
+    assert "tabId" in schema["required"]
+    assert "preset" in schema["required"]
+    preset = schema["properties"]["preset"]
+    assert preset["enum"] == ["desktop", "mobile", "tablet", "custom"]
+    for name in ("width", "height"):
+        prop = schema["properties"][name]
+        integer = next(arm for arm in prop["anyOf"] if arm.get("type") == "integer")
+        assert integer["minimum"] == 200
+        assert integer["maximum"] == 3840
+        assert name not in schema["required"]
 
 
 async def test_id_params_are_capped_at_128_chars(fake_session: type[FakeSession]) -> None:
@@ -466,6 +497,23 @@ async def test_brave_save_screenshot_forwards(fake_session: type[FakeSession]) -
     assert FakeSession.created[0].requests == [
         ("save_screenshot", {"tabId": "t", "path": "a.png", "fullPage": False, "overwrite": False})
     ]
+    assert result.is_error is False
+
+
+async def test_brave_errors_forwards(fake_session: type[FakeSession]) -> None:
+    FakeSession.results = [{"tabId": "t", "total": 0, "origin": "https://local.roamr-mcp.invalid", "entries": []}]
+    server = build_server(headless=False)
+    result = _call_result(await server.call_tool("brave_errors", {"tabId": "t", "limit": 5}))
+    assert FakeSession.created[0].requests == [("errors", {"tabId": "t", "limit": 5})]
+    assert result.is_error is False
+
+
+async def test_brave_device_forwards(fake_session: type[FakeSession]) -> None:
+    FakeSession.results = [{"tabId": "t", "preset": "mobile", "viewport": {"width": 390, "height": 844}}]
+    server = build_server(headless=False)
+    result = _call_result(await server.call_tool("brave_device", {"tabId": "t", "preset": "mobile"}))
+    # forward() drops None args, so width/height are absent from the recorded request.
+    assert FakeSession.created[0].requests == [("device", {"tabId": "t", "preset": "mobile"})]
     assert result.is_error is False
 
 
