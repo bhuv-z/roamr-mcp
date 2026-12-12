@@ -343,7 +343,7 @@ async def test_call_tool_forwards_and_drops_none(fake_session: type[FakeSession]
         )
     ]
     assert result.is_error is False
-    assert cast(TextContent, result.content[0]).text == json.dumps({"charsTotal": 3, "text": "abc"})
+    assert cast(TextContent, result.content[0]).text == json.dumps({"charsTotal": 3, "untrusted": {"text": "abc"}})
 
 
 async def test_screenshot_returns_image_then_meta_text(fake_session: type[FakeSession]) -> None:
@@ -381,7 +381,7 @@ async def test_lost_connection_reconnects_on_next_call(fake_session: type[FakeSe
 
     second = _call_result(await server.call_tool("brave_tabs", {}))
     assert second.is_error is False
-    assert cast(TextContent, second.content[0]).text == json.dumps({"method": "tabs"})
+    assert cast(TextContent, second.content[0]).text == json.dumps({"untrusted": {"method": "tabs"}})
     assert len(FakeSession.created) == 2
 
     # The failed request was not resent: each session saw exactly one request.
@@ -440,6 +440,71 @@ async def test_brave_open_forwards_valid_url(fake_session: type[FakeSession]) ->
     result = _call_result(await server.call_tool("brave_open", {"url": "https://example.com/path?q=1"}))
     assert fake_session.created[0].requests == [("open", {"url": "https://example.com/path?q=1"})]
     assert result.is_error is False
+
+
+async def test_plain_path_sanitizes_and_envelopes(fake_session: type[FakeSession]) -> None:
+    FakeSession.results = [{"tabId": "t1", "charsTotal": 3, "text": "a\u200bb"}]
+    server = build_server(headless=False)
+    result = _call_result(await server.call_tool("brave_read", {"tabId": "t1"}))
+    assert result.is_error is False
+    data = json.loads(cast(TextContent, result.content[0]).text)
+    assert data == {"tabId": "t1", "charsTotal": 3, "untrusted": {"text": "ab"}, "invisibleRemoved": 1}
+
+
+async def test_error_path_sanitizes_only_no_envelope(fake_session: type[FakeSession]) -> None:
+    FakeSession.errors = [ValueError("a\u200b\u200bb\nmore lines")]
+    server = build_server(headless=False)
+    result = _call_result(await server.call_tool("brave_tabs", {}))
+    assert result.is_error is True
+    assert cast(TextContent, result.content[0]).text == "ab"
+
+
+async def test_image_meta_envelopes_page_fields(fake_session: type[FakeSession]) -> None:
+    FakeSession.results = [
+        {
+            "image": "aGVsbG8=",
+            "mimeType": "image/jpeg",
+            "scale": 0.8,
+            "viewport": {"width": 800, "height": 600},
+            "imageWidth": 640,
+            "imageHeight": 480,
+            "url": "https://x\u200by",
+        }
+    ]
+    server = build_server(headless=False)
+    result = _call_result(await server.call_tool("brave_navigate", {"tabId": "t1", "url": "https://example.com"}))
+    assert len(result.content) == 2
+    image = cast(ImageContent, result.content[0])
+    meta = cast(TextContent, result.content[1])
+    assert image.type == "image" and image.data == "aGVsbG8=" and image.mime_type == "image/jpeg"
+    data = json.loads(meta.text)
+    assert data == {
+        "scale": 0.8,
+        "viewport": {"width": 800, "height": 600},
+        "imageWidth": 640,
+        "imageHeight": 480,
+        "untrusted": {"url": "https://xy"},
+        "invisibleRemoved": 1,
+    }
+
+
+async def test_untrusted_never_contains_server_hints(fake_session: type[FakeSession]) -> None:
+    FakeSession.results = [{"tabId": "t1", "text": "x", "botCheck": True, "hint": "hint-msg", "note": "note-msg"}]
+    server = build_server(headless=False)
+    result = _call_result(await server.call_tool("brave_read", {"tabId": "t1"}))
+    data = json.loads(cast(TextContent, result.content[0]).text)
+    assert data["botCheck"] is True and data["hint"] == "hint-msg" and data["note"] == "note-msg"
+    assert "untrusted" in data and "text" in data["untrusted"]
+    assert not ({"botCheck", "hint", "note"} & set(data["untrusted"]))
+
+
+async def test_no_invisible_removed_key_when_clean(fake_session: type[FakeSession]) -> None:
+    FakeSession.results = [{"tabId": "t1", "text": "clean"}]
+    server = build_server(headless=False)
+    result = _call_result(await server.call_tool("brave_read", {"tabId": "t1"}))
+    data = json.loads(cast(TextContent, result.content[0]).text)
+    assert data == {"tabId": "t1", "untrusted": {"text": "clean"}}
+    assert "invisibleRemoved" not in data
 
 
 # --- CLI -----------------------------------------------------------------------

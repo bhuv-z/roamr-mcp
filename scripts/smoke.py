@@ -162,8 +162,24 @@ def _text(result: types.CallToolResult) -> str:
     return block.text
 
 
+def parse_result(text: str) -> Any:
+    """Decode a tool text result, flattening the new ``untrusted`` envelope.
+
+    Backward compatible: an old flat JSON object (or list) with no ``untrusted`` key is
+    returned unchanged. With the envelope, trusted top-level keys win over untrusted keys;
+    a ``tabs`` result (a list under ``untrusted.tabs``) is unwrapped back to the old list.
+    """
+    data = json.loads(text)
+    if not isinstance(data, dict) or not isinstance(data.get("untrusted"), dict):
+        return data
+    untrusted = data.pop("untrusted")
+    if isinstance(untrusted.get("tabs"), list):
+        return untrusted["tabs"]
+    return {**untrusted, **data}
+
+
 def _json(result: types.CallToolResult) -> dict[str, Any]:
-    data = json.loads(_text(result))
+    data = parse_result(_text(result))
     if not isinstance(data, dict):
         raise RuntimeError("expected a JSON object result")
     return data
@@ -191,7 +207,7 @@ async def _read_text(session: ClientSession, tab_id: str, meta: RequestParamsMet
 def _shot_meta(result: types.CallToolResult) -> dict[str, Any] | None:
     """The JSON meta block (scale, viewport, imageWidth, imageHeight) of a screenshot result."""
     if len(result.content) >= 2 and isinstance(result.content[1], types.TextContent):
-        data = json.loads(result.content[1].text)
+        data = parse_result(result.content[1].text)
         if isinstance(data, dict) and {"scale", "viewport", "imageWidth", "imageHeight"} <= data.keys():
             return cast(dict[str, Any], data)
     return None
@@ -880,7 +896,7 @@ async def _run_checks(
             if not close_res.is_error:
                 closed = _json(close_res).get("closed") is True
             tabs_after = await session.call_tool("brave_tabs", {})
-            listed_after = json.loads(_text(tabs_after)) if not tabs_after.is_error else None
+            listed_after = parse_result(_text(tabs_after)) if not tabs_after.is_error else None
             gone = isinstance(listed_after, list) and all(
                 not isinstance(t, dict) or t.get("tabId") != local_tab for t in listed_after
             )
@@ -1128,7 +1144,7 @@ async def _run_checks(
                 leaked = False
                 for _ in range(READ_ATTEMPTS):
                     tabs_res = await session.call_tool("brave_tabs", {})
-                    tabs_list = json.loads(_text(tabs_res)) if not tabs_res.is_error else []
+                    tabs_list = parse_result(_text(tabs_res)) if not tabs_res.is_error else []
                     for tab in tabs_list if isinstance(tabs_list, list) else []:
                         if isinstance(tab, dict) and tab.get("url") == popup_url:
                             leaked = True
@@ -1469,7 +1485,7 @@ async def _run_part_c(env: dict[str, str], http_url: str, checker: Checker) -> N
 
             async with stdio_client(params) as (read2, write2), ClientSession(read2, write2) as session_b:
                 await session_b.initialize()
-                tabs_b = json.loads(_text(await session_b.call_tool("brave_tabs", {}, meta=meta_b)))
+                tabs_b = parse_result(_text(await session_b.call_tool("brave_tabs", {}, meta=meta_b)))
                 checker.check("session B cannot see A's tabs", tabs_b == [])
                 echo_b = await session_b.call_tool("brave_open", {"url": http_url + "echo-cookie"}, meta=meta_b)
                 text_b = await _read_text(session_b, _tab_id(echo_b), meta_b)
@@ -1484,7 +1500,7 @@ async def _run_part_c(env: dict[str, str], http_url: str, checker: Checker) -> N
         checker.check("--stop for ephemeral restart", rc == 0 and "stopped" in out, f"rc={rc}")
         async with stdio_client(params) as (read3, write3), ClientSession(read3, write3) as session_c:
             await session_c.initialize()
-            tabs_c = json.loads(_text(await session_c.call_tool("brave_tabs", {}, meta=meta_a)))
+            tabs_c = parse_result(_text(await session_c.call_tool("brave_tabs", {}, meta=meta_a)))
             checker.check("ephemeral: no tabs after restart", tabs_c == [])
             echo_c = await session_c.call_tool("brave_open", {"url": http_url + "echo-cookie"}, meta=meta_a)
             text_c = await _read_text(session_c, _tab_id(echo_c), meta_a)
