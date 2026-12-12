@@ -323,3 +323,57 @@ VISIBLE_TEXT = r"""(() => {
   result.detectionCapped = capped;
   return result;
 })()"""
+
+# Best-effort "is this field sensitive" probe. ``__LOCATOR__`` is replaced with a JSON string (the value of a
+# temporary ``data-roamr-probe`` attribute) or ``null`` (check the focused element). Returns a boolean.
+SENSITIVE_FOCUS = r"""((locator) => {
+  const deepActive = doc => {
+    let el = null;
+    try { el = doc.activeElement; } catch (e) { return null; }
+    for (let i = 0; i < 32 && el; i++) {
+      const tag = el.tagName ? String(el.tagName).toLowerCase() : '';
+      try {
+        if (el.shadowRoot && el.shadowRoot.activeElement) { el = el.shadowRoot.activeElement; continue; }
+        if (tag === 'iframe') {
+          let innerDoc;
+          try { innerDoc = el.contentDocument; } catch (e) { return true; }
+          if (!innerDoc) return true;
+          const inner = innerDoc.activeElement;
+          if (!inner) return el;
+          el = inner;
+          continue;
+        }
+      } catch (e) { return el; }
+      break;
+    }
+    return el;
+  };
+  const find = (root, depth) => {
+    if (depth > 8) return null;
+    try {
+      const hit = root.querySelector('[data-roamr-probe=' + JSON.stringify(locator) + ']');
+      if (hit) return hit;
+      for (const node of root.querySelectorAll('*')) {
+        try {
+          if (node.shadowRoot) { const f = find(node.shadowRoot, depth + 1); if (f) return f; }
+          if (node.tagName.toLowerCase() === 'iframe' && node.contentDocument) { const f = find(node.contentDocument, depth + 1); if (f) return f; }
+        } catch (e) {}
+      }
+    } catch (e) {}
+    return null;
+  };
+  let el = null;
+  try { el = locator === null ? deepActive(document) : find(document, 0); } catch (e) { return false; }
+  if (el === true) return true;
+  if (!el) return false;
+  try {
+    const tag = (el.tagName || '').toLowerCase();
+    if (tag !== 'input' && tag !== 'select') return false;
+    const attr = name => (el.getAttribute(name) || '').toLowerCase();
+    if (attr('type') === 'password') return true;
+    const tokens = attr('autocomplete').split(/\s+/).filter(Boolean);
+    if (tokens.some(t => t === 'current-password' || t === 'new-password' || t === 'one-time-code' || t.startsWith('cc-'))) return true;
+    const pattern = /(cardnumber|cardnum|cardno|ccnumber|ccnum|ccno|cvv|cvc|securitycode|cardcode|expiry|expiration|expdate|iban|password|passwd|passcode)/;
+    return ['name', 'id', 'autocomplete'].some(name => pattern.test(attr(name).replace(/[^a-z0-9]+/g, '')));
+  } catch (e) { return false; }
+})(__LOCATOR__)"""

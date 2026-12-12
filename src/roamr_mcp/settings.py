@@ -1,8 +1,9 @@
 """User settings that the CLI changes at runtime; re-read on every access.
 
 Agents deliberately have no tool for this. There is no control page, agent mode
-or profile: settings have three keys, ``blocked``, ``debug`` and ``allow`` (the
-fail-closed allowlist of exact ``ip:port`` entries for private destinations).
+or profile: settings have six keys, ``blocked``, ``debug`` and ``allow`` (the
+fail-closed allowlist of exact ``ip:port`` entries for private destinations),
+plus ``protection``, ``audit`` and ``datamark``.
 Unknown keys are an error (fail closed) instead of being ignored.
 """
 
@@ -14,10 +15,11 @@ import re
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Literal, cast
 from urllib.parse import urlparse
 from uuid import uuid4
 
-_KNOWN_KEYS = ("blocked", "debug", "allow")
+_KNOWN_KEYS = ("blocked", "debug", "allow", "protection", "audit", "datamark")
 _LOCAL_HOSTS = ("127.0.0.1", "localhost", "::1")
 
 
@@ -30,6 +32,9 @@ class Settings:
     blocked: list[str] = field(default_factory=list)
     debug: bool = False
     allow: list[str] = field(default_factory=list)
+    protection: Literal["strict", "standard"] = "strict"
+    audit: bool = False
+    datamark: bool = False
 
 
 def settings_path() -> Path:
@@ -62,6 +67,9 @@ def load_settings(path: Path | None = None) -> Settings:
         blocked=_normalize_blocked(data.get("blocked", []), target),
         debug=_validate_debug(data.get("debug", False), target),
         allow=_normalize_allow(data.get("allow", []), target),
+        protection=_validate_protection(data.get("protection", "strict"), target),
+        audit=_validate_bool(data.get("audit", False), target, "audit"),
+        datamark=_validate_bool(data.get("datamark", False), target, "datamark"),
     )
 
 
@@ -83,6 +91,9 @@ def update_settings(change: Callable[[Settings], None], path: Path | None = None
             blocked=_normalize_blocked(settings.blocked, target),
             debug=_validate_debug(settings.debug, target),
             allow=_normalize_allow(settings.allow, target),
+            protection=_validate_protection(settings.protection, target),
+            audit=_validate_bool(settings.audit, target, "audit"),
+            datamark=_validate_bool(settings.datamark, target, "datamark"),
         )
         _write_atomic(saved, target)
     return saved
@@ -195,6 +206,18 @@ def _validate_debug(value: object, path: Path) -> bool:
     return value
 
 
+def _validate_protection(value: object, path: Path) -> Literal["strict", "standard"]:
+    if not isinstance(value, str) or value not in ("strict", "standard"):
+        raise SettingsError(f'Settings file {path}: "protection" must be "strict" or "standard".')
+    return cast(Literal["strict", "standard"], value)
+
+
+def _validate_bool(value: object, path: Path, name: str) -> bool:
+    if not isinstance(value, bool):
+        raise SettingsError(f'Settings file {path}: "{name}" must be true or false.')
+    return value
+
+
 def _normalize_allow(entries: object, path: Path) -> list[str]:
     """Fail-closed validation of the allowlist; returns canonical ``ip:port`` strings, deduplicated."""
     if not isinstance(entries, list):
@@ -256,7 +279,17 @@ def _write_atomic(settings: Settings, target: Path) -> None:
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
             os.fchmod(handle.fileno(), 0o600)
             handle.write(
-                json.dumps({"blocked": settings.blocked, "debug": settings.debug, "allow": settings.allow}, indent=2)
+                json.dumps(
+                    {
+                        "blocked": settings.blocked,
+                        "debug": settings.debug,
+                        "allow": settings.allow,
+                        "protection": settings.protection,
+                        "audit": settings.audit,
+                        "datamark": settings.datamark,
+                    },
+                    indent=2,
+                )
             )
             handle.write("\n")
         temp.replace(target)

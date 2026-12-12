@@ -10,6 +10,7 @@ browser is used; the Playwright layer is replaced with small fakes.
 import asyncio
 import logging
 import shutil
+import subprocess
 import time
 from datetime import UTC, datetime
 from types import SimpleNamespace
@@ -25,8 +26,10 @@ from roamr_mcp.browser import (
     API_VERSION,
     CHANGED,
     HIDDEN,
+    STRICT_SENSITIVE,
     Brave,
     BrowserError,
+    RefusedError,
     _coerce,
     _effective_scale,
     _Session,
@@ -36,7 +39,7 @@ from roamr_mcp.browser import (
 )
 from roamr_mcp.egress import MAX_REFUSALS, EgressProxy
 from roamr_mcp.local_view import TEMP_ROOT, VIEW_DENIED, VIRTUAL_ORIGIN, file_url, virtual_url
-from roamr_mcp.page_scripts import SOURCE
+from roamr_mcp.page_scripts import SENSITIVE_FOCUS, SOURCE
 from roamr_mcp.search_engines import SEARCH_NOTE
 from roamr_mcp.settings import agent_visible
 
@@ -216,7 +219,7 @@ async def test_user_tabs_cannot_be_closed(monkeypatch: pytest.MonkeyPatch) -> No
 
 
 async def test_debug_tools_refuse_when_off(monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> None:
-    _settings(monkeypatch, tmp_path, '{"debug": false}')
+    _settings(monkeypatch, tmp_path, '{"debug": false, "protection": "standard"}')
     brave = Brave(headless=True)
     touched = False
 
@@ -230,6 +233,42 @@ async def test_debug_tools_refuse_when_off(monkeypatch: pytest.MonkeyPatch, tmp_
     for method in ("console", "network", "eval"):
         with pytest.raises(BrowserError, match="switched off"):
             await brave.call(method, {"tabId": "tab-a", "expression": "1"})
+    assert touched is False
+
+
+# --- protection mode (strict) ------------------------------------------------
+
+
+def test_refused_error_is_a_browser_error() -> None:
+    assert issubclass(RefusedError, BrowserError)
+
+
+async def test_strict_helper_fails_closed(monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> None:
+    _settings(monkeypatch, tmp_path, '{"protection": "strict"}')
+    assert Brave(headless=True)._strict() is True
+    _settings(monkeypatch, tmp_path, '{"protection": "standard"}')
+    assert Brave(headless=True)._strict() is False
+    _settings(monkeypatch, tmp_path, '{"protection": "locked"}')  # invalid: load_settings raises
+    assert Brave(headless=True)._strict() is True
+
+
+async def test_strict_refuses_debug_and_upload_even_with_debug_on(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Any
+) -> None:
+    _settings(monkeypatch, tmp_path, '{"protection": "strict", "debug": true}')
+    brave = Brave(headless=True)
+    touched = False
+
+    async def page(_sess: Any, _tab_id: str) -> dict[str, Any]:
+        nonlocal touched
+        touched = True
+        return {}
+
+    monkeypatch.setattr(brave, "_session_context", _stub_session(_fake_session()))
+    monkeypatch.setattr(brave, "page", page)
+    for method in ("upload", "eval", "console", "network"):
+        with pytest.raises(RefusedError, match="protection standard"):
+            await brave.call(method, {"tabId": "tab-a", "expression": "1", "files": []})
     assert touched is False
 
 
@@ -1474,7 +1513,7 @@ async def test_watch_records_redacted_network_and_caps_ring(monkeypatch: pytest.
 
 
 async def test_console_network_filters_only_errors_filter_limit(monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> None:
-    _settings(monkeypatch, tmp_path, '{"debug": true}')
+    _settings(monkeypatch, tmp_path, '{"debug": true, "protection": "standard"}')
     brave = Brave(headless=True)
     sess = _fake_session()
     page: Any = FakePage()
@@ -1541,7 +1580,7 @@ class _FakeKeyboard:
 
 
 async def test_key_carries_bot_check_fields(monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> None:
-    _settings(monkeypatch, tmp_path, "{}")
+    _settings(monkeypatch, tmp_path, '{"protection": "standard"}')
     brave = Brave(headless=True)
     monkeypatch.setattr(brave, "_session_context", _stub_session(_fake_session()))
     fake_page = _FakePointPage()
@@ -2741,6 +2780,31 @@ async def test_refusal_that_allow_cannot_lift_names_the_guard(monkeypatch: pytes
     assert str(exc.value) == "10.0.0.5:443 was blocked by the network guard (private-gate)."
 
 
+async def test_strict_port_refusal_text(monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> None:
+    _settings(monkeypatch, tmp_path, "{}")
+    url = "http://example.test:8080/"
+    brave, proxy = _guarded(monkeypatch, _RefusedPage(url, error=RuntimeError("x")))
+    proxy.refusal = "strict-port"
+    with pytest.raises(RefusedError) as exc:
+        await brave.call("open", {"url": url, "tabId": "t"}, session="s")
+    assert str(exc.value) == (
+        "Port 8080 is blocked in strict protection mode. The user can switch with `roamr-mcp protection standard`."
+    )
+
+
+async def test_private_refusal_is_not_refused(monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> None:
+    _settings(monkeypatch, tmp_path, "{}")
+    url = "https://10.0.0.5/"
+    brave, proxy = _guarded(monkeypatch, _RefusedPage(url, error=RuntimeError("x")))
+    proxy.refusal = "private"
+    with pytest.raises(BrowserError) as exc:
+        await brave.call("open", {"url": url, "tabId": "t"}, session="s")
+    assert not isinstance(exc.value, RefusedError)
+    assert str(exc.value) == (
+        "10.0.0.5:443 is a private address. The user can allow it with `roamr-mcp allow 10.0.0.5:443`."
+    )
+
+
 class _RefusedPage(_NavPage):
     closed = False
 
@@ -3061,3 +3125,256 @@ async def test_save_shot_full_page_refuses_oversized_data(monkeypatch: pytest.Mo
     assert data == b"1234"
     with pytest.raises(BrowserError, match=r"^Screenshot too large\.$"):
         await brave._save_shot(_FakeFullPage(900, b"12345"), full_page=True, width=None, fmt="png")  # type: ignore[arg-type]
+
+
+# --- sensitive-field check (protection mode strict) --------------------------
+
+
+class _FakeSensitiveElement:
+    """Element fake for the fill/key sensitive-field tests."""
+
+    def __init__(self) -> None:
+        self.filled: list[tuple[str, int | None]] = []
+        self.focused = 0
+
+    async def fill(self, value: str, *, timeout: int | None = None) -> None:  # noqa: ASYNC109
+        self.filled.append((value, timeout))
+
+    async def focus(self) -> None:
+        self.focused += 1
+
+
+class _SensitiveCDP(_ReadCDPSession):
+    """Answers the sensitive-focus probe with a boolean value."""
+
+    async def send(self, method: str, params: dict[str, Any] | None = None) -> Any:
+        if method == "Runtime.evaluate":
+            self.calls.append(method)
+            return {"result": {"value": True}}
+        return await super().send(method, params)
+
+
+class _SensitiveFrame:
+    """Main-world frame fake that records the evaluated expression."""
+
+    def __init__(self) -> None:
+        self.evaluated: list[str] = []
+
+    async def evaluate(self, expression: str) -> bool:
+        self.evaluated.append(expression)
+        return True
+
+
+def _sensitive_brave(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Any, protection: str
+) -> tuple[Brave, _Session, _FakePointPage]:
+    _settings(monkeypatch, tmp_path, f'{{"protection": "{protection}"}}')
+    brave = Brave(headless=True)
+    sess = _fake_session()
+    monkeypatch.setattr(brave, "_session_context", _stub_session(sess))
+    fake_page = _FakePointPage()
+    fake_page.main_frame = SimpleNamespace()  # type: ignore[attr-defined]
+    fake_page.keyboard = _FakeKeyboard()  # type: ignore[attr-defined]
+    monkeypatch.setattr(brave, "page", _stub_page_sess(fake_page))
+    return brave, sess, fake_page
+
+
+def _stub_sensitive_element(monkeypatch: pytest.MonkeyPatch, brave: Brave, element: _FakeSensitiveElement) -> None:
+    async def element_stub(_sess: Any, _tab_id: str, _ref: str) -> _FakeSensitiveElement:
+        return element
+
+    monkeypatch.setattr(brave, "element", element_stub)
+
+
+def _seed_sensitive_ref(sess: _Session, brave: Brave, element: _FakeSensitiveElement) -> None:
+    sess.refs["r"] = {
+        "element": element,
+        "tabId": "t",
+        "frame": SimpleNamespace(),
+        "description": {},
+        "created": brave._now_ms(),
+    }
+
+
+# guards browser.py fill: strict mode refuses a sensitive field before element.fill
+async def test_sensitive_fill_refused_in_strict(monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> None:
+    brave, sess, _ = _sensitive_brave(monkeypatch, tmp_path, "strict")
+    element = _FakeSensitiveElement()
+    _stub_sensitive_element(monkeypatch, brave, element)
+    _seed_sensitive_ref(sess, brave, element)
+
+    async def sensitive(_page: Any, _frame: Any, _element: Any) -> bool:
+        return True
+
+    monkeypatch.setattr(brave, "_sensitive", sensitive)
+    with pytest.raises(RefusedError, match="protection standard") as exc:
+        await brave.call("fill", {"tabId": "t", "ref": "r", "text": "x"}, session="s")
+    assert str(exc.value) == STRICT_SENSITIVE
+    assert element.filled == []  # the fill never ran
+
+
+# guards browser.py fill: standard mode skips the check entirely
+async def test_sensitive_fill_allowed_in_standard(monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> None:
+    brave, sess, _ = _sensitive_brave(monkeypatch, tmp_path, "standard")
+    element = _FakeSensitiveElement()
+    _stub_sensitive_element(monkeypatch, brave, element)
+    _seed_sensitive_ref(sess, brave, element)
+
+    async def sensitive(*_args: Any) -> bool:
+        raise AssertionError("the sensitive check must not run in standard mode")
+
+    monkeypatch.setattr(brave, "_sensitive", sensitive)
+    result = await brave.call("fill", {"tabId": "t", "ref": "r", "text": "x"}, session="s")
+    assert result == {"filled": True}
+    assert element.filled == [("x", 8000)]
+
+
+# guards browser.py fill: strict mode proceeds when the field is not sensitive
+async def test_nonsensitive_fill_proceeds_in_strict(monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> None:
+    brave, sess, _ = _sensitive_brave(monkeypatch, tmp_path, "strict")
+    element = _FakeSensitiveElement()
+    _stub_sensitive_element(monkeypatch, brave, element)
+    _seed_sensitive_ref(sess, brave, element)
+
+    async def sensitive(_page: Any, _frame: Any, _element: Any) -> bool:
+        return False
+
+    monkeypatch.setattr(brave, "_sensitive", sensitive)
+    result = await brave.call("fill", {"tabId": "t", "ref": "r", "text": "x"}, session="s")
+    assert result == {"filled": True}
+    assert element.filled == [("x", 8000)]
+
+
+# guards browser.py key: strict mode refuses on the focused element (no ref)
+async def test_key_focused_sensitive_refused_in_strict(monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> None:
+    brave, _, fake_page = _sensitive_brave(monkeypatch, tmp_path, "strict")
+    calls: list[tuple[Any, Any, Any]] = []
+
+    async def sensitive(page: Any, frame: Any, element: Any) -> bool:
+        calls.append((page, frame, element))
+        return True
+
+    monkeypatch.setattr(brave, "_sensitive", sensitive)
+    with pytest.raises(RefusedError, match="protection standard") as exc:
+        await brave.call("key", {"tabId": "t", "keys": ["Enter"]}, session="s")
+    assert str(exc.value) == STRICT_SENSITIVE
+    assert len(calls) == 1
+    assert calls[0][1] is fake_page.main_frame  # type: ignore[attr-defined]  # no ref: the main frame is checked
+    assert calls[0][2] is None  # the focused element, not a reference
+
+
+# guards browser.py key: strict mode refuses a sensitive referenced element
+async def test_key_ref_sensitive_refused_in_strict(monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> None:
+    brave, sess, _ = _sensitive_brave(monkeypatch, tmp_path, "strict")
+    element = _FakeSensitiveElement()
+    _stub_sensitive_element(monkeypatch, brave, element)
+    _seed_sensitive_ref(sess, brave, element)
+    checked: list[Any] = []
+
+    async def sensitive(_page: Any, _frame: Any, _element: Any) -> bool:
+        checked.append(_element)
+        return True
+
+    monkeypatch.setattr(brave, "_sensitive", sensitive)
+    with pytest.raises(RefusedError, match="protection standard"):
+        await brave.call("key", {"tabId": "t", "ref": "r", "keys": ["Enter"]}, session="s")
+    assert checked == [element]
+    assert element.focused == 0  # refused before the key reached the element
+
+
+# guards browser.py key: strict mode proceeds for a plain (non-sensitive) box
+async def test_key_plain_search_box_allowed(monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> None:
+    brave, sess, _ = _sensitive_brave(monkeypatch, tmp_path, "strict")
+    checks: list[int] = []
+
+    async def sensitive(_page: Any, _frame: Any, _element: Any) -> bool:
+        checks.append(1)
+        return False
+
+    monkeypatch.setattr(brave, "_sensitive", sensitive)
+    result = await brave.call("key", {"tabId": "t", "keys": ["Enter"]}, session="s")
+    assert result["pressed"] == 1
+    element = _FakeSensitiveElement()
+    _stub_sensitive_element(monkeypatch, brave, element)
+    _seed_sensitive_ref(sess, brave, element)
+    result = await brave.call("key", {"tabId": "t", "ref": "r", "keys": ["Enter"]}, session="s")
+    assert result["pressed"] == 1
+    assert element.focused == 1
+    assert len(checks) == 2
+
+
+# guards browser.py key: the check re-runs on every call, never cached
+async def test_sensitive_check_runs_fresh_per_call(monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> None:
+    brave, _, _ = _sensitive_brave(monkeypatch, tmp_path, "strict")
+    checks: list[int] = []
+
+    async def sensitive(_page: Any, _frame: Any, _element: Any) -> bool:
+        checks.append(1)
+        return False
+
+    monkeypatch.setattr(brave, "_sensitive", sensitive)
+    for _ in range(2):
+        await brave.call("key", {"tabId": "t", "keys": ["Enter"]}, session="s")
+    assert len(checks) == 2
+
+
+async def test_sensitive_isolated_world_detaches_cdp() -> None:
+    brave = Brave(headless=True)
+    cdp = _SensitiveCDP()
+    page = _ReadPage(cdp)
+    frame = page.main_frame  # main frame: the isolated-world path
+    assert await brave._sensitive_eval(page, frame, SENSITIVE_FOCUS) is True  # type: ignore[arg-type]
+    assert cdp.calls == ["Page.getFrameTree", "Page.createIsolatedWorld", "Runtime.evaluate"]
+    assert cdp.detached is True
+
+
+async def test_sensitive_eval_fallback_to_main_world() -> None:
+    brave = Brave(headless=True)
+    cdp = _ReadCDPSession()
+    page = _ReadPage(cdp)  # main_frame is a different object: the subframe path
+    frame = _SensitiveFrame()
+    assert await brave._sensitive_eval(page, frame, SENSITIVE_FOCUS) is True  # type: ignore[arg-type]
+    assert frame.evaluated == [SENSITIVE_FOCUS]
+    assert cdp.calls == []  # no CDP session for a subframe
+
+
+def _run_sensitive_focus(tmp_path: Any, document_expr: str) -> bool:
+    """Evaluate SENSITIVE_FOCUS (locator=null) in Node against a fake `document`; return the boolean result."""
+    expr = SENSITIVE_FOCUS.replace("__LOCATOR__", "null")
+    script = f"globalThis.document = {document_expr};\nprocess.stdout.write(String(Boolean(({expr}))));\n"
+    js_file = tmp_path / "sensitive_probe.js"
+    js_file.write_text(script, encoding="utf-8")
+    out = subprocess.run(  # noqa: S603 - runs the node binary on a script written above
+        ["node", str(js_file)],  # noqa: S607 - node is a fixed test dependency
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout
+    return out.strip() == "true"
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="node not available for JS-probe tests")
+def test_sensitive_probe_cross_origin_iframe_is_sensitive(tmp_path: Any) -> None:
+    doc = (
+        "{ get activeElement() { return { tagName: 'IFRAME', shadowRoot: null, "
+        "get contentDocument() { return null; }, getAttribute() { return null; } }; } }"
+    )
+    assert _run_sensitive_focus(tmp_path, doc) is True
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="node not available for JS-probe tests")
+def test_sensitive_probe_password_named_input_is_sensitive(tmp_path: Any) -> None:
+    doc = (
+        "{ get activeElement() { return { tagName: 'INPUT', shadowRoot: null, "
+        "getAttribute(n) { return ({type: 'text', name: 'user_password'})[n] || null; } }; } }"
+    )
+    assert _run_sensitive_focus(tmp_path, doc) is True
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="node not available for JS-probe tests")
+def test_sensitive_probe_plain_search_box_is_not_sensitive(tmp_path: Any) -> None:
+    doc = (
+        "{ get activeElement() { return { tagName: 'INPUT', shadowRoot: null, "
+        "getAttribute(n) { return ({type: 'text', name: 'search'})[n] || null; } }; } }"
+    )
+    assert _run_sensitive_focus(tmp_path, doc) is False
