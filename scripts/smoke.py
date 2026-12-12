@@ -481,7 +481,7 @@ def _write_view_fixtures(view: Path) -> None:
         '<div id="out"></div><script src="script.js"></script></body></html>',
         encoding="utf-8",
     )
-    (view / "style.css").write_text("body { background-color: rgb(1, 2, 3); }", encoding="utf-8")
+    (view / "style.css").write_text("body { background-color: rgb(240, 240, 240); }", encoding="utf-8")
     (view / "script.js").write_text(
         'document.getElementById("out").textContent = "SCRIPT_OK"; window.__js = "ok";',
         encoding="utf-8",
@@ -1063,7 +1063,7 @@ async def _run_checks(
         )
         checker.check(
             "style.css subresource loaded",
-            not bg.is_error and json.loads(_json(bg).get("result", "null")) == "rgb(1, 2, 3)",
+            not bg.is_error and json.loads(_json(bg).get("result", "null")) == "rgb(240, 240, 240)",
             _text(bg),
         )
         js = await session.call_tool("brave_eval", {"tabId": view_tab, "expression": "window.__js"})

@@ -27,9 +27,11 @@ from roamr_mcp.browser import (
     HIDDEN,
     Brave,
     BrowserError,
+    _coerce,
     _effective_scale,
     _Session,
     _session_hash,
+    _TextRead,
     _visit_key,
 )
 from roamr_mcp.egress import MAX_REFUSALS, EgressProxy
@@ -1737,6 +1739,27 @@ class _ReadFrame:
         return self.result
 
 
+def _text_read(href: str, text: str) -> _TextRead:
+    return _TextRead(
+        data={
+            "href": href,
+            "docId": 0.0,
+            "text": text,
+            "hiddenTextRemoved": 0,
+            "hiddenSample": "",
+            "hiddenSrOnly": 0,
+            "detectionCapped": False,
+        },
+        cdp=None,
+        context_id=None,
+        entry_id=None,
+    )
+
+
+async def _stable(page: Any, frame: Any, tread: Any) -> bool:
+    return True
+
+
 async def _read(
     monkeypatch: pytest.MonkeyPatch,
     brave: Brave,
@@ -1755,6 +1778,12 @@ async def _read(
     monkeypatch.setattr(brave, "frame", frame)
     monkeypatch.setattr(brave, "_visible", lambda url, settings: True)
     monkeypatch.setattr(brave, "unchanged", lambda page, frame, settings: True)
+
+    async def _read_text(page: Any, frame: Any) -> _TextRead:
+        return _text_read(href, text)
+
+    monkeypatch.setattr(brave, "_read_text", _read_text)
+    monkeypatch.setattr(brave, "_text_stable", _stable)
     read_args: dict[str, Any] = {"tabId": "t"}
     if args:
         read_args.update(args)
@@ -1859,6 +1888,259 @@ async def test_read_source_adds_note_and_flags_bot_check(monkeypatch: pytest.Mon
     assert result["note"] == SEARCH_NOTE
     assert result["botCheck"] is True
     assert brave._search.cooling("Brave") is True
+
+
+# --- detection: isolated-world text read, stability check, coercion -----------
+
+
+class _ReadCDPSession:
+    """Fake CDP session answering the isolated-world read protocol."""
+
+    def __init__(self) -> None:
+        self.detached = False
+        self.calls: list[str] = []
+
+    async def send(self, method: str, params: dict[str, Any] | None = None) -> Any:
+        self.calls.append(method)
+        if method == "Page.getFrameTree":
+            return {"frameTree": {"frame": {"id": "frame-1"}}}
+        if method == "Page.createIsolatedWorld":
+            return {"executionContextId": 7}
+        if method == "Page.getNavigationHistory":
+            return {"currentIndex": 0, "entries": [{"id": 99}]}
+        if method == "Runtime.evaluate":
+            expr = (params or {}).get("expression", "")
+            # VISIBLE_TEXT also contains "href:", so only the exact probe prefix marks the stability probe.
+            if expr.startswith("({href:"):
+                return {"result": {"value": {"href": "https://example.com/", "docId": 0.0}}}
+            return {
+                "result": {
+                    "value": {
+                        "href": "https://example.com/",
+                        "docId": 0.0,
+                        "text": "hello",
+                        "hiddenTextRemoved": 0,
+                        "hiddenSrOnly": 0,
+                        "hiddenSample": "",
+                        "detectionCapped": False,
+                    }
+                }
+            }
+        raise AssertionError(f"unexpected method {method}")
+
+    async def detach(self) -> None:
+        self.detached = True
+
+
+class _NoWorldCDP(_ReadCDPSession):
+    """createIsolatedWorld fails: the read must fall back to the main world."""
+
+    async def send(self, method: str, params: dict[str, Any] | None = None) -> Any:
+        if method == "Page.createIsolatedWorld":
+            raise RuntimeError("no isolated world")
+        return await super().send(method, params)
+
+
+class _DeadEvalCDP(_ReadCDPSession):
+    """Runtime.evaluate fails: the read must raise CHANGED instead of falling back."""
+
+    async def send(self, method: str, params: dict[str, Any] | None = None) -> Any:
+        if method == "Runtime.evaluate":
+            raise RuntimeError("execution context destroyed")
+        return await super().send(method, params)
+
+
+class _MovedCDP(_ReadCDPSession):
+    """The page navigated since the read: a different history entry id and/or href."""
+
+    def __init__(self, entry_id: int, href: str) -> None:
+        super().__init__()
+        self._entry_id = entry_id
+        self._href = href
+
+    async def send(self, method: str, params: dict[str, Any] | None = None) -> Any:
+        if method == "Page.getNavigationHistory":
+            return {"currentIndex": 0, "entries": [{"id": self._entry_id}]}
+        if method == "Runtime.evaluate":
+            return {"result": {"value": {"href": self._href, "docId": 0.0}}}
+        return await super().send(method, params)
+
+
+class _ReadContext:
+    def __init__(self, cdp: "_ReadCDPSession") -> None:
+        self.cdp = cdp
+
+    async def new_cdp_session(self, page: Any) -> "_ReadCDPSession":
+        return self.cdp
+
+
+class _ReadPage:
+    def __init__(self, cdp: "_ReadCDPSession") -> None:
+        self.context = _ReadContext(cdp)
+        self.frames: list[Any] = []
+        self.main_frame: Any = SimpleNamespace()
+
+
+class _EvalFrame:
+    """Main-world frame fake: answers any expression with a matching extractor result."""
+
+    async def evaluate(self, expr: str) -> dict[str, Any]:
+        return {
+            "href": "https://example.com/",
+            "docId": 0.0,
+            "text": "hello",
+            "hiddenTextRemoved": 0,
+            "hiddenSrOnly": 0,
+            "hiddenSample": "",
+            "detectionCapped": False,
+        }
+
+
+class _MovedFrame:
+    """Main-world probe that sees a different href than the read."""
+
+    async def evaluate(self, expr: str) -> dict[str, Any]:
+        return {"href": "https://other/", "docId": 0.0}
+
+
+def test_coerce_validates_and_defaults() -> None:
+    data = _coerce(
+        {
+            "href": "h",
+            "text": "t",
+            "docId": 1.5,
+            "hiddenTextRemoved": 3,
+            "hiddenSrOnly": 9,
+            "hiddenSample": "x",
+            "detectionCapped": True,
+        }
+    )
+    assert data["docId"] == 1.5
+    assert data["hiddenTextRemoved"] == 3
+    assert data["hiddenSrOnly"] == 3  # clamped to hiddenTextRemoved
+    assert data["hiddenSample"] == "x"
+    assert data["detectionCapped"] is True
+
+    with pytest.raises(BrowserError) as exc:
+        _coerce({})
+    assert str(exc.value) == CHANGED
+
+    data = _coerce(
+        {"href": "h", "text": "t", "docId": True, "hiddenTextRemoved": True, "hiddenSrOnly": True, "detectionCapped": 1}
+    )
+    assert data["docId"] == 0  # bool is not a number here
+    assert data["hiddenTextRemoved"] == 0
+    assert data["hiddenSrOnly"] == 0
+    assert data["detectionCapped"] is False
+
+
+async def test_read_text_isolated_world_success() -> None:
+    brave = Brave(headless=True)
+    cdp = _ReadCDPSession()
+    page = _ReadPage(cdp)
+    tread = await brave._read_text(page, page.main_frame)  # type: ignore[arg-type]
+    assert tread.data["text"] == "hello"
+    assert tread.cdp is cdp  # type: ignore[comparison-overlap]
+    assert tread.context_id == 7
+    assert tread.entry_id == 99
+
+
+async def test_read_text_fallback_on_create_isolated_world_failure() -> None:
+    brave = Brave(headless=True)
+    cdp = _NoWorldCDP()
+    page = _ReadPage(cdp)
+    frame = _EvalFrame()
+    page.main_frame = frame
+    tread = await brave._read_text(page, frame)  # type: ignore[arg-type]
+    assert tread.cdp is None
+    assert tread.data["text"] == "hello"
+    assert cdp.detached is True
+
+
+async def test_read_text_changed_on_runtime_evaluate_failure() -> None:
+    brave = Brave(headless=True)
+    cdp = _DeadEvalCDP()
+    page = _ReadPage(cdp)
+    with pytest.raises(BrowserError) as exc:
+        await brave._read_text(page, page.main_frame)  # type: ignore[arg-type]
+    assert str(exc.value) == CHANGED
+    assert cdp.detached is True
+
+
+async def test_read_text_subframe_uses_main_world() -> None:
+    brave = Brave(headless=True)
+    cdp = _ReadCDPSession()
+    page = _ReadPage(cdp)
+    frame = _EvalFrame()  # a different object: not page.main_frame
+    tread = await brave._read_text(page, frame)  # type: ignore[arg-type]
+    assert tread.cdp is None
+    assert tread.data["text"] == "hello"
+
+
+async def test_text_stable_entry_id_mismatch() -> None:
+    brave = Brave(headless=True)
+    cdp = _MovedCDP(entry_id=123, href="https://example.com/")
+    page = _ReadPage(cdp)
+    tread = _text_read("https://example.com/", "hello")
+    tread.cdp = cdp  # type: ignore[assignment]
+    tread.context_id = 7
+    tread.entry_id = 99  # captured before the read; the page has since navigated
+    assert await brave._text_stable(page, page.main_frame, tread) is False  # type: ignore[arg-type]
+
+
+async def test_text_stable_href_mismatch() -> None:
+    brave = Brave(headless=True)
+    cdp = _MovedCDP(entry_id=99, href="https://other/")
+    page = _ReadPage(cdp)
+    tread = _text_read("https://example.com/", "hello")
+    tread.cdp = cdp  # type: ignore[assignment]
+    tread.context_id = 7
+    tread.entry_id = 99  # the entry id matches; only the href differs
+    assert await brave._text_stable(page, page.main_frame, tread) is False  # type: ignore[arg-type]
+
+
+async def test_text_stable_fallback_compares() -> None:
+    brave = Brave(headless=True)
+    page = _ReadPage(_ReadCDPSession())
+    tread = _text_read("https://example.com/", "hello")  # cdp is None: the fallback path
+    assert await brave._text_stable(page, _EvalFrame(), tread) is True  # type: ignore[arg-type]
+    assert await brave._text_stable(page, _MovedFrame(), tread) is False  # type: ignore[arg-type]
+
+
+async def test_read_detaches_cdp_on_success(monkeypatch: pytest.MonkeyPatch) -> None:
+    brave = Brave(headless=True)
+    cdp = _ReadCDPSession()
+    page = _ReadPage(cdp)
+    frame = _ReadFrame("https://example.com/", "hello")
+    tread = _TextRead(
+        data={
+            "href": "https://example.com/",
+            "docId": 0.0,
+            "text": "hello",
+            "hiddenTextRemoved": 0,
+            "hiddenSample": "",
+            "hiddenSrOnly": 0,
+            "detectionCapped": False,
+        },
+        cdp=cdp,  # type: ignore[arg-type]
+        context_id=7,
+        entry_id=99,
+    )
+
+    async def stub_frame(sess: Any, tab_id: str, frame_id: str | None) -> tuple[Any, Any, Any]:
+        return page, frame, SimpleNamespace(blocked=[])
+
+    async def _read_text(page: Any, frame: Any) -> _TextRead:
+        return tread
+
+    monkeypatch.setattr(brave, "frame", stub_frame)
+    monkeypatch.setattr(brave, "_read_text", _read_text)
+    monkeypatch.setattr(brave, "_text_stable", _stable)
+    monkeypatch.setattr(brave, "_visible", lambda url, settings: True)
+    monkeypatch.setattr(brave, "unchanged", lambda page, frame, settings: True)
+    result = await brave.read(_fake_session(), {"tabId": "t"})
+    assert cdp.detached is True
+    assert "hiddenTextRemoved" in result
 
 
 async def _trace(monkeypatch: pytest.MonkeyPatch, urls: list[str], entries: list[str]) -> dict[str, Any]:
@@ -2001,6 +2283,12 @@ async def test_read_non_source_rechecks_href(monkeypatch: pytest.MonkeyPatch) ->
         return page, frame, SimpleNamespace(blocked=["bank.de"])
 
     monkeypatch.setattr(brave, "frame", stub_frame)
+
+    async def _read_text(page: Any, frame: Any) -> _TextRead:
+        return _text_read("https://bank.de/", "secret text")
+
+    monkeypatch.setattr(brave, "_read_text", _read_text)
+    monkeypatch.setattr(brave, "_text_stable", _stable)
     with pytest.raises(BrowserError) as exc:
         await brave.read(_fake_session(), {"tabId": "t"})
     assert str(exc.value) == CHANGED
@@ -2134,6 +2422,12 @@ async def _read_with_elements(
     monkeypatch.setattr(brave, "frame", frame)
     monkeypatch.setattr(brave, "_visible", lambda url, settings: True)
     monkeypatch.setattr(brave, "unchanged", lambda page, frame, settings: True)
+
+    async def _read_text(page: Any, frame: Any) -> _TextRead:
+        return _text_read("https://example.com/", "text")
+
+    monkeypatch.setattr(brave, "_read_text", _read_text)
+    monkeypatch.setattr(brave, "_text_stable", _stable)
     return await brave.read(sess, {"tabId": "t"})
 
 
@@ -2701,6 +2995,12 @@ async def test_read_clamps_to_hard_cap(monkeypatch: pytest.MonkeyPatch, source: 
     monkeypatch.setattr(brave, "frame", frame)
     monkeypatch.setattr(brave, "_visible", lambda url, settings: True)
     monkeypatch.setattr(brave, "unchanged", lambda page, frame, settings: True)
+
+    async def _read_text(page: Any, frame: Any) -> _TextRead:
+        return _text_read("https://example.com", fake_frame.body)
+
+    monkeypatch.setattr(brave, "_read_text", _read_text)
+    monkeypatch.setattr(brave, "_text_stable", _stable)
     args = {"tabId": "t", "source": source, "maxChars": _READ_HARD_CAP * 2}
     first = await brave.read(_fake_session(), args)
     assert len(first[key]) == _READ_HARD_CAP

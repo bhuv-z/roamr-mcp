@@ -5,7 +5,7 @@ Covers clean_text, clean, and split_untrusted against an attack and multilingual
 
 import pytest
 
-from roamr_mcp.sanitize import clean, clean_text, split_untrusted
+from roamr_mcp.sanitize import _TRUSTED, clean, clean_text, split_untrusted
 
 
 @pytest.mark.parametrize(
@@ -182,6 +182,19 @@ def test_split_untrusted_structural(
     assert trusted == expected_trusted
     assert untrusted == expected_untrusted
     assert removed == expected_removed
+
+
+def test_read_trusted_gains_detection_fields() -> None:
+    """The extractor's two detection fields pass the read allow-list."""
+    assert "hiddenTextRemoved" in _TRUSTED["read"]
+    assert "detectionCapped" in _TRUSTED["read"]
+
+
+def test_no_scanned_method_trusts_suspicious_or_warning() -> None:
+    """suspicious and warning are computed post-split, so no allow-list carries them."""
+    for method in ("read", "trace", "console", "eval", "tabs"):
+        assert "suspicious" not in _TRUSTED[method]
+        assert "warning" not in _TRUSTED[method]
 
 
 @pytest.mark.parametrize("scalar", [5, True, None, 1.5])

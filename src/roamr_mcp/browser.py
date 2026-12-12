@@ -73,7 +73,7 @@ from roamr_mcp.local_view import (
     virtual_path,
     virtual_url,
 )
-from roamr_mcp.page_scripts import COLLECT, DESCRIBE, SOURCE
+from roamr_mcp.page_scripts import COLLECT, DESCRIBE, SOURCE, VISIBLE_TEXT
 from roamr_mcp.search_engines import SEARCH_NOTE, SearchState, bot_check_engine, engine_for, probable_challenge
 from roamr_mcp.settings import Settings, agent_visible, allow_entries, load_settings
 
@@ -235,6 +235,38 @@ class _Session:
     visited: dict[str, dict[str, str]] = field(default_factory=dict)  # redacted url -> {"url", "title"}
     cwd: str | None = None
     view_dirs: list[str] = field(default_factory=list)
+
+
+@dataclass
+class _TextRead:
+    data: dict[str, Any]  # the extractor's 7 keys, coerced
+    cdp: CDPSession | None  # None on fallback
+    context_id: int | None
+    entry_id: int | None  # navigation entry id captured before extraction
+
+
+def _plain_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _coerce(value: Any) -> dict[str, Any]:
+    """Validate the extractor result (a page can influence it in the main-world fallback)."""
+    if not isinstance(value, dict) or not isinstance(value.get("href"), str) or not isinstance(value.get("text"), str):
+        raise BrowserError(CHANGED)
+    doc_id: Any = value.get("docId")
+    raw_removed: Any = value.get("hiddenTextRemoved")
+    removed: int = raw_removed if _plain_int(raw_removed) and raw_removed >= 0 else 0
+    sr_only: Any = value.get("hiddenSrOnly")
+    sample = value.get("hiddenSample")
+    return {
+        "href": value["href"],
+        "docId": doc_id if isinstance(doc_id, int | float) and not isinstance(doc_id, bool) else 0,
+        "text": value["text"],
+        "hiddenTextRemoved": removed,
+        "hiddenSrOnly": min(max(int(sr_only), 0), removed) if _plain_int(sr_only) else 0,
+        "hiddenSample": sample[:50000] if isinstance(sample, str) else "",
+        "detectionCapped": value.get("detectionCapped") is True,
+    }
 
 
 class Brave:
@@ -828,6 +860,72 @@ class Brave:
             and self._visible(page.url, settings)
         )
 
+    async def _read_text(self, page: Page, frame: Frame) -> _TextRead:
+        """Run VISIBLE_TEXT in an isolated world (main frame) or the main world (fallback)."""
+        cdp: CDPSession | None = None
+        context_id = entry_id = None
+        if frame is page.main_frame:
+            try:
+                cdp = await page.context.new_cdp_session(page)
+                tree = await cdp.send("Page.getFrameTree")
+                frame_id = tree["frameTree"]["frame"]["id"]
+                world = await cdp.send("Page.createIsolatedWorld", {"frameId": frame_id, "worldName": "roamr-detect"})
+                context_id = world["executionContextId"]
+                history = await cdp.send("Page.getNavigationHistory")
+                entry_id = history["entries"][history["currentIndex"]]["id"]
+            except Exception:
+                if cdp is not None:
+                    with contextlib.suppress(Exception):
+                        await cdp.detach()
+                cdp = None
+        if cdp is None:
+            try:
+                value = await frame.evaluate(VISIBLE_TEXT)
+            except Exception:
+                raise BrowserError(CHANGED) from None
+            return _TextRead(_coerce(value), None, None, None)
+        try:
+            res = await cdp.send(
+                "Runtime.evaluate",
+                {
+                    "expression": VISIBLE_TEXT,
+                    "contextId": context_id,
+                    "returnByValue": True,
+                    "awaitPromise": False,
+                    "timeout": 5000,
+                },
+            )
+            value = res.get("result", {}).get("value")
+            if "exceptionDetails" in res or not isinstance(value, dict):
+                raise BrowserError(CHANGED)
+            return _TextRead(_coerce(value), cdp, context_id, entry_id)
+        except Exception:
+            with contextlib.suppress(Exception):
+                await cdp.detach()
+            raise BrowserError(CHANGED) from None
+
+    async def _text_stable(self, page: Page, frame: Frame, tread: _TextRead) -> bool:
+        """True when the document identity (and navigation entry) is unchanged since extraction."""
+        probe = "({href: location.href, docId: performance.timeOrigin})"
+        try:
+            if tread.cdp is None:
+                now = await frame.evaluate(probe)
+            else:
+                res = await tread.cdp.send(
+                    "Runtime.evaluate", {"expression": probe, "contextId": tread.context_id, "returnByValue": True}
+                )
+                now = res.get("result", {}).get("value")
+                history = await tread.cdp.send("Page.getNavigationHistory")
+                if history["entries"][history["currentIndex"]]["id"] != tread.entry_id:
+                    return False
+            return (
+                isinstance(now, dict)
+                and now.get("href") == tread.data["href"]
+                and now.get("docId") == tread.data["docId"]
+            )
+        except Exception:
+            return False
+
     async def read(self, sess: _Session, args: dict[str, Any]) -> dict[str, Any]:
         tab_id: str = args["tabId"]
         frame_id: str | None = args.get("frameId")
@@ -878,9 +976,14 @@ class Brave:
             if engine_for(source_href) is not None:
                 source_result["note"] = SEARCH_NOTE
             return source_result
+        tread: _TextRead | None = None
+        tread = await self._read_text(page, frame)
         try:
             result = await frame.evaluate_handle(COLLECT)
         except Exception:
+            if tread.cdp is not None:
+                with contextlib.suppress(Exception):
+                    await tread.cdp.detach()
             raise BrowserError(CHANGED) from None
         controls: list[dict[str, Any]] = []
         try:
@@ -893,7 +996,11 @@ class Brave:
             items: list[dict[str, Any]] = extracted["items"]
             if not self._visible(href, settings):
                 raise BrowserError(CHANGED)
-            full = strip_icons(raw)
+            if not self._visible(tread.data["href"], settings):
+                raise BrowserError(CHANGED)
+            if tread.data["href"] != href:
+                raise BrowserError(CHANGED)
+            full = strip_icons(tread.data["text"])
             text = full[char_offset : char_offset + limit]
             next_char_offset = char_offset + len(text) if char_offset + len(text) < len(full) else None
             chosen, controls_total, next_control_offset = page_controls(
@@ -914,6 +1021,8 @@ class Brave:
                     raise BrowserError(CHANGED)
                 item = {key: value for key, value in chosen_item.items() if key != "index"}
                 controls.append({"element": element, "item": item})
+            if not await self._text_stable(page, frame, tread):
+                raise BrowserError(CHANGED)
             if not self.unchanged(page, frame, settings):
                 raise BrowserError(CHANGED)
             frames = [
@@ -956,10 +1065,15 @@ class Brave:
                 "nextControlOffset": next_control_offset,
                 "controls": listed,
                 "frames": frames,
+                "hiddenTextRemoved": tread.data["hiddenTextRemoved"],
+                "hiddenSample": tread.data["hiddenSample"],
+                "hiddenSrOnly": tread.data["hiddenSrOnly"],
                 **self._bot_check_fields(href, raw),
             }
+            if tread.data["detectionCapped"]:
+                read_result["detectionCapped"] = True
             if "botCheck" not in read_result:
-                probable = self._probable_fields(href, full, len(items))
+                probable = self._probable_fields(href, strip_icons(raw), len(items))
                 if probable:
                     read_result.update(probable)
                     await self._log_probable(page, href)
@@ -972,6 +1086,9 @@ class Brave:
                     await control["element"].dispose()
             with contextlib.suppress(Exception):
                 await result.dispose()
+            if tread is not None and tread.cdp is not None:
+                with contextlib.suppress(Exception):
+                    await tread.cdp.detach()
 
     async def settle(self, page: _SettlablePage, ms: int = 0) -> None:
         if not ms:
