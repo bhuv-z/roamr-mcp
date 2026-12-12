@@ -52,6 +52,7 @@ The pre-commit hooks (`.pre-commit-config.yaml`) run on each commit:
 ## 4. Tests
 
 - Unit tests (437 tests) use mocks. They **never start a real browser**.
+- Three tests (`test_sensitive_probe_*`) run the sensitive-field classifier in Node against a fake DOM and are skipped when `node` is not on `PATH`; Node is an optional test dependency.
 - The browser behaviour is verified by the E2E workflow (on push to `main`) and locally.
 - Real-browser checks are done locally, against an installed Brave. `scripts/smoke.py` drives a real Brave in headless mode (on Xvfb). It verifies all 19 tools, the daemon lifecycle, upload restrictions, debug gating and cleanup. Run it from the repository root:
 

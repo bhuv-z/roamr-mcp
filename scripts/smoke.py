@@ -450,7 +450,10 @@ def _build_env(tmp: Path) -> dict[str, str]:
     view = tmp / "view"
     view.mkdir()
     settings = tmp / "settings.json"
-    settings.write_text(json.dumps({"blocked": ["wikipedia.org"], "debug": False}), encoding="utf-8")
+    settings.write_text(
+        json.dumps({"blocked": ["wikipedia.org"], "debug": False, "protection": "standard"}),
+        encoding="utf-8",
+    )
     return {
         **os.environ,
         "HOME": str(tmp / "home"),
@@ -835,6 +838,19 @@ async def _run_checks(
         eval_off_again = await session.call_tool("brave_eval", {"tabId": search_tab, "expression": "1+1"})
         refused_again = eval_off_again.is_error is True and "switched off" in _text(eval_off_again)
         checker.check("debug off -> eval refused again", refused_again)
+
+        # (h2) strict protection mode refuses debug tools even with debug on
+        rc, _ = await _run_cli(env, "debug", "on")
+        checker.check("debug on (strict check)", rc == 0, f"rc={rc}")
+        rc, out = await _run_cli(env, "protection", "strict")
+        checker.check("protection strict CLI exits 0", rc == 0 and "Protection: strict." in out, f"rc={rc}")
+        strict_eval = await session.call_tool("brave_eval", {"tabId": search_tab, "expression": "1+1"})
+        strict_refused = strict_eval.is_error is True and "protection standard" in _text(strict_eval)
+        checker.check("strict mode refuses eval even with debug on", strict_refused)
+        rc, out = await _run_cli(env, "protection", "standard")
+        checker.check("protection standard restores", rc == 0 and "Protection: standard." in out, f"rc={rc}")
+        rc, _ = await _run_cli(env, "debug", "off")
+        checker.check("debug off (after strict check)", rc == 0, f"rc={rc}")
 
         # (i) upload local file
         local_open = await session.call_tool("brave_open", {"url": http_url})

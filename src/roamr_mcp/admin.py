@@ -1,4 +1,5 @@
-"""Admin commands of the CLI: manage the blocklist, the private-destination allowlist and toggle debug tools.
+"""Admin commands of the CLI: manage the blocklist, the private-destination allowlist, the debug tools, the
+protection mode, the audit log and datamark.
 
 There is no "mode" command, no agent profile and no front-tab lookup, so
 ``block add`` requires a domain argument. Errors go to stderr and yield exit
@@ -13,15 +14,20 @@ resolved once, at command time; ``localhost`` always maps to both
 import ipaddress
 import socket
 import sys
+from typing import Literal
 
 from roamr_mcp.settings import Settings, endpoint_text, load_settings, normalize_site, parse_endpoint, update_settings
 
 _BLOCK_USAGE = "Usage: block [add <domain> | remove <domain>]"
 _ALLOW_USAGE = "Usage: allow [<host:port> | --list]\nUsage: disallow <host:port>"
 _DEBUG_USAGE = "Usage: debug [on | off]"
+_PROTECTION_USAGE = "Usage: protection [strict | standard]\n"
+_AUDIT_USAGE = "Usage: audit [on | off]\n"
+_DATAMARK_USAGE = "Usage: datamark [on | off]\n"
 _MAIN_USAGE = (
     "Usage: roamr-mcp [block [add <domain> | remove <domain>] | debug [on | off] "
-    "| allow [<host:port> | --list] | disallow <host:port>]"
+    "| allow [<host:port> | --list] | disallow <host:port> | protection [strict | standard] "
+    "| audit [on | off] | datamark [on | off]]"
 )
 
 
@@ -182,6 +188,55 @@ def _debug(argv: list[str]) -> int:
     return 0
 
 
+def _protection(argv: list[str]) -> int:
+    if len(argv) > 1 or (argv and argv[0] not in ("strict", "standard")):
+        print(_PROTECTION_USAGE, file=sys.stderr, end="")
+        return 1
+    if argv:
+        mode: Literal["strict", "standard"] = "strict" if argv[0] == "strict" else "standard"
+
+        def set_mode(settings: Settings) -> None:
+            settings.protection = mode
+
+        protection = update_settings(set_mode).protection
+    else:
+        protection = load_settings().protection
+    print(f"Protection: {protection}.")
+    return 0
+
+
+def _audit(argv: list[str]) -> int:
+    if len(argv) > 1 or (argv and argv[0] not in ("on", "off")):
+        print(_AUDIT_USAGE, file=sys.stderr, end="")
+        return 1
+    if argv:
+
+        def toggle(settings: Settings) -> None:
+            settings.audit = argv[0] == "on"
+
+        audit = update_settings(toggle).audit
+    else:
+        audit = load_settings().audit
+    print("Audit log on." if audit else "Audit log off.")
+    return 0
+
+
+def _datamark(argv: list[str]) -> int:
+    if len(argv) > 1 or (argv and argv[0] not in ("on", "off")):
+        print(_DATAMARK_USAGE, file=sys.stderr, end="")
+        return 1
+    if argv:
+
+        def toggle(settings: Settings) -> None:
+            settings.datamark = argv[0] == "on"
+
+        datamark = update_settings(toggle).datamark
+    else:
+        datamark = load_settings().datamark
+    print("Datamark on." if datamark else "Datamark off.")
+    return 0
+
+
 def main(argv: list[str]) -> int:
     if not argv:
         print(_MAIN_USAGE, file=sys.stderr)
@@ -194,6 +249,12 @@ def main(argv: list[str]) -> int:
             return _debug(rest)
         if command in ("allow", "disallow"):
             return _allow([command, *rest])
+        if command == "protection":
+            return _protection(rest)
+        if command == "audit":
+            return _audit(rest)
+        if command == "datamark":
+            return _datamark(rest)
     except ValueError as error:
         # SettingsError is a ValueError; both carry a user-facing message.
         print(str(error), file=sys.stderr)

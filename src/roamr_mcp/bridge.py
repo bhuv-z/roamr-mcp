@@ -35,12 +35,15 @@ from collections.abc import Coroutine, Sequence
 from pathlib import Path
 from typing import Any, Protocol
 
+from roamr_mcp.browser import RefusedError
+
 __all__ = [
     "CONNECT_WAIT",
     "DEFAULT_GRACE",
     "LOCK_WAIT",
     "REQUEST_TIMEOUT",
     "BridgeError",
+    "BridgeRefusedError",
     "BrowserLike",
     "Session",
     "ensure_runtime_dir",
@@ -72,6 +75,10 @@ _RUNTIME_DIR = "Runtime directory must be owned by your user and have mode 0700.
 
 class BridgeError(Exception):
     """Raised for any bridge-level failure the caller should see."""
+
+
+class BridgeRefusedError(BridgeError):
+    """The daemon refused the call in protection mode (strict)."""
 
 
 class BrowserLike(Protocol):
@@ -321,6 +328,9 @@ class _Daemon:
                 result = await self.browser.call(
                     method, args, session=session, screenshot_dirs=screenshot_dirs, cwd=cwd, view_dirs=view_dirs
                 )
+            except RefusedError as error:
+                await self._reply(writer, {"id": request_id, "error": _first_line(str(error)), "refused": True})
+                return
             except Exception as error:
                 await self._reply(writer, {"id": request_id, "error": _first_line(str(error))})
                 return
@@ -546,7 +556,8 @@ class Session:
                     continue
                 error = reply.get("error")
                 if isinstance(error, str):
-                    future.set_exception(BridgeError(error))
+                    refused = reply.get("refused") is True
+                    future.set_exception(BridgeRefusedError(error) if refused else BridgeError(error))
                 else:
                     future.set_result(reply.get("result"))
         finally:

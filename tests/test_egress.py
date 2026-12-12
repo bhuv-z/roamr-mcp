@@ -860,6 +860,58 @@ async def test_defaults_resolve_and_connect_locally(net: Net) -> None:
         await proxy.stop()
 
 
+# --- strict port mode ----------------------------------------------------------------------------
+
+
+@pytest.fixture
+async def strict_proxy(net: Net, monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[EgressProxy]:
+    monkeypatch.setattr(egress, "LINGER_TIMEOUT", 0.1)
+    instance = EgressProxy(
+        allowlist=lambda: net.allowlist, resolver=net.resolve, connector=net.connect, strict=lambda: True
+    )
+    await instance.start()
+    yield instance
+    await instance.stop()
+
+
+async def test_strict_refuses_global_nonstandard_port(strict_proxy: EgressProxy, net: Net) -> None:
+    assert await get(strict_proxy, "http://example.test:8080/") == 403
+    assert strict_proxy.recent_refusal("example.test", 8080) == "strict-port"
+    assert net.connected == []
+
+
+async def test_strict_allows_global_standard_ports(strict_proxy: EgressProxy, net: Net) -> None:
+    assert await get(strict_proxy, "http://example.test/") == 200  # port 80
+    net.serve = echo
+    assert await tunnel_status(strict_proxy, "example.test:443") == 200
+
+
+async def test_strict_allowlist_overrides(strict_proxy: EgressProxy, net: Net) -> None:
+    net.allowlist = {(PUBLIC, 8080)}
+    assert await get(strict_proxy, "http://example.test:8080/") == 200
+
+
+async def test_standard_allows_nonstandard_port(proxy: EgressProxy, net: Net) -> None:
+    assert await get(proxy, "http://example.test:8080/") == 200
+
+
+async def test_strict_callable_exception_fails_closed(net: Net, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(egress, "LINGER_TIMEOUT", 0.1)
+    proxy = EgressProxy(
+        allowlist=lambda: net.allowlist,
+        resolver=net.resolve,
+        connector=net.connect,
+        strict=lambda: (_ for _ in ()).throw(RuntimeError("boom")),
+    )
+    await proxy.start()
+    try:
+        assert await get(proxy, "http://example.test:8080/") == 403
+        assert proxy.recent_refusal("example.test", 8080) == "strict-port"
+    finally:
+        await proxy.stop()
+    assert net.connected == []
+
+
 # --- websockets -------------------------------------------------------------------------------
 
 HANDSHAKE = ("Connection: Upgrade", "Upgrade: websocket", "Sec-WebSocket-Key: a2V5", "Sec-WebSocket-Version: 13")

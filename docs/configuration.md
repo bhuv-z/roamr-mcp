@@ -18,11 +18,14 @@ The settings file is JSON. It is read from `~/.config/roamr-mcp/settings.json`, 
 
 On first start, `roamr-mcp` moves any legacy `~/.config/py-brave-mcp/` and `~/.local/share/py-brave-mcp/` folders to the `roamr-mcp` names (a rename, never a copy or merge); if the new folder already exists or the old one cannot be moved, it is left in place and a warning is printed.
 
-It has exactly three keys:
+It has six keys:
 
 - `blocked`: a list of domains. A domain also blocks its subdomains, so `google.com` blocks `mail.google.com`. Entries are normalised, so `https://www.Bank.de/login` is stored as `bank.de`.
 - `debug`: `true` or `false`. The default is `false`.
 - `allow`: a list of exact `ip:port` destinations that the browser's network guard may reach even though they are private or reserved, such as a local dev server. IPv6 entries use `[addr]:port`. Hostnames, ranges, schemes and zone ids are rejected, and the port must be 1–65535. The default is empty. See [Containment](../SECURITY.md#containment).
+- `protection`: `"strict"` or `"standard"`. The default is `"strict"`, which refuses `brave_upload`, the debug tools and sensitive-field typing even with debug on, and refuses public destinations on ports other than 80 and 443. Set it with `roamr-mcp protection strict` or `roamr-mcp protection standard`. See [SECURITY.md](../SECURITY.md).
+- `audit`: `true` or `false`. The default is `false`. When on, one JSON line per tool call is appended to the audit log: origin only, never page content. Set it with `roamr-mcp audit on` or `roamr-mcp audit off`; the path is in [Commands and environment variables](#commands-and-environment-variables).
+- `datamark`: `true` or `false`. The default is `false`. When on, `brave_read` text replaces each run of spaces and tabs with `ˆ` and adds a top-level `datamark` field. Set it with `roamr-mcp datamark on` or `roamr-mcp datamark off`.
 
 Example:
 
@@ -30,7 +33,10 @@ Example:
 {
   "blocked": ["bank.de", "example.com"],
   "debug": false,
-  "allow": ["127.0.0.1:3000"]
+  "allow": ["127.0.0.1:3000"],
+  "protection": "strict",
+  "audit": false,
+  "datamark": false
 }
 ```
 
@@ -84,6 +90,10 @@ Terminal commands:
 | `roamr-mcp disallow <host:port>` | Removes that destination from the allowlist. |
 | `roamr-mcp debug` | Shows whether the debug tools are on or off. |
 | `roamr-mcp debug on` / `roamr-mcp debug off` | Switches the debug tools (`brave_console`, `brave_network`, `brave_eval`) on or off. |
+| `roamr-mcp protection` | Prints the current protection mode. |
+| `roamr-mcp protection strict` / `roamr-mcp protection standard` | Sets strict protection (the default) or standard protection. |
+| `roamr-mcp audit` / `roamr-mcp audit on` / `roamr-mcp audit off` | Prints the audit log state, or switches the audit log on or off. |
+| `roamr-mcp datamark` / `roamr-mcp datamark on` / `roamr-mcp datamark off` | Prints the datamark state, or switches datamark on or off. |
 
 Environment variables:
 
@@ -97,6 +107,7 @@ Environment variables:
 | `BRAVE_MCP_SCREENSHOT_DIRS` | unset | Colon-separated list of **absolute** folders that screenshots may be saved into. Empty and relative entries are ignored. If none remain, the default folder is used. |
 | `BRAVE_MCP_VIEW_DIRS` | unset | Colon-separated list of **absolute** folders that local `file://` pages may be served from, in addition to the system temp directory and the project folder. Empty and relative entries are ignored. See [Local web pages](#local-web-pages). |
 | `BRAVE_MCP_SCREENSHOT_LOG` | unset | Set to `1` to enable the opt-in audit trail of screenshots. |
+| `BRAVE_MCP_AUDIT` | `$XDG_STATE_HOME/roamr-mcp/audit.log` (`~/.local/state/roamr-mcp/audit.log` when `XDG_STATE_HOME` is unset) | Path to the audit log file. Overrides the path used when the `audit` setting is on. |
 
 `BRAVE_MCP_ZOOM` is **removed and ignored**. If it is set, the daemon prints `BRAVE_MCP_ZOOM is ignored (removed); the page now follows the window.` and warns once at launch, then continues normally.
 
