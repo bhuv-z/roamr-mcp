@@ -81,6 +81,7 @@ _TRUSTED: dict[str, frozenset[str]] = {
             "note",
             *_BOT,
             "hiddenTextRemoved",
+            "articleHiddenRemoved",
             "detectionCapped",
         )
     ),
@@ -99,6 +100,8 @@ _TRUSTED: dict[str, frozenset[str]] = {
     "close": frozenset(("closed",)),
     "history": _NAV,
     "trace": frozenset(("rejected",)),
+    "wait": frozenset(("met", "waitedMs")),
+    "search": frozenset(("tabId", "engine", "tried", "count", "note", "url", "hiddenResultsRemoved", *_BOT)),
     "save_screenshot": frozenset(("saved", "bytes", "width", "height")),
 }
 

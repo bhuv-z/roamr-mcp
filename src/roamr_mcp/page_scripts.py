@@ -377,3 +377,103 @@ SENSITIVE_FOCUS = r"""((locator) => {
     return ['name', 'id', 'autocomplete'].some(name => pattern.test(attr(name).replace(/[^a-z0-9]+/g, '')));
   } catch (e) { return false; }
 })(__LOCATOR__)"""
+
+# Search-result extractor (best effort, flag-only; hidden results are dropped, not a security boundary).
+# Read-only: no network, no navigation, no page mutation. Never throws; returns ``results: []`` on error.
+# Evaluated on the main frame in an isolated world. A later step intersects the strings with the visible text.
+SEARCH_RESULTS = r"""(() => {
+  const out = { href: location.href, docId: performance.timeOrigin, results: [] };
+  try {
+    const MAX_FALLBACK = 30, MAX_RESULTS = 100, MAX_TITLE = 300, MAX_SNIPPET = 500, MAX_URL = 2048;
+    const host = location.hostname.toLowerCase(), path = location.pathname.replace(/\/+$/, '') || '/';
+    const sx = window.scrollX, sy = window.scrollY;
+    const de = document.documentElement, body = document.body;
+    if (!body) return out;
+    const DW = Math.max(de.scrollWidth, body.scrollWidth), DH = Math.max(de.scrollHeight, body.scrollHeight);
+    const collapse = s => String(s || '').replace(/\s+/g, ' ').trim();
+    let engine = null;
+    if (host === 'search.brave.com' && path === '/search') engine = 'brave';
+    else if ((host === 'duckduckgo.com' && path === '/') || (host === 'html.duckduckgo.com' && path === '/html')) engine = 'ddg';
+    else if (/^(?:www\.)?google\.[a-z]+(?:\.[a-z]+)?$/.test(host) && path === '/search') engine = 'google';
+    else if (host === 'www.bing.com' && path === '/search') engine = 'bing';
+    else if (host === 'search.yahoo.com' && path === '/search') engine = 'yahoo';
+    // Per engine: result container selector and the title-link selectors tried in order inside it.
+    const SPECS = {
+      brave: [{ c: '#results .snippet[data-type="web"], #results div.snippet', l: ['a[href].heading', 'a[href]'] }],
+      ddg: [
+        { c: 'article[data-testid="result"]', l: ['a[data-testid="result-title-a"]', 'h2 a[href]'] },
+        { c: '.result, .web-result', l: ['a.result__a', 'h2 a[href]'] },
+      ],
+      google: [{ c: '#search div.g, #rso div.g, #search div[data-hveid][data-ved]', l: ['a[href]:has(h3)', 'h3 a[href]'] }],
+      bing: [{ c: '#b_results > li.b_algo', l: ['h2 a[href]'] }],
+      yahoo: [{ c: '#web li, div.algo, div.dd.algo', l: ['h3 a[href]', 'a[href]'] }],
+    };
+    const hasCV = typeof body.checkVisibility === 'function';
+    const shown = e => {
+      try {
+        if (hasCV && !e.checkVisibility({ visibilityProperty: true, checkVisibilityCSS: true, opacityProperty: true, checkOpacity: true })) return false;
+        const st = getComputedStyle(e);
+        if (st.display === 'none' || st.visibility !== 'visible' || parseFloat(st.opacity) < 0.05) return false;
+        const r = e.getBoundingClientRect();
+        if (r.width < 2 || r.height < 2) return false;
+        if (r.right + sx <= 0 || r.bottom + sy <= 0 || r.left + sx >= DW || r.top + sy >= DH) return false;
+        return true;
+      } catch (e2) { return false; }
+    };
+    const absUrl = href => {
+      try {
+        const u = new URL(href, location.href);
+        if (u.protocol !== 'http:' && u.protocol !== 'https:') return null;
+        const s = u.href;
+        return s.length <= MAX_URL ? s : null;
+      } catch (e) { return null; }
+    };
+    const titleOf = a => {
+      const h = a.matches('h1,h2,h3,h4,h5,h6') ? a : a.querySelector('h1,h2,h3,h4,h5,h6');
+      return collapse((h && h.innerText) || a.innerText || a.textContent).slice(0, MAX_TITLE);
+    };
+    const snippetOf = (container, title) => {
+      if (!container) return '';
+      let text = collapse(container.innerText || container.textContent);
+      if (title) { const i = text.indexOf(title); if (i >= 0) text = text.slice(0, i) + ' ' + text.slice(i + title.length); }
+      return collapse(text).slice(0, MAX_SNIPPET);
+    };
+    const seen = new Set();
+    const add = (a, container) => {
+      if (out.results.length >= MAX_RESULTS) return false;
+      const url = absUrl(a.getAttribute('href'));
+      if (!url || seen.has(url)) return true;
+      const title = titleOf(a);
+      if (!title) return true;
+      if (!shown(a) || (container && !shown(container))) return true;
+      seen.add(url);
+      out.results.push({ title, url, snippet: snippetOf(container, title) });
+      return true;
+    };
+    for (const spec of (engine ? SPECS[engine] : [])) {
+      let containers = [];
+      try { containers = Array.from(document.querySelectorAll(spec.c)); } catch (e) {}
+      for (const c of containers) {
+        let a = null;
+        for (const sel of spec.l) { try { a = c.querySelector(sel); } catch (e) { a = null; } if (a) break; }
+        if (a) add(a, c);
+      }
+    }
+    if (!out.results.length) {
+      let n = 0;
+      for (const a of document.querySelectorAll('a[href]')) {
+        if (n >= MAX_FALLBACK) break;
+        const label = titleOf(a);
+        if (label.replace(/[^\p{L}\p{N}]/gu, '').length < 8) continue;
+        let c = a.parentElement;
+        for (let d = 0; c && d < 4; d++, c = c.parentElement) {
+          if (collapse(c.innerText).length > label.length + 20 || c.matches('li,article,section')) break;
+        }
+        const before = out.results.length;
+        add(a, c);
+        if (out.results.length > before) n++;
+      }
+    }
+  } catch (e) { out.results = []; }
+  return out;
+})()"""

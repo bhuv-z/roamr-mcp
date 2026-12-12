@@ -19,6 +19,7 @@ from urllib.parse import quote
 
 import pytest
 from playwright.async_api import Error
+from playwright.async_api import TimeoutError as PlaywrightTimeoutError
 
 from roamr_mcp.browser import (
     _FULL_PAGE_MAX_HEIGHT,
@@ -40,7 +41,7 @@ from roamr_mcp.browser import (
 from roamr_mcp.egress import MAX_REFUSALS, EgressProxy
 from roamr_mcp.local_view import TEMP_ROOT, VIEW_DENIED, VIRTUAL_ORIGIN, file_url, virtual_url
 from roamr_mcp.page_scripts import SENSITIVE_FOCUS, SOURCE
-from roamr_mcp.search_engines import SEARCH_NOTE
+from roamr_mcp.search_engines import SEARCH_NOTE, SEARCH_TEMPLATES
 from roamr_mcp.settings import agent_visible
 
 
@@ -1929,6 +1930,67 @@ async def test_read_source_adds_note_and_flags_bot_check(monkeypatch: pytest.Mon
     assert brave._search.cooling("Brave") is True
 
 
+# --- read: article mode --------------------------------------------------------
+
+
+class _ArticleFrame:
+    async def evaluate(self, expr: str) -> dict[str, str]:
+        return {"href": "https://example.com/", "html": "<html><body><p>hi</p></body></html>"}
+
+
+class _ArticleReader:
+    async def extract(self, html: str, visible: str) -> dict[str, Any]:
+        return {"title": "T", "author": "", "date": "", "body": "Body text", "articleHiddenRemoved": 0}
+
+
+async def test_read_article_returns_article_fields_without_controls(monkeypatch: pytest.MonkeyPatch) -> None:
+    brave = Brave(headless=True)
+    fake_page = SimpleNamespace(main_frame=None, frames=[])
+
+    async def frame(sess: Any, tab_id: str, frame_id: str | None) -> tuple[Any, Any, Any]:
+        return fake_page, _ArticleFrame(), SimpleNamespace(blocked=[])
+
+    async def _read_text(page: Any, frame: Any) -> _TextRead:
+        return _text_read("https://example.com/", "visible text")
+
+    async def _article_reader() -> Any:
+        return _ArticleReader()
+
+    monkeypatch.setattr(brave, "frame", frame)
+    monkeypatch.setattr(brave, "_read_text", _read_text)
+    monkeypatch.setattr(brave, "_article_reader", _article_reader)
+    monkeypatch.setattr(brave, "_text_stable", _stable)
+    monkeypatch.setattr(brave, "_visible", lambda url, settings: True)
+    monkeypatch.setattr(brave, "unchanged", lambda page, frame, settings: True)
+    result = await brave.read(_fake_session(), {"tabId": "t", "mode": "article", "maxChars": 6000})
+    assert result["text"] == "Body text"
+    assert result["title"] == "T"
+    assert result["articleHiddenRemoved"] == 0
+    assert "controls" not in result
+    assert "controlOffset" not in result
+    assert "frames" not in result
+    with pytest.raises(BrowserError, match="incompatible"):
+        await brave.read(_fake_session(), {"tabId": "t", "mode": "article", "source": True})
+
+
+async def test_reader_started_lazily_and_closed_on_shutdown() -> None:
+    brave = Brave(headless=True)
+    assert brave._reader is None
+    r = await brave._article_reader()
+    assert brave._reader is r
+    r2 = await brave._article_reader()
+    assert r2 is r
+    await brave.close()
+    assert brave._reader is None
+
+    brave2 = Brave(headless=True)
+    rr = await brave2._article_reader()
+    proc = rr._proc
+    assert proc is not None and proc.returncode is None  # worker alive
+    await brave2.close()
+    assert proc.returncode is not None  # worker terminated
+
+
 # --- detection: isolated-world text read, stability check, coercion -----------
 
 
@@ -3378,3 +3440,317 @@ def test_sensitive_probe_plain_search_box_is_not_sensitive(tmp_path: Any) -> Non
         "getAttribute(n) { return ({type: 'text', name: 'search'})[n] || null; } }; } }"
     )
     assert _run_sensitive_focus(tmp_path, doc) is False
+
+
+# --- wait: text polling, CSS selector, network idle ----------------------------
+
+
+class _WaitHandle:
+    def __init__(self) -> None:
+        self.disposed = 0
+
+    async def dispose(self) -> None:
+        self.disposed += 1
+
+
+class _WaitFrame:
+    """Frame fake that records the wait calls and can fail them like Playwright does."""
+
+    def __init__(
+        self,
+        *,
+        selector_result: Any = None,
+        selector_error: Exception | None = None,
+        idle_error: Exception | None = None,
+    ) -> None:
+        self.selector_calls: list[tuple[str, dict[str, Any]]] = []
+        self.load_calls: list[tuple[str, Any]] = []
+        self._selector_result = selector_result
+        self._selector_error = selector_error
+        self._idle_error = idle_error
+
+    async def wait_for_selector(self, selector: str, **kwargs: Any) -> Any:
+        self.selector_calls.append((selector, kwargs))
+        if self._selector_error is not None:
+            raise self._selector_error
+        return self._selector_result
+
+    async def wait_for_load_state(self, state: str, *, timeout: Any = None) -> None:  # noqa: ASYNC109
+        self.load_calls.append((state, timeout))
+        if self._idle_error is not None:
+            raise self._idle_error
+
+
+def _wait_brave(monkeypatch: pytest.MonkeyPatch, frame: Any) -> Brave:
+    brave = Brave(headless=True)
+    page = _SourcePage()
+
+    async def frame_stub(_sess: Any, _tab_id: str, _frame_id: str | None) -> tuple[Any, Any, Any]:
+        return page, frame, SimpleNamespace(blocked=[])
+
+    monkeypatch.setattr(brave, "frame", frame_stub)
+    monkeypatch.setattr(brave, "unchanged", lambda page, frame, settings: True)
+    return brave
+
+
+# guards browser.py wait: the call branch demands exactly one of the three modes
+async def test_wait_requires_exactly_one_mode(monkeypatch: pytest.MonkeyPatch) -> None:
+    brave = Brave(headless=True)
+    monkeypatch.setattr(brave, "_session_context", _stub_session(_fake_session()))
+    cases: tuple[dict[str, Any], ...] = (
+        {"tabId": "t"},
+        {"tabId": "t", "text": "x", "selector": "#a"},
+        {"tabId": "t", "text": "x", "networkIdle": True},
+        {"tabId": "t", "networkIdle": False},
+    )
+    for args in cases:
+        with pytest.raises(BrowserError, match="exactly one"):
+            await brave.call("wait", args, session="s")
+
+
+# guards browser.py wait: network idle succeeds and reports the elapsed milliseconds
+async def test_wait_network_idle_met(monkeypatch: pytest.MonkeyPatch) -> None:
+    frame = _WaitFrame()
+    brave = _wait_brave(monkeypatch, frame)
+    result = await brave.wait(_fake_session(), {"tabId": "t", "networkIdle": True})
+    assert result["met"] is True
+    assert isinstance(result["waitedMs"], int)
+    assert frame.load_calls == [("networkidle", 10000)]
+
+
+# guards browser.py wait: a network idle timeout is met false, and the timeout is capped
+async def test_wait_network_idle_timeout_returns_not_met(monkeypatch: pytest.MonkeyPatch) -> None:
+    frame = _WaitFrame(idle_error=PlaywrightTimeoutError("Timeout 30000ms exceeded."))
+    brave = _wait_brave(monkeypatch, frame)
+    result = await brave.wait(_fake_session(), {"tabId": "t", "networkIdle": True, "timeout": 500000})
+    assert result["met"] is False
+    assert isinstance(result["waitedMs"], int)
+    assert frame.load_calls == [("networkidle", 30000)]  # clamped to the maximum
+
+
+# guards browser.py wait: the selector is forced behind css= and the handle is disposed
+async def test_wait_selector_forces_css_prefix_and_disposes_handle(monkeypatch: pytest.MonkeyPatch) -> None:
+    handle = _WaitHandle()
+    frame = _WaitFrame(selector_result=handle)
+    brave = _wait_brave(monkeypatch, frame)
+    result = await brave.wait(_fake_session(), {"tabId": "t", "selector": "#main > .go"})
+    assert result["met"] is True
+    selector, kwargs = frame.selector_calls[0]
+    assert selector == "css=#main > .go"
+    assert kwargs["state"] == "visible"
+    assert kwargs["timeout"] == 10000
+    assert handle.disposed == 1
+
+
+# guards browser.py wait: a selector timeout is met false; Playwright engines are rejected up front
+async def test_wait_selector_timeout_and_engine_rejection(monkeypatch: pytest.MonkeyPatch) -> None:
+    frame = _WaitFrame(selector_error=PlaywrightTimeoutError("Timeout 100ms exceeded."))
+    brave = _wait_brave(monkeypatch, frame)
+    result = await brave.wait(_fake_session(), {"tabId": "t", "selector": "#main", "timeout": 100})
+    assert result["met"] is False
+    assert frame.selector_calls[0][0] == "css=#main"
+    for bad in ("text=Go", "xpath=//button", "id=main", "div >> text=x", "a>>b"):
+        with pytest.raises(BrowserError, match="plain CSS"):
+            await brave.wait(_fake_session(), {"tabId": "t", "selector": bad})
+    assert len(frame.selector_calls) == 1  # the engine and chained selectors never reached the frame
+
+
+# guards browser.py wait: text mode polls the visible text until the needle appears
+async def test_wait_text_polls_until_needle_appears(monkeypatch: pytest.MonkeyPatch) -> None:
+    brave = _wait_brave(monkeypatch, object())
+    texts = iter(["loading results", "results are ready now"])
+    reads = 0
+
+    async def read_text(_page: Any, _frame: Any) -> _TextRead:
+        nonlocal reads
+        reads += 1
+        return _text_read("https://example.com/", next(texts))
+
+    async def stable(_page: Any, _frame: Any, _tread: Any) -> bool:
+        return True
+
+    monkeypatch.setattr(brave, "_read_text", read_text)
+    monkeypatch.setattr(brave, "_text_stable", stable)
+    result = await brave.wait(_fake_session(), {"tabId": "t", "text": "ready", "timeout": 5000})
+    assert result["met"] is True
+    assert reads == 2  # the first poll missed, the second matched
+    assert isinstance(result["waitedMs"], int)
+
+
+# guards browser.py wait: text that never appears is met false, not an error
+async def test_wait_text_timeout_returns_not_met(monkeypatch: pytest.MonkeyPatch) -> None:
+    brave = _wait_brave(monkeypatch, object())
+
+    async def read_text(_page: Any, _frame: Any) -> _TextRead:
+        return _text_read("https://example.com/", "nothing here")
+
+    async def stable(_page: Any, _frame: Any, _tread: Any) -> bool:
+        return True
+
+    monkeypatch.setattr(brave, "_read_text", read_text)
+    monkeypatch.setattr(brave, "_text_stable", stable)
+    result = await brave.wait(_fake_session(), {"tabId": "t", "text": "ready", "timeout": 100})
+    assert result["met"] is False
+    assert isinstance(result["waitedMs"], int)
+
+
+# guards browser.py wait: navigation during a text wait raises CHANGED
+async def test_wait_text_navigation_raises_changed(monkeypatch: pytest.MonkeyPatch) -> None:
+    brave = _wait_brave(monkeypatch, object())
+
+    async def read_text(_page: Any, _frame: Any) -> _TextRead:
+        return _text_read("https://example.com/", "nothing here")
+
+    async def unstable(_page: Any, _frame: Any, _tread: Any) -> bool:
+        return False
+
+    monkeypatch.setattr(brave, "_read_text", read_text)
+    monkeypatch.setattr(brave, "_text_stable", unstable)
+    with pytest.raises(BrowserError) as exc:
+        await brave.wait(_fake_session(), {"tabId": "t", "text": "ready", "timeout": 5000})
+    assert str(exc.value) == CHANGED
+
+
+# guards browser.py wait: a page change during any wait mode raises CHANGED
+async def test_wait_raises_changed_when_page_changed(monkeypatch: pytest.MonkeyPatch) -> None:
+    frame = _WaitFrame(selector_result=_WaitHandle())
+    brave = _wait_brave(monkeypatch, frame)
+    monkeypatch.setattr(brave, "unchanged", lambda page, frame, settings: False)
+    with pytest.raises(BrowserError) as exc:
+        await brave.wait(_fake_session(), {"tabId": "t", "selector": "#main"})
+    assert str(exc.value) == CHANGED
+
+
+# --- search: the engine fallback loop -----------------------------------------
+
+
+class _SearchPage:
+    """Fake page for brave.search: only .url is read, because the extraction is stubbed."""
+
+    def __init__(self, url: str = "https://example.com/results") -> None:
+        self.url = url
+        self.main_frame = object()
+
+
+def _search_brave(
+    monkeypatch: pytest.MonkeyPatch, navs: list[dict[str, Any]], extracted: list[dict[str, Any]]
+) -> tuple[Brave, list[dict[str, Any]]]:
+    """Brave with call/_search_extract/page stubbed: `navs` and `extracted` are consumed in order."""
+    brave = Brave(headless=True)
+    opened: list[dict[str, Any]] = []
+
+    async def call(method: str, args: dict[str, Any] | None = None, **_kwargs: Any) -> Any:
+        if method == "open":
+            opened.append(args or {})
+            return navs.pop(0)
+        return {}
+
+    async def extract(_page: Any) -> dict[str, Any]:
+        return extracted.pop(0)
+
+    async def page(_sess: Any, _tab_id: str) -> Any:
+        return _SearchPage()
+
+    monkeypatch.setattr(brave, "call", call)
+    monkeypatch.setattr(brave, "_search_extract", extract)
+    monkeypatch.setattr(brave, "page", page)
+    return brave, opened
+
+
+# guards browser.py search: results on the first engine are returned without advancing
+async def test_search_returns_results_from_first_engine(monkeypatch: pytest.MonkeyPatch) -> None:
+    first = {"title": "Alpha", "url": "https://alpha.example/", "snippet": ""}
+    brave, opened = _search_brave(
+        monkeypatch,
+        [{"tabId": "t1", "botCheck": False}],
+        [{"results": [first], "hiddenResultsRemoved": 0}],
+    )
+    result = await brave.search(
+        _fake_session(), {"query": "cats"}, session="s", screenshot_dirs=[], cwd=None, view_dirs=[]
+    )
+    assert result["engine"] == "Brave"
+    assert result["tried"] == ["Brave"]
+    assert result["count"] == 1
+    assert result["results"] == [first]
+    assert result["tabId"] == "t1"
+    assert result["note"] == SEARCH_NOTE
+    assert len(opened) == 1  # the second engine was never opened
+    assert opened[0]["url"] == SEARCH_TEMPLATES["Brave"].replace("<query>", quote("cats"))
+
+
+# guards browser.py search: empty results with a bot check advance to the next engine and cool it down
+async def test_search_falls_back_after_bot_check(monkeypatch: pytest.MonkeyPatch) -> None:
+    second = {"title": "Beta", "url": "https://beta.example/", "snippet": ""}
+    brave, opened = _search_brave(
+        monkeypatch,
+        [{"tabId": "t1", "botCheck": True}, {"tabId": "t2", "botCheck": False}],
+        [{"results": [], "hiddenResultsRemoved": 0}, {"results": [second], "hiddenResultsRemoved": 0}],
+    )
+    result = await brave.search(
+        _fake_session(), {"query": "cats"}, session="s", screenshot_dirs=[], cwd=None, view_dirs=[]
+    )
+    assert result["engine"] == "DuckDuckGo"
+    assert result["tried"] == ["Brave", "DuckDuckGo"]
+    assert len(result["tried"]) == 2
+    assert result["results"] == [second]
+    assert len(opened) == 2
+    assert brave._search.cooling("Brave") is True  # the bot check started a cool-down
+
+
+# guards browser.py search: maxResults truncates the returned results
+async def test_search_truncates_to_max_results(monkeypatch: pytest.MonkeyPatch) -> None:
+    results = [{"title": f"R{i}", "url": f"https://r{i}.example/", "snippet": ""} for i in range(3)]
+    brave, _opened = _search_brave(
+        monkeypatch,
+        [{"tabId": "t1", "botCheck": False}],
+        [{"results": results, "hiddenResultsRemoved": 2}],
+    )
+    result = await brave.search(
+        _fake_session(), {"query": "cats", "maxResults": 2}, session="s", screenshot_dirs=[], cwd=None, view_dirs=[]
+    )
+    assert result["count"] == 2
+    assert result["results"] == results[:2]
+    assert result["hiddenResultsRemoved"] == 2
+
+
+# guards browser.py search: all engines empty returns count 0 and at most 3 tried engines
+async def test_search_all_engines_empty(monkeypatch: pytest.MonkeyPatch) -> None:
+    empty = {"results": [], "hiddenResultsRemoved": 0}
+    brave, opened = _search_brave(
+        monkeypatch,
+        [
+            {"tabId": "t1", "botCheck": False},
+            {"tabId": "t2", "botCheck": False},
+            {"tabId": "t3", "botCheck": False},
+        ],
+        [empty, empty, empty],
+    )
+    result = await brave.search(
+        _fake_session(), {"query": "cats"}, session="s", screenshot_dirs=[], cwd=None, view_dirs=[]
+    )
+    assert result["count"] == 0
+    assert result["results"] == []
+    assert result["tried"] == ["Brave", "DuckDuckGo", "Google"]
+    assert len(result["tried"]) <= 3
+    assert result["tabId"] == ""
+    assert result["engine"] == ""
+    assert result["url"] == SEARCH_TEMPLATES["Google"].replace("<query>", quote("cats"))
+    assert len(opened) == 3
+
+
+# guards browser.py call: the search method dispatches to the search() method
+async def test_call_dispatches_search(monkeypatch: pytest.MonkeyPatch) -> None:
+    brave = Brave(headless=True)
+    monkeypatch.setattr(brave, "_session_context", _stub_session(_fake_session()))
+    seen: dict[str, Any] = {}
+
+    async def search(sess: Any, args: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
+        seen["args"] = args
+        seen["kwargs"] = kwargs
+        return {"results": []}
+
+    monkeypatch.setattr(brave, "search", search)
+    result = await brave.call("search", {"query": "cats"})
+    assert result == {"results": []}
+    assert seen["args"] == {"query": "cats"}
+    assert seen["kwargs"] == {"session": "default", "screenshot_dirs": [], "cwd": None, "view_dirs": []}
