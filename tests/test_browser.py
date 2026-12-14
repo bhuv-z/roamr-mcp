@@ -8,6 +8,8 @@ browser is used; the Playwright layer is replaced with small fakes.
 """
 
 import asyncio
+import base64
+import io
 import logging
 import shutil
 import subprocess
@@ -17,6 +19,7 @@ from types import SimpleNamespace
 from typing import Any, cast
 from urllib.parse import quote
 
+import pypdf
 import pytest
 from playwright.async_api import Error
 from playwright.async_api import TimeoutError as PlaywrightTimeoutError
@@ -42,6 +45,7 @@ from roamr_mcp.browser import (
 from roamr_mcp.egress import MAX_REFUSALS, EgressProxy
 from roamr_mcp.local_view import TEMP_ROOT, VIEW_DENIED, VIRTUAL_ORIGIN, file_url, virtual_url
 from roamr_mcp.page_scripts import SENSITIVE_FOCUS, SOURCE
+from roamr_mcp.pdf import PdfError
 from roamr_mcp.search_engines import SEARCH_NOTE, SEARCH_TEMPLATES
 from roamr_mcp.settings import agent_visible
 
@@ -806,6 +810,7 @@ _SOURCE_HTML = '<html><body><script id="embedded">{"marker":"SOURCE_OK"}</script
 class _SourcePage:
     def __init__(self) -> None:
         self.frames: list[Any] = []
+        self.main_frame: Any = None  # read() checks `frame is page.main_frame` for the PDF branch
         self.url = "https://example.com"
 
     async def title(self) -> str:
@@ -1514,6 +1519,107 @@ async def test_watch_records_redacted_network_and_caps_ring(monkeypatch: pytest.
     assert log["network"][-1]["url"] == "https://x.example/6"
 
 
+async def test_watch_sets_pdf_doc_from_normalised_content_type() -> None:
+    brave = Brave(headless=True)
+    sess = _fake_session()
+    handlers: dict[str, Any] = {}
+
+    class WatchedPage:
+        main_frame = FakeFrame("https://x.example/doc.pdf")
+
+        def on(self, event: str, handler: Any) -> None:
+            handlers[event] = handler
+
+    page: Any = WatchedPage()
+    brave._watch(sess, page)
+
+    def response(content_type: str) -> Any:
+        request = SimpleNamespace(
+            url="https://x.example/doc.pdf",
+            method="GET",
+            resource_type="document",
+            frame=page.main_frame,
+            is_navigation_request=lambda: True,
+        )
+        return SimpleNamespace(request=request, status=200, headers={"content-type": content_type})
+
+    # guards browser.py on_response content-type normalisation: media type only
+    # (parameters and case ignored), no false positive from prefix match
+    for content_type in ("application/pdf; charset=binary", "Application/PDF", "application/pdf"):
+        handlers["response"](response(content_type))
+        assert brave._pdf_doc[page]
+    for content_type in ("text/html", "application/pdfx"):
+        handlers["response"](response(content_type))
+        assert not brave._pdf_doc[page]
+
+
+class _FakeDialog:
+    """A dialog-like object recording whether it was accepted or dismissed."""
+
+    def __init__(self, type_: str, message: str) -> None:
+        self.type = type_
+        self.message = message
+        self.accepted = 0
+        self.dismissed = 0
+
+    async def accept(self) -> None:
+        self.accepted += 1
+
+    async def dismiss(self) -> None:
+        self.dismissed += 1
+
+
+def _dialog_watch_page(handlers: dict[str, Any]) -> Any:
+    class WatchedPage:
+        main_frame = FakeFrame("https://x.example/")
+
+        def on(self, event: str, handler: Any) -> None:
+            handlers[event] = handler
+
+    return WatchedPage()
+
+
+async def test_watch_dialog_records_caps_message_and_resolves() -> None:
+    brave = Brave(headless=True)
+    sess = _fake_session()
+    handlers: dict[str, Any] = {}
+    page = _dialog_watch_page(handlers)
+    brave._watch(sess, page)
+    assert sess.dialogs[page] == []
+
+    # guards browser.py on_dialog: record entry, 500-char message cap,
+    # accept only alert/beforeunload, dismiss everything else
+    alert = _FakeDialog("alert", "hello")
+    beforeunload = _FakeDialog("beforeunload", "leave?")
+    confirm = _FakeDialog("confirm", "sure?")
+    prompt = _FakeDialog("prompt", "name?")
+    other = _FakeDialog("anything-else", "x")
+    for dialog in (alert, beforeunload, confirm, prompt, other):
+        handlers["dialog"](dialog)
+    await asyncio.sleep(0)
+    await asyncio.sleep(0)
+    entries = sess.dialogs[page]
+    assert [e["type"] for e in entries] == ["alert", "beforeunload", "confirm", "prompt", "anything-else"]
+    assert all(e["at"] for e in entries)
+    long_dialog = _FakeDialog("alert", "y" * 600)
+    handlers["dialog"](long_dialog)
+    assert entries[-1]["message"] == "y" * 500
+    assert [d.accepted for d in (alert, beforeunload, confirm, prompt, other)] == [1, 1, 0, 0, 0]
+    assert [d.dismissed for d in (alert, beforeunload, confirm, prompt, other)] == [0, 0, 1, 1, 1]
+
+
+async def test_watch_dialog_cap_drops_oldest(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("roamr_mcp.browser._DIALOG_CAP", 3)
+    brave = Brave(headless=True)
+    sess = _fake_session()
+    handlers: dict[str, Any] = {}
+    page = _dialog_watch_page(handlers)
+    brave._watch(sess, page)
+    for i in range(5):
+        handlers["dialog"](_FakeDialog("alert", f"m{i}"))
+    assert [e["message"] for e in sess.dialogs[page]] == ["m2", "m3", "m4"]
+
+
 async def test_console_network_filters_only_errors_filter_limit(monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> None:
     _settings(monkeypatch, tmp_path, '{"debug": true, "protection": "standard"}')
     brave = Brave(headless=True)
@@ -1911,6 +2017,57 @@ async def test_read_probable_logs_once_with_redacted_url_and_no_body(
     assert "sparse body text" not in message
 
 
+def test_drain_dialogs_moves_pending_and_clears() -> None:
+    brave = Brave(headless=True)
+    sess = _fake_session()
+    page: Any = FakePage()
+    pending: list[dict[str, Any]] = [{"type": "alert", "message": "hi", "at": "now"}]
+    sess.dialogs[page] = pending
+    result = brave._drain_dialogs(sess, page, {"clicked": True})
+    # guards browser.py _drain_dialogs: copy into result, clear the pending list
+    assert result == {"clicked": True, "dialogs": [{"type": "alert", "message": "hi", "at": "now"}]}
+    assert pending == []
+    empty = brave._drain_dialogs(sess, page, {"clicked": True})
+    assert empty == {"clicked": True}  # nothing pending: no dialogs key, result unchanged
+
+
+async def test_read_delivers_pending_dialogs_and_keeps_them_on_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    brave = Brave(headless=True)
+    href = "https://example.com/"
+    text = "hello"
+    fake_page: Any = _SourcePage()
+    fake_page.url = href
+    fake_frame = _ReadFrame(href, text)
+    sess = _fake_session()
+
+    async def frame(_sess: Any, _tab_id: str, _frame_id: str | None) -> tuple[Any, Any, Any]:
+        return fake_page, fake_frame, SimpleNamespace(blocked=[])
+
+    monkeypatch.setattr(brave, "frame", frame)
+    monkeypatch.setattr(brave, "_visible", lambda url, settings: True)
+    monkeypatch.setattr(brave, "unchanged", lambda page, frame, settings: True)
+
+    async def _read_text(_page: Any, _frame: Any) -> _TextRead:
+        return _text_read(href, text)
+
+    monkeypatch.setattr(brave, "_read_text", _read_text)
+    monkeypatch.setattr(brave, "_text_stable", _stable)
+
+    sess.dialogs[fake_page] = [{"type": "alert", "message": "hi", "at": "now"}]
+    result = await brave.read(sess, {"tabId": "t"})
+    # guards browser.py read: the drain on the successful text-mode return
+    assert result["dialogs"] == [{"type": "alert", "message": "hi", "at": "now"}]
+    assert sess.dialogs[fake_page] == []
+
+    # error path (CHANGED): dialogs stay pending and are delivered by the next call
+    again = [{"type": "confirm", "message": "sure?", "at": "later"}]
+    sess.dialogs[fake_page] = again
+    monkeypatch.setattr(brave, "unchanged", lambda page, frame, settings: False)
+    with pytest.raises(BrowserError):
+        await brave.read(sess, {"tabId": "t"})
+    assert sess.dialogs[fake_page] == again
+
+
 async def test_read_source_adds_note_and_flags_bot_check(monkeypatch: pytest.MonkeyPatch) -> None:
     brave = Brave(headless=True)
     html = "<p>Verifying you're not a bot</p>"
@@ -1946,7 +2103,7 @@ class _ArticleReader:
 
 async def test_read_article_returns_article_fields_without_controls(monkeypatch: pytest.MonkeyPatch) -> None:
     brave = Brave(headless=True)
-    fake_page = SimpleNamespace(main_frame=None, frames=[])
+    fake_page = _SourcePage()  # weak-referenceable: read() now looks the page up in sess.dialogs
 
     async def frame(sess: Any, tab_id: str, frame_id: str | None) -> tuple[Any, Any, Any]:
         return fake_page, _ArticleFrame(), SimpleNamespace(blocked=[])
@@ -4160,3 +4317,224 @@ async def test_forget_page_drops_device_state(monkeypatch: pytest.MonkeyPatch) -
     assert page.context.sessions[0].detached is True
     assert page.framenavigated == []
     assert page.loads == []
+
+
+# --- read: PDF mode -------------------------------------------------------------
+
+_PDF_URL = "https://example.com/doc.pdf"
+_PDF_ARTICLE: dict[str, Any] = {
+    "text": "PDF body text",
+    "title": "Doc title",
+    "pdfPages": 3,
+    "pdfPagesTruncated": False,
+}
+
+
+def _tiny_pdf() -> bytes:
+    """A one-page PDF with known text ("Hello PDF"), built with pypdf for the fetch fake."""
+    writer = pypdf.PdfWriter()
+    page = writer.add_blank_page(width=200, height=200)
+    content = pypdf.generic.DecodedStreamObject()
+    content.set_data(b"BT /F1 12 Tf 20 100 Td (Hello PDF) Tj ET")
+    font = pypdf.generic.DictionaryObject()
+    font[pypdf.generic.NameObject("/Type")] = pypdf.generic.NameObject("/Font")
+    font[pypdf.generic.NameObject("/Subtype")] = pypdf.generic.NameObject("/Type1")
+    font[pypdf.generic.NameObject("/BaseFont")] = pypdf.generic.NameObject("/Helvetica")
+    content_ref = writer._add_object(content)  # pinned pypdf has no public object-registration hook
+    font_ref = writer._add_object(font)
+    resources = pypdf.generic.DictionaryObject()
+    resources[pypdf.generic.NameObject("/Font")] = pypdf.generic.DictionaryObject(
+        {pypdf.generic.NameObject("/F1"): font_ref}
+    )
+    page[pypdf.generic.NameObject("/Contents")] = content_ref
+    page[pypdf.generic.NameObject("/Resources")] = resources
+    buffer = io.BytesIO()
+    writer.write(buffer)
+    return buffer.getvalue()
+
+
+def _pdf_fetch_value() -> dict[str, Any]:
+    return {"base64": base64.b64encode(_tiny_pdf()).decode("ascii")}
+
+
+class _PdfCDPSession(_ReadCDPSession):
+    """Fake CDP session for the PDF read: identity probe plus the in-page fetch expression."""
+
+    def __init__(
+        self,
+        fetch_value: Any,
+        *,
+        after_href: str | None = None,
+        final_href: str | None = None,
+        final_probe_raises: bool = False,
+    ) -> None:
+        super().__init__()
+        self.fetch_value = fetch_value
+        self.after_href = after_href
+        self.final_href = final_href
+        self.final_probe_raises = final_probe_raises
+        self.probes = 0
+
+    async def send(self, method: str, params: dict[str, Any] | None = None) -> Any:
+        if method == "Runtime.evaluate":
+            expr = (params or {}).get("expression", "")
+            if expr.startswith("({href:"):
+                self.probes += 1
+                if self.probes == 3 and self.final_probe_raises:
+                    raise Exception("execution context destroyed")
+                href = _PDF_URL if self.probes == 1 or self.after_href is None else self.after_href
+                if self.probes == 3 and self.final_href is not None:
+                    href = self.final_href
+                return {"result": {"value": {"href": href, "docId": 0.0}}}
+            if "fetch(location.href" in expr:
+                return {"result": {"value": self.fetch_value}}
+        return await super().send(method, params)
+
+
+class _HangingPdfCDP(_PdfCDPSession):
+    """The in-page fetch never resolves: the read must time out, not hang."""
+
+    async def send(self, method: str, params: dict[str, Any] | None = None) -> Any:
+        if method == "Runtime.evaluate":
+            expr = (params or {}).get("expression", "")
+            if "fetch(location.href" in expr:
+                await asyncio.sleep(30)  # never completes within the patched timeout
+        return await super().send(method, params)
+
+
+class _PdfPage(_ReadPage):
+    """Read-page fake that also carries the tab URL the PDF read reports."""
+
+    def __init__(self, cdp: _ReadCDPSession) -> None:
+        super().__init__(cdp)
+        self.url = _PDF_URL
+
+
+class _FakePdf:
+    """Stand-in for the shared Pdf client: returns a canned extraction or raises."""
+
+    def __init__(self, article: dict[str, Any], error: Exception | None = None) -> None:
+        self.article = article
+        self.error = error
+
+    async def extract(self, data: bytes) -> dict[str, Any]:
+        if self.error is not None:
+            raise self.error
+        return self.article
+
+
+def _pdf_brave(monkeypatch: pytest.MonkeyPatch, cdp: _ReadCDPSession, pdf: _FakePdf | None = None) -> Brave:
+    """Brave whose frame/pdf-client stubs serve a fake tab marked as a PDF document."""
+    brave = Brave(headless=True)
+    page = _PdfPage(cdp)
+
+    async def stub_frame(sess: Any, tab_id: str, frame_id: str | None) -> tuple[Any, Any, Any]:
+        return page, page.main_frame, SimpleNamespace(blocked=[])
+
+    async def stub_pdf_client() -> _FakePdf:
+        return pdf if pdf is not None else _FakePdf(_PDF_ARTICLE)
+
+    brave._pdf_doc[page] = True  # type: ignore[index]
+    monkeypatch.setattr(brave, "frame", stub_frame)
+    monkeypatch.setattr(brave, "_pdf_client", stub_pdf_client)
+    monkeypatch.setattr(brave, "_visible", lambda url, settings: True)
+    monkeypatch.setattr(brave, "unchanged", lambda page, frame, settings: True)
+    return brave
+
+
+async def test_read_pdf_returns_pdf_fields_without_controls(monkeypatch: pytest.MonkeyPatch) -> None:
+    brave = _pdf_brave(monkeypatch, _PdfCDPSession(_pdf_fetch_value()))
+    result = await brave.read(_fake_session(), {"tabId": "t"})
+    assert result["pdfPages"] == 3
+    assert result["pdfPagesTruncated"] is False
+    assert result["text"] == "PDF body text"
+    assert result["title"] == "Doc title"
+    assert result["url"] == _PDF_URL
+    assert result["charOffset"] == 0
+    assert result["charsTotal"] == len("PDF body text")
+    assert result["nextCharOffset"] is None
+    assert "controls" not in result
+    assert "frames" not in result
+    assert "hiddenTextRemoved" not in result
+    assert "botCheck" not in result
+
+
+async def test_read_pdf_pages_with_char_offset_and_max_chars(monkeypatch: pytest.MonkeyPatch) -> None:
+    brave = _pdf_brave(monkeypatch, _PdfCDPSession(_pdf_fetch_value()))
+    result = await brave.read(_fake_session(), {"tabId": "t", "charOffset": 4, "maxChars": 4})
+    assert result["text"] == "body"
+    assert result["charOffset"] == 4
+    assert result["charsTotal"] == len("PDF body text")
+    assert result["nextCharOffset"] == 8
+
+
+async def test_read_pdf_rejects_article_mode_on_pdf(monkeypatch: pytest.MonkeyPatch) -> None:
+    brave = _pdf_brave(monkeypatch, _PdfCDPSession(_pdf_fetch_value()))
+    with pytest.raises(BrowserError, match="use mode text"):
+        await brave.read(_fake_session(), {"tabId": "t", "mode": "article"})
+
+
+async def test_read_pdf_rejects_source_on_pdf(monkeypatch: pytest.MonkeyPatch) -> None:
+    brave = _pdf_brave(monkeypatch, _PdfCDPSession(_pdf_fetch_value()))
+    with pytest.raises(BrowserError, match="use mode text"):
+        await brave.read(_fake_session(), {"tabId": "t", "source": True})
+
+
+async def test_read_pdf_too_large(monkeypatch: pytest.MonkeyPatch) -> None:
+    cdp = _PdfCDPSession({"error": "too-large"})
+    brave = _pdf_brave(monkeypatch, cdp)
+    with pytest.raises(BrowserError) as exc:
+        await brave.read(_fake_session(), {"tabId": "t"})
+    assert str(exc.value) == "PDF too large to read (over 20 MB)."
+    assert cdp.detached is True
+
+
+async def test_read_pdf_changed_on_junk_fetch_result(monkeypatch: pytest.MonkeyPatch) -> None:
+    cdp = _PdfCDPSession({"error": "fetch-failed"})
+    brave = _pdf_brave(monkeypatch, cdp)
+    with pytest.raises(BrowserError) as exc:
+        await brave.read(_fake_session(), {"tabId": "t"})
+    assert str(exc.value) == CHANGED
+
+
+async def test_read_pdf_maps_pdf_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    cdp = _PdfCDPSession(_pdf_fetch_value())
+    brave = _pdf_brave(monkeypatch, cdp, pdf=_FakePdf(_PDF_ARTICLE, error=PdfError("PDF is encrypted")))
+    with pytest.raises(BrowserError) as exc:
+        await brave.read(_fake_session(), {"tabId": "t"})
+    assert str(exc.value) == "PDF is encrypted"
+
+
+async def test_read_pdf_changed_when_identity_changes(monkeypatch: pytest.MonkeyPatch) -> None:
+    cdp = _PdfCDPSession(_pdf_fetch_value(), after_href="https://example.com/other.pdf")
+    brave = _pdf_brave(monkeypatch, cdp)
+    with pytest.raises(BrowserError) as exc:
+        await brave.read(_fake_session(), {"tabId": "t"})
+    assert str(exc.value) == CHANGED
+    assert cdp.detached is True
+
+
+async def test_read_pdf_changed_when_identity_changes_after_extraction(monkeypatch: pytest.MonkeyPatch) -> None:
+    cdp = _PdfCDPSession(_pdf_fetch_value(), final_href="https://example.com/other.pdf")
+    brave = _pdf_brave(monkeypatch, cdp)
+    with pytest.raises(BrowserError) as exc:
+        await brave.read(_fake_session(), {"tabId": "t"})
+    assert str(exc.value) == CHANGED
+    assert cdp.detached is True
+
+
+async def test_read_pdf_changed_when_final_probe_raises(monkeypatch: pytest.MonkeyPatch) -> None:
+    cdp = _PdfCDPSession(_pdf_fetch_value(), final_probe_raises=True)
+    brave = _pdf_brave(monkeypatch, cdp)
+    with pytest.raises(BrowserError) as exc:
+        await brave.read(_fake_session(), {"tabId": "t"})
+    assert str(exc.value) == CHANGED
+    assert cdp.detached is True
+
+
+async def test_read_pdf_times_out_on_hanging_fetch(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("roamr_mcp.browser._PDF_FETCH_TIMEOUT", 0.05)
+    brave = _pdf_brave(monkeypatch, _HangingPdfCDP(_pdf_fetch_value()))
+    with pytest.raises(BrowserError) as exc:
+        await brave.read(_fake_session(), {"tabId": "t"})
+    assert str(exc.value) == "Reading the PDF timed out."

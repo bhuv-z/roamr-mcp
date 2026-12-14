@@ -83,6 +83,8 @@ _TRUSTED: dict[str, frozenset[str]] = {
             "hiddenTextRemoved",
             "articleHiddenRemoved",
             "detectionCapped",
+            "pdfPages",
+            "pdfPagesTruncated",
         )
     ),
     "click": frozenset(("clicked", "x", "y", "checked", *_BOT, *_SHOT)),

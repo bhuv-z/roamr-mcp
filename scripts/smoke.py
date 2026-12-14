@@ -10,7 +10,7 @@ Requires ``uv`` and ``brave-browser`` on PATH and network access to
 ``search.brave.com``. Pass ``--offline`` to skip the internet checks (the Brave
 Search open/read, the throttle check, controlFilter and brave_search) and use a
 locally served page instead, so no network access is needed in offline mode.
-Standalone: imports only the standard library and ``mcp``.
+Standalone: imports only the standard library, ``mcp`` and ``pypdf``.
 """
 
 from __future__ import annotations
@@ -21,6 +21,7 @@ import base64
 import contextlib
 import ctypes
 import ctypes.util
+import io
 import json
 import os
 import shutil
@@ -35,6 +36,7 @@ from pathlib import Path
 from typing import Any, cast
 from urllib.parse import quote
 
+import pypdf
 from mcp import ClientSession, StdioServerParameters, types
 from mcp.client.stdio import stdio_client
 from mcp.types import RequestParamsMeta
@@ -131,11 +133,50 @@ _ROUTES = {
         b'<html><head><meta name="viewport" content="width=device-width"></head>'
         b'<body><div style="height:6000px"></div></body></html>'
     ),
+    # Dialog fixtures: each page raises its dialog on load (auto-answered, reported under ``dialogs``).
+    "/alert": b'<html><body><script>alert("SMOKE_ALERT")</script></body></html>',
+    "/confirm": b'<html><body><script>window.__confirm = confirm("SMOKE_CONFIRM")</script></body></html>',
+    "/before": b"<html><body onbeforeunload=\"return 'SMOKE_BEFOREUNLOAD'\">BEFORE</body></html>",
+    "/after": b"<html><body>AFTER</body></html>",
 }
+
+
+def _build_pdf(text: str) -> bytes:
+    """One-page PDF whose visible text contains ``text``; built with pypdf (a runtime dep)."""
+    writer = pypdf.PdfWriter()
+    page = writer.add_blank_page(width=612, height=792)
+    content = pypdf.generic.DecodedStreamObject()
+    content.set_data(f"BT /F1 12 Tf 72 720 Td ({text}) Tj ET".encode())
+    font = pypdf.generic.DictionaryObject()
+    font[pypdf.generic.NameObject("/Type")] = pypdf.generic.NameObject("/Font")
+    font[pypdf.generic.NameObject("/Subtype")] = pypdf.generic.NameObject("/Type1")
+    font[pypdf.generic.NameObject("/BaseFont")] = pypdf.generic.NameObject("/Helvetica")
+    resources = pypdf.generic.DictionaryObject()
+    resources[pypdf.generic.NameObject("/Font")] = pypdf.generic.DictionaryObject(
+        {pypdf.generic.NameObject("/F1"): writer._add_object(font)}
+    )
+    page[pypdf.generic.NameObject("/Contents")] = writer._add_object(content)
+    page[pypdf.generic.NameObject("/Resources")] = resources
+    buf = io.BytesIO()
+    writer.write(buf)
+    return buf.getvalue()
+
+
+def _build_encrypted_pdf() -> bytes:
+    """A one-page PDF encrypted with an empty user password (RC4, no crypto backend needed)."""
+    writer = pypdf.PdfWriter()
+    writer.add_blank_page(width=200, height=200)
+    writer.encrypt("secret")
+    buf = io.BytesIO()
+    writer.write(buf)
+    return buf.getvalue()
 
 
 class _UploadPage(BaseHTTPRequestHandler):
     """Serves the upload-form page plus small fixtures for the smoke checks."""
+
+    pdf_bytes: bytes = b""
+    encrypted_pdf_bytes: bytes = b""
 
     def do_GET(self) -> None:
         if self.path == "/set-cookie":
@@ -151,6 +192,14 @@ class _UploadPage(BaseHTTPRequestHandler):
             self.send_response(200)
             self.send_header("Content-Type", "image/gif")
             body = _GIF
+        elif self.path == "/pdf":
+            self.send_response(200)
+            self.send_header("Content-Type", "application/pdf")
+            body = self.pdf_bytes
+        elif self.path == "/encrypted.pdf":
+            self.send_response(200)
+            self.send_header("Content-Type", "application/pdf")
+            body = self.encrypted_pdf_bytes
         else:
             self.send_response(200)
             self.send_header("Content-Type", "text/html")
@@ -542,6 +591,8 @@ def _write_view_fixtures(view: Path) -> None:
         encoding="utf-8",
     )
     (view / "err_clean.html").write_text("<html><body>CLEAN</body></html>", encoding="utf-8")
+    # PDF read fixture: one page whose extracted text contains SMOKE_PDF_CONTENT.
+    (view / "doc.pdf").write_bytes(_build_pdf("SMOKE_PDF_CONTENT"))
 
 
 def _start_http_server() -> tuple[HTTPServer, str]:
@@ -1111,6 +1162,121 @@ async def _run_checks(
         checker.check("brave_read article mode", art_ok, art_detail)
         if art_tab:
             await session.call_tool("brave_close", {"tabId": art_tab})
+
+        # (k2d2) PDF reads and page dialogs. These use only local file/http fixtures, so they
+        # run in both online and offline mode.
+
+        # PDF from the local file view: read until the text appears, then check the page fields.
+        pdf_url = "file://" + quote(str(tmp / "view" / "doc.pdf"), safe="/")
+        pdf_open = await session.call_tool("brave_open", {"url": pdf_url})
+        pdf_tab = _tab_id(pdf_open)
+        pdf_ok = False
+        pdf_detail = "no tab"
+        if pdf_tab:
+            pdf_data: dict[str, Any] = {}
+            for _ in range(READ_ATTEMPTS):
+                pdf_res = await session.call_tool("brave_read", {"tabId": pdf_tab})
+                if not pdf_res.is_error:
+                    pdf_data = _json(pdf_res)
+                    if "SMOKE_PDF_CONTENT" in str(pdf_data.get("text", "")):
+                        break
+                await asyncio.sleep(READ_RETRY_SECONDS)
+            pdf_ok = (
+                "SMOKE_PDF_CONTENT" in str(pdf_data.get("text", ""))
+                and pdf_data.get("pdfPages") == 1
+                and pdf_data.get("pdfPagesTruncated") is False
+            )
+            pdf_detail = f"pdfPages={pdf_data.get('pdfPages')} truncated={pdf_data.get('pdfPagesTruncated')}"
+            await session.call_tool("brave_close", {"tabId": pdf_tab})
+        checker.check("brave_read PDF from file view", pdf_ok, pdf_detail)
+
+        # The same PDF from the allowlisted http origin.
+        pdf_http_open = await session.call_tool("brave_open", {"url": http_url + "pdf"})
+        pdf_http_tab = _tab_id(pdf_http_open)
+        pdf_http_ok = False
+        pdf_http_detail = "no tab"
+        if pdf_http_tab:
+            pdf_http_data: dict[str, Any] = {}
+            for _ in range(READ_ATTEMPTS):
+                pdf_http_res = await session.call_tool("brave_read", {"tabId": pdf_http_tab})
+                if not pdf_http_res.is_error:
+                    pdf_http_data = _json(pdf_http_res)
+                    if "SMOKE_PDF_CONTENT" in str(pdf_http_data.get("text", "")):
+                        break
+                await asyncio.sleep(READ_RETRY_SECONDS)
+            pdf_http_ok = (
+                "SMOKE_PDF_CONTENT" in str(pdf_http_data.get("text", "")) and pdf_http_data.get("pdfPages") == 1
+            )
+            pdf_http_detail = f"pdfPages={pdf_http_data.get('pdfPages')}"
+            await session.call_tool("brave_close", {"tabId": pdf_http_tab})
+        checker.check("brave_read PDF from allowlisted http", pdf_http_ok, pdf_http_detail)
+
+        # An encrypted PDF read fails with a clear error instead of extracting text.
+        enc_open = await session.call_tool("brave_open", {"url": http_url + "encrypted.pdf"})
+        enc_tab = _tab_id(enc_open)
+        enc_ok = False
+        enc_detail = "no tab"
+        if enc_tab:
+            enc_res = await session.call_tool("brave_read", {"tabId": enc_tab})
+            for _ in range(READ_ATTEMPTS - 1):
+                if enc_res.is_error:
+                    break
+                await asyncio.sleep(READ_RETRY_SECONDS)
+                enc_res = await session.call_tool("brave_read", {"tabId": enc_tab})
+            enc_ok = enc_res.is_error and "PDF is encrypted" in _text(enc_res)
+            enc_detail = _text(enc_res)[:200]
+            await session.call_tool("brave_close", {"tabId": enc_tab})
+        checker.check("encrypted PDF read -> error", enc_ok, enc_detail)
+
+        # Page dialogs fire on load and are drained into the open/navigate result under ``dialogs``.
+        alert_open = await session.call_tool("brave_open", {"url": http_url + "alert"})
+        alert_tab = _tab_id(alert_open)
+        alert_ok = False
+        alert_detail = "no tab"
+        if alert_tab:
+            dialogs = _json(alert_open).get("dialogs")
+            alert_ok = (
+                isinstance(dialogs, list)
+                and len(dialogs) > 0
+                and any(
+                    isinstance(d, dict) and d.get("type") == "alert" and "SMOKE_ALERT" in str(d.get("message"))
+                    for d in dialogs
+                )
+            )
+            alert_detail = f"dialogs={dialogs!r}"[:200]
+            await session.call_tool("brave_close", {"tabId": alert_tab})
+        checker.check("alert dialog reported on open", alert_ok, alert_detail)
+
+        confirm_open = await session.call_tool("brave_open", {"url": http_url + "confirm"})
+        confirm_tab = _tab_id(confirm_open)
+        confirm_ok = False
+        confirm_detail = "no tab"
+        if confirm_tab:
+            dialogs = _json(confirm_open).get("dialogs")
+            confirm_ok = isinstance(dialogs, list) and any(
+                isinstance(d, dict) and d.get("type") == "confirm" for d in dialogs
+            )
+            confirm_detail = f"dialogs={dialogs!r}"[:200]
+            await session.call_tool("brave_close", {"tabId": confirm_tab})
+        checker.check("confirm dialog reported on open", confirm_ok, confirm_detail)
+
+        # beforeunload fires when navigating away from the /before fixture.
+        before_open = await session.call_tool("brave_open", {"url": http_url + "before"})
+        before_tab = _tab_id(before_open)
+        unload_ok = False
+        unload_detail = "no tab"
+        if before_tab:
+            nav_res = await session.call_tool("brave_navigate", {"tabId": before_tab, "url": http_url + "after"})
+            if not nav_res.is_error:
+                dialogs = _json(nav_res).get("dialogs")
+                unload_ok = isinstance(dialogs, list) and any(
+                    isinstance(d, dict) and d.get("type") == "beforeunload" for d in dialogs
+                )
+                unload_detail = f"dialogs={dialogs!r}"[:200]
+            else:
+                unload_detail = _text(nav_res)[:200]
+            await session.call_tool("brave_close", {"tabId": before_tab})
+        checker.check("beforeunload dialog reported on navigate", unload_ok, unload_detail)
 
         # (k2e) brave_search returns the result shape (online only; the result count is not
         # asserted because engines may bot-check and return empty results)
@@ -1773,6 +1939,8 @@ async def main() -> None:
             + virtual_url(str(tmp / "view" / "probe.js"))
             + '" onload="window.__done=\'loaded\'" onerror="window.__done=\'error\'"></script></body></html>'
         ).encode()
+        _UploadPage.pdf_bytes = _build_pdf("SMOKE_PDF_CONTENT")
+        _UploadPage.encrypted_pdf_bytes = _build_encrypted_pdf()
         server, http_url = _start_http_server()
         rc, _ = await _run_cli(env, "allow", f"127.0.0.1:{server.server_port}")
         checker.check("allow local server port", rc == 0, f"rc={rc}")

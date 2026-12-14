@@ -25,7 +25,7 @@ from pydantic import BaseModel, Field
 
 from roamr_mcp import __version__, admin, audit_log, bridge
 from roamr_mcp.browser import API_VERSION, Brave
-from roamr_mcp.detect import WARNING, detect
+from roamr_mcp.detect import CATEGORIES, WARNING, detect
 from roamr_mcp.helpers import migrate_legacy_data, validate_url
 from roamr_mcp.sanitize import clean_text, split_untrusted
 from roamr_mcp.search_engines import engine_for
@@ -159,9 +159,15 @@ def _json_result(method: str, result: Any, *, datamark: bool = False) -> tuple[s
         text, visible_length, html = build_scan_input(method, trusted, untrusted)
         hidden_clean = clean_text(hidden)[0]
         cats = detect(text, hidden_clean, removed, visible_length, sr_only, html)
-        if cats:  # flag-only: nothing is blocked because of a flag; the model decides
-            body["suspicious"] = cats
-            body["warning"] = WARNING
+    dialogs = untrusted.get("dialogs")
+    if isinstance(dialogs, list):
+        messages = [message for d in dialogs if isinstance(d, dict) and isinstance(message := d.get("message"), str)]
+        dialog_text = "\n".join(messages)
+        if dialog_text:
+            cats = [c for c in CATEGORIES if c in {*cats, *detect(dialog_text, "", 0, len(dialog_text))}]
+    if cats:  # flag-only: nothing is blocked because of a flag; the model decides
+        body["suspicious"] = cats
+        body["warning"] = WARNING
     if datamark and method == "read" and isinstance(untrusted.get("text"), str):
         untrusted["text"] = re.sub(r"[ \t]+", DATAMARK, untrusted["text"])
         body["datamark"] = DATAMARK
