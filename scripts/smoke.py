@@ -2,7 +2,7 @@
 
 Drives the real server over stdio plus its shared headless daemon (a headed Brave
 on a private Xvfb display) and the admin CLI in subprocesses, verifying the public
-behaviour of the 21 ``brave_*`` tools against a live browser (Part A) and the
+behaviour of the 23 ``brave_*`` tools against a live browser (Part A) and the
 multi-client shared-daemon lifecycle (Parts B and C). Part A also covers the
 brave_wait, brave_search and brave_read article-mode checks.
 
@@ -73,6 +73,8 @@ _EXPECTED_TOOLS = (
     "brave_save_screenshot",
     "brave_search",
     "brave_wait",
+    "brave_errors",
+    "brave_device",
 )
 
 _PAGE = (
@@ -116,6 +118,18 @@ _ROUTES = {
         b"<html><head><title>Smoke Article</title></head><body><article><h1>Smoke Article</h1>"
         b"<p>This is the smoke article body paragraph.</p><p>Second paragraph of the article.</p>"
         b"</article></body></html>"
+    ),
+    "/device": (
+        b'<html><head><meta name="viewport" content="width=device-width, initial-scale=1">'
+        b"</head><body>DEVICE A</body></html>"
+    ),
+    "/device2": (
+        b'<html><head><meta name="viewport" content="width=device-width, initial-scale=1">'
+        b"</head><body>DEVICE B</body></html>"
+    ),
+    "/tall": (
+        b'<html><head><meta name="viewport" content="width=device-width"></head>'
+        b'<body><div style="height:6000px"></div></body></html>'
     ),
 }
 
@@ -511,6 +525,23 @@ def _write_view_fixtures(view: Path) -> None:
     outside = view.parent / "escape.html"
     outside.write_text("<html><body>ESCAPE</body></html>", encoding="utf-8")
     (view / "link.html").symlink_to(outside)
+    (view / "dev.html").write_text(
+        '<html><head><meta name="viewport" content="width=device-width"></head><body>DEV FILE</body></html>',
+        encoding="utf-8",
+    )
+    (view / "err.html").write_text(
+        '<html><body><script>throw new Error("SMOKE_JS_ERROR")</script><img src="missing.png"></body></html>',
+        encoding="utf-8",
+    )
+    (view / "err_frame.html").write_text(
+        '<html><body><script>console.error("SMOKE_IFRAME_ERROR")</script></body></html>',
+        encoding="utf-8",
+    )
+    (view / "err_parent.html").write_text(
+        '<html><body><iframe src="err_frame.html"></iframe></body></html>',
+        encoding="utf-8",
+    )
+    (view / "err_clean.html").write_text("<html><body>CLEAN</body></html>", encoding="utf-8")
 
 
 def _start_http_server() -> tuple[HTTPServer, str]:
@@ -667,12 +698,12 @@ async def _run_checks(
     async with stdio_client(params) as (read, write), ClientSession(read, write) as session:
         await session.initialize()
 
-        # (a) exactly 21 tools
+        # (a) exactly 23 tools
         tools = await session.list_tools()
         names = [tool.name for tool in tools.tools]
         checker.check(
-            "exactly 21 tools",
-            len(names) == 21 and set(names) == set(_EXPECTED_TOOLS),
+            "exactly 23 tools",
+            len(names) == 23 and set(names) == set(_EXPECTED_TOOLS),
             f"got {sorted(names)}",
         )
 
@@ -706,6 +737,7 @@ async def _run_checks(
                 "brave search controlFilter",
             ):
                 print(f"SKIP: {label} (offline)")
+            print("SKIP: brave_errors refused on remote page (offline)")
         else:
             search_open = await session.call_tool("brave_open", {"url": "https://search.brave.com/search?q=python"})
             search_tab = _tab_id(search_open)
@@ -778,6 +810,13 @@ async def _run_checks(
                 )
                 filter_detail = f"filtered={filtered_total} unfiltered={unfiltered_total}"
             checker.check("brave search controlFilter", filter_ok, filter_detail)
+
+            remote_errors = await session.call_tool("brave_errors", {"tabId": search_tab})
+            checker.check(
+                "brave_errors refused on remote page",
+                remote_errors.is_error is True and "local pages" in _text(remote_errors),
+                _text(remote_errors),
+            )
 
         # (e) click a ref: read the local /click page's button, click its ref, and check the page's
         # own onclick marker (needs debug on for brave_eval)
@@ -1136,6 +1175,114 @@ async def _run_checks(
             "PAGE TWO" in text2 and "SCRIPT_OK" in text2,
             f"text={text2!r}",
         )
+
+        # brave_device: mobile preset on a meta-viewport page, cross-origin re-apply, desktop reset
+        dev_tab = _tab_id(
+            await session.call_tool("brave_open", {"url": "file://" + quote(str(view / "dev.html"), safe="/")})
+        )
+        dev_ok = False
+        if dev_tab:
+            dev = await session.call_tool("brave_device", {"tabId": dev_tab, "preset": "mobile"})
+            dev_ok = not dev.is_error and _json(dev).get("viewport") == {"width": 390, "height": 844}
+            # cross-origin: file view -> allowlisted http -> back to file; the emulation must survive
+            cross_ok = False
+            if dev_ok:
+                await session.call_tool("brave_navigate", {"tabId": dev_tab, "url": http_url + "device"})
+                shot_http = await session.call_tool("brave_screenshot", {"tabId": dev_tab})
+                meta_http = _shot_meta(shot_http)
+                await session.call_tool(
+                    "brave_navigate", {"tabId": dev_tab, "url": "file://" + quote(str(view / "dev.html"), safe="/")}
+                )
+                shot_file = await session.call_tool("brave_screenshot", {"tabId": dev_tab})
+                meta_file = _shot_meta(shot_file)
+                cross_ok = (
+                    meta_http is not None
+                    and meta_file is not None
+                    and meta_http["viewport"]["width"] == 390
+                    and meta_file["viewport"]["width"] == 390
+                )
+            desk = await session.call_tool("brave_device", {"tabId": dev_tab, "preset": "desktop"})
+            desk_ok = not desk.is_error and _json(desk).get("viewport") == {"width": 1600, "height": 900}
+            checker.check("device mobile viewport 390 (meta viewport)", dev_ok, _text(dev) if dev_ok is False else "")
+            checker.check("device survives cross-origin navigation", cross_ok)
+            checker.check("device desktop resets to 1600x900", desk_ok, _text(desk) if desk_ok is False else "")
+            await session.call_tool("brave_close", {"tabId": dev_tab})
+        else:
+            checker.check("device mobile viewport 390 (meta viewport)", False, "no tab")
+
+        # brave_errors: local page with a JS error + 404 subresource, subframe dropped, stale-doc dropped
+        err_url = "file://" + quote(str(view / "err.html"), safe="/")
+        err_tab = _tab_id(await session.call_tool("brave_open", {"url": err_url}))
+        err_ok = False
+        if err_tab:
+            for _ in range(READ_ATTEMPTS):
+                res = await session.call_tool("brave_errors", {"tabId": err_tab})
+                if not res.is_error:
+                    entries = _json(res).get("entries")
+                    if (
+                        isinstance(entries, list)
+                        and any(isinstance(e, dict) and "SMOKE_JS_ERROR" in str(e.get("text")) for e in entries)
+                        and any(isinstance(e, dict) and e.get("status") == 404 for e in entries)
+                    ):
+                        err_ok = True
+                        break
+                await asyncio.sleep(READ_RETRY_SECONDS)
+            checker.check("brave_errors returns local JS error + 404", err_ok)
+            # subframe errors absent
+            parent_tab = _tab_id(
+                await session.call_tool(
+                    "brave_open", {"url": "file://" + quote(str(view / "err_parent.html"), safe="/")}
+                )
+            )
+            frame_ok = False
+            if parent_tab:
+                fres = await session.call_tool("brave_errors", {"tabId": parent_tab})
+                if not fres.is_error:
+                    entries = _json(fres).get("entries") or []
+                    frame_ok = not any("SMOKE_IFRAME_ERROR" in str(e.get("text", "")) for e in entries)
+            checker.check("brave_errors drops iframe errors", frame_ok)
+            if parent_tab:
+                await session.call_tool("brave_close", {"tabId": parent_tab})
+            # stale document: navigate away, old errors gone; back, fresh errors present
+            await session.call_tool(
+                "brave_navigate", {"tabId": err_tab, "url": "file://" + quote(str(view / "err_clean.html"), safe="/")}
+            )
+            away = await session.call_tool("brave_errors", {"tabId": err_tab})
+            away_entries = (_json(away).get("entries") or []) if not away.is_error else []
+            away_ok = not any("SMOKE_JS_ERROR" in str(e.get("text", "")) for e in away_entries)
+            await session.call_tool("brave_navigate", {"tabId": err_tab, "url": err_url})
+            back = await session.call_tool("brave_errors", {"tabId": err_tab})
+            back_entries = (_json(back).get("entries") or []) if not back.is_error else []
+            back_ok = any("SMOKE_JS_ERROR" in str(e.get("text", "")) for e in back_entries)
+            checker.check("brave_errors drops old-document errors after navigation", away_ok)
+            checker.check("brave_errors returns fresh errors after returning", back_ok)
+            await session.call_tool("brave_close", {"tabId": err_tab})
+        else:
+            checker.check("brave_errors returns local JS error + 404", False, "no tab")
+
+        tall_tab = _tab_id(await session.call_tool("brave_open", {"url": http_url + "tall"}))
+        fp_ok = False
+        fp_detail = "no tab"
+        if tall_tab:
+            fp = await session.call_tool("brave_screenshot", {"tabId": tall_tab, "fullPage": True})
+            if not fp.is_error and len(fp.content) >= 2 and isinstance(fp.content[1], types.TextContent):
+                meta = parse_result(fp.content[1].text)
+                fp_ok = (
+                    isinstance(meta, dict)
+                    and meta.get("clipped") is True
+                    and isinstance(page_height := meta.get("pageHeight"), int)
+                    and page_height > 5000
+                    and isinstance(image_height := meta.get("imageHeight"), int)
+                    and image_height <= 4096
+                )
+                fp_detail = (
+                    f"clipped={meta.get('clipped')} pageHeight={meta.get('pageHeight')}"
+                    f" imageHeight={meta.get('imageHeight')}"
+                )
+            checker.check("brave_screenshot fullPage clipped", fp_ok, fp_detail)
+            await session.call_tool("brave_close", {"tabId": tall_tab})
+        else:
+            checker.check("brave_screenshot fullPage clipped", False, fp_detail)
 
         rc, _ = await _run_cli(env, "debug", "on")
         checker.check("debug on (local view)", rc == 0, f"rc={rc}")

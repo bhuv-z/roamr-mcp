@@ -19,6 +19,7 @@ import shutil
 import socket
 import sys
 import time
+import weakref
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -67,6 +68,7 @@ from roamr_mcp.helpers import (
 from roamr_mcp.local_view import (
     MAX_BODY_BYTES,
     VIRTUAL_HOST,
+    VIRTUAL_ORIGIN,
     ViewError,
     file_url,
     file_url_to_path,
@@ -102,7 +104,13 @@ STRICT_SENSITIVE = (
     "This field is sensitive and protection mode refuses it. Switch to standard: roamr-mcp protection standard"
 )
 
+_ERRORS_LOCAL_ONLY = (
+    "brave_errors works only on local pages: file views and addresses the user allowed with `roamr-mcp allow`."
+)
+
 _RING = 300
+_ERR_REQUESTS_CAP = 1000  # in-flight requests remembered per tab for brave_errors
+_ERR_TEXT_MAX = 2000
 _REF_TTL_MS = 600000
 _REF_CAP = 2000
 
@@ -117,6 +125,8 @@ _SOURCES_MAX_CHARS = 600
 _READ_HARD_CAP = 200_000  # chars one read call can return, whatever maxChars says
 _FULL_PAGE_MAX_HEIGHT = 16384  # CSS px captured by a full-page screenshot
 _FULL_PAGE_MAX_BYTES = 50 * 1024 * 1024
+_FULL_PAGE_SHOT_MAX_HEIGHT = 4096  # output px cap for full-page screenshots
+_FULL_PAGE_SHOT_MAX_BYTES = 4 * 1024 * 1024
 _NO_BACK = "No page to go back to."
 _NO_FORWARD = "No page to go forward to."
 
@@ -197,6 +207,22 @@ def _effective_scale(width: int | None, css_width: float, css_height: float, dpr
     return min(dpr, max(MIN_SCALE, math.sqrt(_PIXEL_BUDGET / (css_width * css_height))))
 
 
+def _device_uas(default_ua: str) -> tuple[str, str, str]:
+    """``(desktop, mobile, tablet)`` UA strings derived from the running build's UA.
+
+    The platform token between the first ``(`` and ``)`` is swapped for the Android
+    token; the mobile variant additionally inserts `` Mobile`` before `` Safari/``.
+    The version always comes from ``default_ua``, so nothing is hardcoded.
+    """
+    start = default_ua.find("(")
+    end = default_ua.find(")", start + 1) if start != -1 else -1
+    platform = default_ua[start : end + 1] if 0 <= start < end else ""
+    android = "(Linux; Android 10; K)"
+    base = default_ua.replace(platform, android, 1) if platform else default_ua
+    mobile = base.replace(" Safari/", " Mobile Safari/", 1)
+    return default_ua, mobile, base
+
+
 class BrowserError(Exception):
     """User-facing error raised for every rejected browser operation."""
 
@@ -265,6 +291,40 @@ def _next_audit_number(directory: Path) -> int:
 
 
 @dataclass
+class _ErrState:
+    """Per-tab CDP error watcher state; entries are tagged so only the current document's are returned."""
+
+    cdp: CDPSession | None = None
+    task: asyncio.Future[None] | None = None
+    main_frame_id: str | None = None
+    loader_id: str | None = None  # loader of the main frame's current document
+    contexts: dict[int, tuple[str | None, bool]] = field(default_factory=dict)  # ctx id -> (frameId, isDefault)
+    requests: dict[str, tuple[str | None, str | None, str, str, str]] = field(default_factory=dict)
+    ring: list[dict[str, Any]] = field(default_factory=list)
+
+    def current_ctx(self) -> int | None:
+        """Execution context id of the main frame's current default world, or None when unknown."""
+        if self.main_frame_id is None:
+            return None
+        for ctx_id, (frame_id, is_default) in self.contexts.items():
+            if is_default and frame_id == self.main_frame_id:
+                return ctx_id
+        return None
+
+    def main_ctx(self, ctx_id: Any) -> bool:
+        return (
+            self.main_frame_id is not None
+            and _plain_int(ctx_id)
+            and self.contexts.get(ctx_id, (None, False))[0] == self.main_frame_id
+        )
+
+    def push(self, entry: dict[str, Any]) -> None:
+        self.ring.append({"at": datetime.now(UTC).isoformat(), **entry})
+        if len(self.ring) > _RING:
+            del self.ring[0]
+
+
+@dataclass
 class _Session:
     context: BrowserContext
     pages: dict[str, Page] = field(default_factory=dict)  # tabId -> Page
@@ -327,6 +387,10 @@ class Brave:
         self._pending_nav: WeakKeyDictionary[Page, str] = WeakKeyDictionary()
         # Last returned screenshot per tab: {"scale", "cssWidth", "cssHeight"}; drives x/y conversion.
         self._shot_scale: WeakKeyDictionary[Page, dict[str, float]] = WeakKeyDictionary()
+        # Per tab: the last applied device preset (re-applied after a renderer swap).
+        self._device: WeakKeyDictionary[Page, dict[str, Any]] = WeakKeyDictionary()
+        self._device_hooked: set[Page] = set()
+        self._device_hooks: WeakKeyDictionary[Page, list[tuple[str, Any]]] = WeakKeyDictionary()
         self._search = SearchState()  # daemon-wide search throttle and bot-check cool-down
         self._proxy: EgressProxy | None = None
         self._reader: Reader | None = None  # shared article-extraction worker, started lazily on first use
@@ -337,6 +401,8 @@ class Brave:
         self._page_origins: dict[Page, set[str]] = {}
         # Per tab: (scheme, host, port) of the last main-frame document the proxy did not answer itself.
         self._loaded: WeakKeyDictionary[Page, tuple[str, str, int] | None] = WeakKeyDictionary()
+        # Per tab: the CDP error watcher behind brave_errors (weak-keyed so closed pages are released).
+        self._err_watch: WeakKeyDictionary[Page, _ErrState] = WeakKeyDictionary()
 
     def _bot_check_fields(self, url: str, text: str = "", status: int | None = None) -> dict[str, Any]:
         """Result fields flagging a bot check (and recording the cool-down), or ``{}``."""
@@ -673,6 +739,9 @@ class Brave:
         self.contexts = {}
         self._expired = set()
         self._page_origins.clear()
+        self._device.clear()
+        self._device_hooked.clear()
+        self._device_hooks.clear()
         if self._proxy is not None:
             self._proxy.allowed_origins.clear()
 
@@ -739,6 +808,328 @@ class Brave:
         page.on("framenavigated", on_framenavigated)
         page.on("close", on_close)
 
+    async def _watch_errors_quiet(self, sess: _Session, page: Page) -> None:
+        with contextlib.suppress(Exception):
+            await self._watch_errors(sess, page)
+
+    async def _watch_errors(self, sess: _Session, page: Page) -> None:
+        """Attach the per-page CDP error watcher once; later calls wait for the first attach."""
+        state = self._err_watch.get(page)
+        if state is None:
+            state = _ErrState()
+            self._err_watch[page] = state
+            state.task = asyncio.ensure_future(self._attach_errors(page, state))
+        try:
+            await asyncio.shield(cast("asyncio.Future[None]", state.task))
+        except Exception:
+            if self._err_watch.get(page) is state:
+                del self._err_watch[page]
+            raise
+
+    async def _attach_errors(self, page: Page, state: _ErrState) -> None:
+        cdp = await page.context.new_cdp_session(page)
+        state.cdp = cdp
+        page_ref = weakref.ref(page)
+
+        def guarded(handler: Any) -> Any:
+            def run(params: Any) -> None:
+                with contextlib.suppress(Exception):  # a malformed event is dropped, never fatal
+                    handler(params)
+
+            return run
+
+        def on_ctx_created(params: Any) -> None:
+            context = params["context"]
+            aux = context.get("auxData") or {}
+            frame_id = aux.get("frameId")
+            state.contexts[context["id"]] = (
+                frame_id if isinstance(frame_id, str) else None,
+                aux.get("isDefault") is True,
+            )
+
+        def on_ctx_cleared(_params: Any) -> None:
+            state.contexts.clear()
+
+        def on_exception(params: Any) -> None:
+            details = params["exceptionDetails"]
+            if not state.main_ctx(details.get("executionContextId")):
+                return
+            exc = details.get("exception") or {}
+            desc = exc.get("description") or exc.get("value") or "<exception>"
+            state.push(
+                {"_k": "c", "_d": details["executionContextId"], "type": "pageerror", "text": str(desc)[:_ERR_TEXT_MAX]}
+            )
+
+        def on_console(params: Any) -> None:
+            if params.get("type") != "error" or not state.main_ctx(params.get("executionContextId")):
+                return
+            parts: list[str] = []
+            for arg in params.get("args") or []:
+                value = arg.get("value")
+                if isinstance(value, str | int | float | bool):
+                    parts.append(str(value))
+                else:
+                    parts.append(str(arg.get("unserializableValue") or arg.get("description") or "[object]"))
+            state.push(
+                {
+                    "_k": "c",
+                    "_d": params["executionContextId"],
+                    "type": "error",
+                    "text": " ".join(parts)[:_ERR_TEXT_MAX],
+                }
+            )
+
+        def on_request(params: Any) -> None:
+            frame_id, loader_id = params.get("frameId"), params.get("loaderId")
+            request = params.get("request") or {}
+            state.requests[params["requestId"]] = (
+                frame_id if isinstance(frame_id, str) else None,
+                loader_id if isinstance(loader_id, str) else None,
+                str(request.get("method", "")),
+                redact_url(str(request.get("url", ""))),
+                str(params.get("type", "")),
+            )
+            while len(state.requests) > _ERR_REQUESTS_CAP:
+                del state.requests[next(iter(state.requests))]
+
+        def network_entry(request_id: str) -> dict[str, Any] | None:
+            known = state.requests.get(request_id)
+            if known is None:
+                return None
+            frame_id, loader_id, method, url, kind = known
+            if loader_id is None or frame_id is None or frame_id != state.main_frame_id:
+                return None
+            return {"_k": "n", "_d": loader_id, "method": method, "url": url, "type": kind}
+
+        def origin_now() -> str | None:
+            page_now = page_ref()
+            return None if page_now is None else self._doc_origin(page_now)
+
+        def on_response(params: Any) -> None:
+            status = params["response"]["status"]
+            entry = network_entry(params["requestId"]) if _plain_int(status) and status >= 400 else None
+            if entry is not None:
+                entry["_o"] = origin_now()
+                state.push({**entry, "status": status})
+
+        def on_failed(params: Any) -> None:
+            entry = network_entry(params["requestId"])
+            if entry is not None:
+                entry["_o"] = origin_now()
+                state.push({**entry, "failed": str(params.get("errorText") or "failed")})
+            state.requests.pop(params["requestId"], None)
+
+        def on_navigated(params: Any) -> None:
+            frame = params["frame"]
+            if not frame.get("parentId"):
+                state.main_frame_id = frame["id"]
+                state.loader_id = frame.get("loaderId")
+
+        cdp.on("Runtime.executionContextCreated", guarded(on_ctx_created))
+        cdp.on("Runtime.executionContextsCleared", guarded(on_ctx_cleared))
+        cdp.on("Runtime.exceptionThrown", guarded(on_exception))
+        cdp.on("Runtime.consoleAPICalled", guarded(on_console))
+        cdp.on("Network.requestWillBeSent", guarded(on_request))
+        cdp.on("Network.responseReceived", guarded(on_response))
+        cdp.on("Network.loadingFailed", guarded(on_failed))
+        cdp.on("Page.frameNavigated", guarded(on_navigated))
+        try:
+            await cdp.send("Page.enable")
+            tree = await cdp.send("Page.getFrameTree")
+            frame = tree["frameTree"]["frame"]
+            state.main_frame_id = frame["id"]
+            state.loader_id = frame.get("loaderId")
+            await cdp.send("Network.enable")
+            await cdp.send("Runtime.enable")
+        except Exception:
+            with contextlib.suppress(Exception):
+                await cdp.detach()
+            raise
+
+    def _doc_origin(self, page: Page) -> str | None:
+        """Origin of the current local document (virtual view or allowlisted address), else None."""
+        if is_virtual_origin(page.url):
+            return VIRTUAL_ORIGIN
+        origins = self._origins_of(page, page.url)
+        return sorted(origins)[0] if origins else None
+
+    @staticmethod
+    def _doc_ids(state: _ErrState) -> tuple[int | None, str | None]:
+        return state.current_ctx(), state.loader_id
+
+    async def _send_device(self, cdp: CDPSession, cfg: dict[str, Any]) -> None:
+        """Send the CDP override commands described by ``cfg`` (kind + params)."""
+        kind = cfg["kind"]
+        if kind == "desktop":
+            await cdp.send("Emulation.clearDeviceMetricsOverride")
+            await cdp.send("Emulation.setTouchEmulationEnabled", {"enabled": False})
+            await cdp.send("Emulation.setUserAgentOverride", {"userAgent": cfg["ua"]})
+            return
+        await cdp.send(
+            "Emulation.setDeviceMetricsOverride",
+            {
+                "width": cfg["width"],
+                "height": cfg["height"],
+                "deviceScaleFactor": cfg["dpr"],
+                "mobile": cfg["mobile"],
+                "screenWidth": cfg["screenWidth"],
+                "screenHeight": cfg["screenHeight"],
+            },
+        )
+        if cfg["touch"]:
+            await cdp.send("Emulation.setTouchEmulationEnabled", {"enabled": True, "maxTouchPoints": 5})
+        else:
+            await cdp.send("Emulation.setTouchEmulationEnabled", {"enabled": False})
+        await cdp.send("Emulation.setUserAgentOverride", {"userAgent": cfg["ua"]})
+
+    async def device(self, sess: _Session, args: dict[str, Any]) -> dict[str, Any]:
+        page = await self.page(sess, args["tabId"])
+        preset = str(args["preset"])
+        width = args.get("width")
+        height = args.get("height")
+        if preset == "custom" and (not isinstance(width, int) or not isinstance(height, int)):
+            raise BrowserError("custom preset requires width and height between 200 and 3840.")
+        entry = self._device.get(page)
+        cdp = entry["cdp"] if entry is not None else await page.context.new_cdp_session(page)
+        try:
+            default_ua = cast(str, (await cdp.send("Browser.getVersion"))["userAgent"])
+            desktop_ua, mobile_ua, tablet_ua = _device_uas(default_ua)
+            cfg: dict[str, Any]
+            if preset == "desktop":
+                cfg = {"kind": "desktop", "ua": desktop_ua}
+            elif preset == "mobile":
+                cfg = {
+                    "kind": "mobile",
+                    "width": 390,
+                    "height": 844,
+                    "dpr": 3,
+                    "mobile": True,
+                    "touch": True,
+                    "screenWidth": 390,
+                    "screenHeight": 844,
+                    "ua": mobile_ua,
+                }
+            elif preset == "tablet":
+                cfg = {
+                    "kind": "tablet",
+                    "width": 820,
+                    "height": 1180,
+                    "dpr": 2,
+                    "mobile": True,
+                    "touch": True,
+                    "screenWidth": 820,
+                    "screenHeight": 1180,
+                    "ua": tablet_ua,
+                }
+            else:
+                cfg = {
+                    "kind": "custom",
+                    "width": width,
+                    "height": height,
+                    "dpr": 1,
+                    "mobile": False,
+                    "touch": False,
+                    "screenWidth": width,
+                    "screenHeight": height,
+                    "ua": desktop_ua,
+                }
+            await self._send_device(cdp, cfg)
+        except BaseException:
+            if entry is None:
+                with contextlib.suppress(Exception):
+                    await cdp.detach()
+            raise
+        if preset == "desktop":
+            # Detaching the session that owns the overrides clears them all.
+            self._unhook_device(page)
+            self._device.pop(page, None)
+            with contextlib.suppress(Exception):
+                await cdp.detach()
+            await page.wait_for_timeout(100)  # let the cleared override re-layout before measuring
+        elif entry is None:
+            self._device[page] = {"cdp": cdp, "cfg": cfg}
+            self._hook_device(page)
+        else:
+            entry["cfg"] = cfg
+        view = await self._measure_viewport(page)
+        return {
+            "tabId": args["tabId"],
+            "preset": preset,
+            "viewport": {"width": round(view["width"]), "height": round(view["height"])},
+        }
+
+    def _hook_device(self, page: Page) -> None:
+        if page in self._device_hooked:
+            return
+        self._device_hooked.add(page)
+
+        def on_navigated(frame: Frame) -> None:
+            if frame is page.main_frame:
+                asyncio.create_task(self._reapply_device(page, wait=True))  # noqa: RUF006 - best-effort
+
+        def on_load(_page: Page) -> None:
+            asyncio.create_task(self._reapply_device(page, wait=False))  # noqa: RUF006 - best-effort
+
+        self._device_hooks[page] = [("framenavigated", on_navigated), ("load", on_load)]
+        page.on("framenavigated", on_navigated)
+        page.on("load", on_load)
+
+    def _unhook_device(self, page: Page) -> None:
+        self._device_hooked.discard(page)
+        for event, handler in self._device_hooks.pop(page, []):
+            with contextlib.suppress(Exception):
+                page.remove_listener(event, handler)
+
+    async def _reapply_device(self, page: Page, *, wait: bool) -> None:
+        """Best-effort: re-send the stored preset after a navigation commit; never raises."""
+        entry = self._device.get(page)
+        if entry is None or page.is_closed():
+            return
+        if wait:
+            # Chromium resets the metrics override at commit; defer past it.
+            with contextlib.suppress(Exception):
+                await page.wait_for_load_state("domcontentloaded", timeout=5000)
+            entry = self._device.get(page)
+            if entry is None or page.is_closed():
+                return
+        with contextlib.suppress(Exception):
+            try:
+                await self._send_device(entry["cdp"], entry["cfg"])
+            except Exception:
+                # Session died (renderer swap): recreate it and re-send.
+                with contextlib.suppress(Exception):
+                    await entry["cdp"].detach()
+                cdp = await page.context.new_cdp_session(page)
+                entry["cdp"] = cdp
+                await self._send_device(cdp, entry["cfg"])
+
+    async def errors(self, sess: _Session, args: dict[str, Any]) -> dict[str, Any]:
+        page = await self.page(sess, args["tabId"])
+        origin = self._doc_origin(page)
+        if origin is None:
+            raise BrowserError(_ERRORS_LOCAL_ONLY)
+        try:
+            await self._watch_errors(sess, page)
+        except Exception:
+            raise BrowserError(CHANGED) from None
+        state = self._err_watch[page]
+        ids = self._doc_ids(state)
+        ctx_id, loader_id = ids
+        kept = [
+            entry
+            for entry in state.ring
+            if entry.get("_o") in (None, origin)
+            and (
+                (entry["_k"] == "c" and ctx_id is not None and entry["_d"] == ctx_id)
+                or (entry["_k"] == "n" and loader_id is not None and entry["_d"] == loader_id)
+            )
+        ]
+        limit = min(max(int(args.get("limit") or 50), 1), 100)
+        entries = [{k: v for k, v in e.items() if not k.startswith("_")} for e in kept[-limit:]]
+        if page.is_closed() or self._doc_origin(page) != origin or self._doc_ids(state) != ids:
+            raise BrowserError(CHANGED)
+        return {"tabId": args["tabId"], "total": len(kept), "origin": origin, "entries": entries}
+
     def _record_visit(self, sess: _Session, page: Page, url: str) -> None:
         url = _visit_key(url)
         sess.visited[url] = {"url": url, "title": ""}
@@ -772,6 +1163,12 @@ class Brave:
             with contextlib.suppress(Exception):
                 await browser.close()
         self.contexts = {}
+        for entry in list(self._device.values()):
+            with contextlib.suppress(Exception):
+                await entry["cdp"].detach()
+        self._device.clear()
+        self._device_hooked.clear()
+        self._device_hooks.clear()
         self._expired = set()
         playwright, self.playwright = self.playwright, None
         if playwright is not None:
@@ -820,6 +1217,8 @@ class Brave:
 
         def on_page(page: Page) -> None:
             self._watch(sess, page)
+            # best-effort, the loop keeps it alive; errors() re-attaches if this fails
+            asyncio.create_task(self._watch_errors_quiet(sess, page))  # noqa: RUF006
 
         context.on("page", on_page)
 
@@ -831,6 +1230,8 @@ class Brave:
         context.on("download", on_download)
         for page in context.pages:
             self._watch(sess, page)
+            with contextlib.suppress(Exception):
+                await self._watch_errors(sess, page)
         if self.headless:
             try:
                 await self._size_headless_window(context)
@@ -1480,6 +1881,26 @@ class Brave:
             with contextlib.suppress(Exception):
                 await session.detach()
 
+    async def _capture_full_page(
+        self, cdp: CDPSession, width: float, height: float, e: float, dpr: float, quality: int
+    ) -> str:
+        """One full-page JPEG capture: top-left origin, ``height`` CSS px tall, scaled ``e``."""
+        clip = {"x": 0, "y": 0, "width": width, "height": height, "scale": e / dpr}
+        result = await cdp.send(
+            "Page.captureScreenshot",
+            {"format": "jpeg", "quality": quality, "clip": clip, "captureBeyondViewport": True},
+        )
+        return cast(str, result["data"])
+
+    async def _capture_full_page_timed(
+        self, cdp: CDPSession, width: float, height: float, e: float, dpr: float, quality: int
+    ) -> str:
+        # The caller owns the session and detaches it; this only adds the timeout.
+        try:
+            return await asyncio.wait_for(self._capture_full_page(cdp, width, height, e, dpr, quality), timeout=8)
+        except TimeoutError:
+            raise BrowserError("Screenshot timed out.") from None
+
     def _audit_screenshot(self, session: str, page: Page, data: bytes) -> None:
         """Best-effort audit copy of a screenshot; a write failure is logged, never raised."""
         try:
@@ -1498,10 +1919,12 @@ class Brave:
         except Exception:
             _log.exception("audit screenshot write failed")
 
-    async def shot(self, page: Page, width: int | None, *, session: str) -> dict[str, Any]:
+    async def shot(self, page: Page, width: int | None, *, session: str, full_page: bool = False) -> dict[str, Any]:
         settings = load_settings()
         if embeds_forbidden(page, settings.blocked, None):
             raise BrowserError("This page embeds a site blocked for agents; screenshots are disabled on it.")
+        if full_page:
+            return await self._shot_full_page(page, width, session)
         view = await self._measure_viewport(page)
         css_width, css_height = view["width"], view["height"]
         e = _effective_scale(width, css_width, css_height, view["dpr"])
@@ -1520,6 +1943,44 @@ class Brave:
             "viewport": {"width": round(css_width), "height": round(css_height)},
             "imageWidth": round(css_width * e),
             "imageHeight": round(css_height * e),
+        }
+
+    async def _shot_full_page(self, page: Page, width: int | None, session: str) -> dict[str, Any]:
+        """Full-page JPEG for reading: whole scrollable page from the top, output height capped at 4096 px."""
+        settings = load_settings()
+        view = await self._measure_viewport(page)
+        css_w, css_h, dpr = view["width"], view["height"], view["dpr"]
+        doc = cast(dict[str, Any], await page.evaluate("() => ({h: document.documentElement.scrollHeight})"))
+        page_h = float(doc["h"])
+        out_w = width if width is not None else min(1280, round(css_w * dpr))
+        e = out_w / css_w
+        clip_h = min(page_h, _FULL_PAGE_SHOT_MAX_HEIGHT / e)
+        clipped = page_h > clip_h
+        cdp = await page.context.new_cdp_session(page)
+        try:
+            raw = await self._capture_full_page_timed(cdp, css_w, clip_h, e, dpr, 80)
+            buffer = base64.b64decode(raw)
+            if len(buffer) > _FULL_PAGE_SHOT_MAX_BYTES:
+                raw = await self._capture_full_page_timed(cdp, css_w, clip_h, e, dpr, 60)
+                buffer = base64.b64decode(raw)
+            if len(buffer) > _FULL_PAGE_SHOT_MAX_BYTES:
+                raise BrowserError("Full-page screenshot too large.")
+        finally:
+            with contextlib.suppress(Exception):
+                await cdp.detach()
+        if page.is_closed() or not self._visible(page.url, settings) or embeds_forbidden(page, settings.blocked, None):
+            raise BrowserError(CHANGED)
+        if self._screenshot_log:
+            self._audit_screenshot(session, page, buffer)
+        return {
+            "buffer": buffer,
+            "mimeType": "image/jpeg",
+            "scale": e,
+            "viewport": {"width": round(css_w), "height": round(css_h)},
+            "imageWidth": out_w,
+            "imageHeight": round(clip_h * e),
+            "clipped": clipped,
+            "pageHeight": round(page_h),
         }
 
     async def _attach_screenshot(
@@ -1684,6 +2145,11 @@ class Brave:
         sess.opened.discard(page)
         sess.tab_use.pop(page, None)
         self._shot_scale.pop(page, None)
+        entry = self._device.pop(page, None)
+        if entry is not None:
+            with contextlib.suppress(Exception):
+                await entry["cdp"].detach()
+        self._unhook_device(page)
         self._track_origin(page, None)
         for key, candidate in list(sess.pages.items()):
             if candidate is page:
@@ -1926,6 +2392,10 @@ class Brave:
                 args.get("screenshot"),
                 session=session,
             )
+        if method == "errors":
+            return await self.errors(sess, args)
+        if method == "device":
+            return await self.device(sess, args)
         if method in ("console", "network"):
             await self.debug_on()
             tab_id = args["tabId"]
@@ -1985,8 +2455,9 @@ class Brave:
             return {"uploaded": len(args["files"])}
         if method == "screenshot":
             page = await self.page(sess, args["tabId"])
-            shot = await self.shot(page, args.get("width"), session=session)
-            return {
+            full_page = bool(args.get("fullPage", False))
+            shot = await self.shot(page, args.get("width"), session=session, full_page=full_page)
+            result = {
                 "image": base64.b64encode(shot["buffer"]).decode("ascii"),
                 "mimeType": shot["mimeType"],
                 "scale": shot["scale"],
@@ -1994,6 +2465,10 @@ class Brave:
                 "imageWidth": shot["imageWidth"],
                 "imageHeight": shot["imageHeight"],
             }
+            if full_page:
+                result["clipped"] = shot["clipped"]
+                result["pageHeight"] = shot["pageHeight"]
+            return result
         if method == "save_screenshot":
             page = await self.page(sess, args["tabId"])
             path = args["path"]
@@ -2019,6 +2494,8 @@ class Brave:
             if method == "open":
                 page = await sess.context.new_page()
                 sess.opened.add(page)
+                with contextlib.suppress(Exception):
+                    await self._watch_errors(sess, page)
                 first = sess.first_navigation
                 sess.first_navigation = False
                 try:
@@ -2028,6 +2505,8 @@ class Brave:
                         sess.opened.discard(page)
                         page = await sess.context.new_page()
                         sess.opened.add(page)
+                        with contextlib.suppress(Exception):
+                            await self._watch_errors(sess, page)
                         try:
                             status = await self._goto(page, href)
                         except Exception as retry_error:

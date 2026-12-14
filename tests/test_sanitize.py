@@ -154,6 +154,25 @@ def test_clean_text_leaves_legitimate_text_unchanged(text: str) -> None:
             1,
         ),
         (
+            "errors",
+            {
+                "tabId": "t1",
+                "total": 1,
+                "origin": "https://local.roamr-mcp.invalid",
+                "entries": [{"type": "error", "text": "a\u200bb"}],
+            },
+            {"tabId": "t1", "total": 1, "origin": "https://local.roamr-mcp.invalid"},
+            {"entries": [{"type": "error", "text": "ab"}]},
+            1,
+        ),
+        (
+            "device",
+            {"tabId": "t1", "preset": "mobile", "viewport": {"width": 390, "height": 844}},
+            {"tabId": "t1", "preset": "mobile", "viewport": {"width": 390, "height": 844}},
+            {},
+            0,
+        ),
+        (
             "trace",
             {
                 "accepted": [{"url": "u", "title": "t", "summary": "s"}],

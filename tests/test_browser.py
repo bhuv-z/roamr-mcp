@@ -32,6 +32,7 @@ from roamr_mcp.browser import (
     BrowserError,
     RefusedError,
     _coerce,
+    _device_uas,
     _effective_scale,
     _Session,
     _session_hash,
@@ -3754,3 +3755,408 @@ async def test_call_dispatches_search(monkeypatch: pytest.MonkeyPatch) -> None:
     assert result == {"results": []}
     assert seen["args"] == {"query": "cats"}
     assert seen["kwargs"] == {"session": "default", "screenshot_dirs": [], "cwd": None, "view_dirs": []}
+
+
+# --- brave_errors: local-page console, pageerror and network watcher -----------
+
+
+class _ErrCDP:
+    """Fake CDP session for the error watcher: records sends, fires events into handlers."""
+
+    def __init__(self, frame_id: str = "main-1") -> None:
+        self.frame_id = frame_id
+        self.handlers: dict[str, Any] = {}
+        self.detached = False
+        self.sent: list[str] = []
+
+    def on(self, event: str, handler: Any) -> None:
+        self.handlers[event] = handler
+
+    async def send(self, method: str, params: dict[str, Any] | None = None) -> Any:
+        self.sent.append(method)
+        if method == "Page.getFrameTree":
+            return {"frameTree": {"frame": {"id": self.frame_id}}}
+        return {}
+
+    async def detach(self) -> None:
+        self.detached = True
+
+    def fire(self, event: str, params: dict[str, Any]) -> None:
+        self.handlers[event](params)
+
+
+class _ErrContext:
+    def __init__(self, cdp: _ErrCDP) -> None:
+        self.cdp = cdp
+
+    async def new_cdp_session(self, page: Any) -> _ErrCDP:
+        return self.cdp
+
+
+class _ErrPage:
+    def __init__(self, url: str) -> None:
+        self.url = url
+        self.closed = False
+        self.context = _ErrContext(_ErrCDP())
+
+    def is_closed(self) -> bool:
+        return self.closed
+
+
+def _err_brave(monkeypatch: pytest.MonkeyPatch, url: str) -> tuple[Brave, _ErrPage]:
+    brave = Brave(headless=True)
+    page = _ErrPage(url)
+    monkeypatch.setattr(brave, "_session_context", _stub_session(_fake_session()))
+    monkeypatch.setattr(brave, "page", _stub_page_sess(page))
+    return brave, page
+
+
+def _err_fire_ctx(cdp: _ErrCDP, ctx_id: int, frame_id: str) -> None:
+    aux = {"frameId": frame_id, "isDefault": True}
+    cdp.fire("Runtime.executionContextCreated", {"context": {"id": ctx_id, "auxData": aux}})
+
+
+def _err_console(cdp: _ErrCDP, ctx_id: int, text: str) -> None:
+    cdp.fire("Runtime.consoleAPICalled", {"type": "error", "executionContextId": ctx_id, "args": [{"value": text}]})
+
+
+async def test_errors_refuses_non_local_page(monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> None:
+    _settings(monkeypatch, tmp_path, "{}")
+    brave, page = _err_brave(monkeypatch, "https://example.com/")
+    with pytest.raises(BrowserError, match="local pages"):
+        await brave.errors(_fake_session(), {"tabId": "t"})
+    # the locality gate runs before the watcher attaches
+    assert page not in brave._err_watch  # type: ignore[comparison-overlap]
+
+
+async def test_errors_allowlisted_http_page_returns_origin(monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> None:
+    _settings(monkeypatch, tmp_path, '{"allow": ["127.0.0.1:8080"]}')
+    brave, page = _err_brave(monkeypatch, "http://127.0.0.1:8080/")
+    brave._loaded[page] = ("http", "127.0.0.1", 8080)  # type: ignore[index]
+    result = await brave.errors(_fake_session(), {"tabId": "t"})
+    assert result["origin"] == "http://127.0.0.1:8080"
+    assert result["entries"] == []
+
+
+async def test_errors_virtual_page_records_console_pageerror_network_and_drops_subframe_and_stale(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Any
+) -> None:
+    _settings(monkeypatch, tmp_path, "{}")
+    brave, page = _err_brave(monkeypatch, virtual_url("/tmp/x.html"))  # noqa: S108 - string literal only, never opened
+    cdp = page.context.cdp
+    first = await brave.errors(_fake_session(), {"tabId": "t"})
+    assert first["origin"] == VIRTUAL_ORIGIN
+    assert first["entries"] == []
+    assert cdp.sent == ["Page.enable", "Page.getFrameTree", "Network.enable", "Runtime.enable"]
+    assert len(cdp.handlers) == 8
+
+    _err_fire_ctx(cdp, 7, "main-1")  # main-frame default context
+    _err_fire_ctx(cdp, 8, "sub-1")  # subframe context: its console errors must be dropped
+    _err_console(cdp, 7, "boom")
+    _err_console(cdp, 8, "subframe-secret")
+    cdp.fire(
+        "Runtime.exceptionThrown",
+        {"exceptionDetails": {"executionContextId": 7, "exception": {"description": "kaboom"}}},
+    )
+    cdp.fire("Page.frameNavigated", {"frame": {"id": "main-1", "loaderId": "ld1"}})
+    cdp.fire(
+        "Network.requestWillBeSent",
+        {
+            "requestId": "r1",
+            "frameId": "main-1",
+            "loaderId": "ld1",
+            "type": "Fetch",
+            "request": {"method": "GET", "url": "https://x/track.gif?token=SECRETVALUE"},
+        },
+    )
+    cdp.fire("Network.responseReceived", {"requestId": "r1", "response": {"status": 404}})
+
+    second = await brave.errors(_fake_session(), {"tabId": "t"})
+    assert second["total"] == 3
+    assert [e["text"] for e in second["entries"] if e["type"] == "error"] == ["boom"]
+    assert [e["text"] for e in second["entries"] if e["type"] == "pageerror"] == ["kaboom"]
+    [network] = [e for e in second["entries"] if "status" in e]
+    assert network["status"] == 404
+    assert "token=REDACTED" in network["url"]
+    assert "SECRETVALUE" not in network["url"]
+    assert all("subframe-secret" not in str(e.get("text", "")) for e in second["entries"])
+
+    cdp.fire("Runtime.executionContextsCleared", {})  # the document was replaced
+    _err_fire_ctx(cdp, 9, "main-1")
+    _err_console(cdp, 9, "newdoc")
+    third = await brave.errors(_fake_session(), {"tabId": "t"})
+    texts = [e.get("text") for e in third["entries"]]
+    assert "newdoc" in texts
+    assert "boom" not in texts  # entries of the stale document are dropped
+
+
+async def test_errors_clamps_limit_and_reports_total(monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> None:
+    _settings(monkeypatch, tmp_path, "{}")
+    brave, page = _err_brave(monkeypatch, virtual_url("/tmp/x.html"))  # noqa: S108 - string literal only, never opened
+    await brave.errors(_fake_session(), {"tabId": "t"})
+    cdp = page.context.cdp
+    _err_fire_ctx(cdp, 7, "main-1")
+    for text in ("e1", "e2", "e3"):
+        _err_console(cdp, 7, text)
+    result = await brave.errors(_fake_session(), {"tabId": "t", "limit": 2})
+    assert result["total"] == 3
+    assert [e["text"] for e in result["entries"]] == ["e2", "e3"]
+
+
+async def test_errors_rechecks_origin_after_collect(monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> None:
+    _settings(monkeypatch, tmp_path, "{}")
+    brave, _ = _err_brave(monkeypatch, virtual_url("/tmp/x.html"))  # noqa: S108 - string literal only, never opened
+    calls = 0
+
+    def flaky_origin(_page: Any) -> str | None:
+        nonlocal calls
+        calls += 1
+        return VIRTUAL_ORIGIN if calls == 1 else None
+
+    monkeypatch.setattr(brave, "_doc_origin", flaky_origin)
+    with pytest.raises(BrowserError) as exc:
+        await brave.errors(_fake_session(), {"tabId": "t"})
+    assert str(exc.value) == CHANGED
+
+
+async def test_errors_text_is_truncated(monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> None:
+    _settings(monkeypatch, tmp_path, "{}")
+    brave, page = _err_brave(monkeypatch, virtual_url("/tmp/x.html"))  # noqa: S108 - string literal only, never opened
+    await brave.errors(_fake_session(), {"tabId": "t"})
+    cdp = page.context.cdp
+    _err_fire_ctx(cdp, 7, "main-1")
+    _err_console(cdp, 7, "x" * 3000)
+    result = await brave.errors(_fake_session(), {"tabId": "t"})
+    assert len(result["entries"][0]["text"]) == 2000
+
+
+# --- device emulation ----------------------------------------------------------
+
+
+class _DevCDP:
+    UA = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+
+    def __init__(self) -> None:
+        self.sent: list[tuple[str, dict[str, Any]]] = []
+        self.detached = False
+
+    async def send(self, method: str, params: dict[str, Any] | None = None) -> Any:
+        self.sent.append((method, params or {}))
+        if method == "Browser.getVersion":
+            return {"userAgent": self.UA}
+        return {}
+
+    async def detach(self) -> None:
+        self.detached = True
+
+
+class _DevContext:
+    def __init__(self) -> None:
+        self.sessions: list[_DevCDP] = []
+
+    async def new_cdp_session(self, page: Any) -> _DevCDP:
+        cdp = _DevCDP()
+        self.sessions.append(cdp)
+        return cdp
+
+
+class _DevPage:
+    def __init__(self, view: dict[str, float]) -> None:
+        self.view = view
+        self.context = _DevContext()
+        self.main_frame: Any = SimpleNamespace()
+        self.framenavigated: list[Any] = []
+        self.loads: list[Any] = []
+        self.waited: list[float] = []
+        self.after_wait: dict[str, float] | None = None
+        self.closed = False
+
+    def on(self, event: str, handler: Any) -> None:
+        if event == "framenavigated":
+            self.framenavigated.append(handler)
+        elif event == "load":
+            self.loads.append(handler)
+
+    def remove_listener(self, event: str, handler: Any) -> None:
+        if event == "framenavigated":
+            self.framenavigated.remove(handler)
+        elif event == "load":
+            self.loads.remove(handler)
+
+    async def wait_for_load_state(self, state: str, **kwargs: Any) -> None:
+        return None
+
+    async def wait_for_timeout(self, timeout: float) -> None:  # noqa: ASYNC109
+        self.waited.append(timeout)
+        if self.after_wait is not None:
+            self.view = self.after_wait
+
+    def is_closed(self) -> bool:
+        return self.closed
+
+    async def evaluate(self, expr: str) -> dict[str, float]:
+        return self.view
+
+
+def _dev_brave(monkeypatch: pytest.MonkeyPatch, page: _DevPage) -> tuple[Brave, _DevPage]:
+    brave = Brave(headless=True)
+    monkeypatch.setattr(brave, "_session_context", _stub_session(_fake_session()))
+    monkeypatch.setattr(brave, "page", _stub_page_sess(page))
+    return brave, page
+
+
+def test_device_uas_derivation() -> None:
+    desktop = _DevCDP.UA
+    d, m, t = _device_uas(desktop)
+    assert d == desktop
+    assert m == (
+        "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 "
+        "(KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
+    )
+    assert t == (
+        "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+    )
+    assert "131.0.0.0" in m and "131.0.0.0" in t
+
+
+async def test_device_mobile_applies_and_reports_viewport(monkeypatch: pytest.MonkeyPatch) -> None:
+    page = _DevPage({"width": 390.0, "height": 844.0, "dpr": 3.0, "x": 0.0, "y": 0.0})
+    brave, _ = _dev_brave(monkeypatch, page)
+    result = await brave.device(_fake_session(), {"tabId": "t", "preset": "mobile"})
+    assert result == {"tabId": "t", "preset": "mobile", "viewport": {"width": 390, "height": 844}}
+    mobile_ua = _device_uas(_DevCDP.UA)[1]
+    sent = page.context.sessions[0].sent
+    metrics = {
+        "width": 390,
+        "height": 844,
+        "deviceScaleFactor": 3,
+        "mobile": True,
+        "screenWidth": 390,
+        "screenHeight": 844,
+    }
+    assert ("Emulation.setDeviceMetricsOverride", metrics) in sent
+    assert ("Emulation.setTouchEmulationEnabled", {"enabled": True, "maxTouchPoints": 5}) in sent
+    assert ("Emulation.setUserAgentOverride", {"userAgent": mobile_ua}) in sent
+    assert page in brave._device  # type: ignore[comparison-overlap]
+    assert brave._device[page]["cfg"]["kind"] == "mobile"  # type: ignore[index]
+    assert page.context.sessions[0].detached is False
+
+
+async def test_device_desktop_clears_overrides(monkeypatch: pytest.MonkeyPatch) -> None:
+    page = _DevPage({"width": 1600.0, "height": 900.0, "dpr": 1.0, "x": 0.0, "y": 0.0})
+    brave, _ = _dev_brave(monkeypatch, page)
+    await brave.device(_fake_session(), {"tabId": "t", "preset": "mobile"})
+    await brave.device(_fake_session(), {"tabId": "t", "preset": "desktop"})
+    assert len(page.context.sessions) == 1
+    session = page.context.sessions[0]
+    assert ("Emulation.clearDeviceMetricsOverride", {}) in session.sent
+    assert ("Emulation.setTouchEmulationEnabled", {"enabled": False}) in session.sent
+    assert ("Emulation.setUserAgentOverride", {"userAgent": _DevCDP.UA}) in session.sent
+    assert session.detached is True
+    assert page not in brave._device  # type: ignore[comparison-overlap]
+    assert page.framenavigated == []
+    assert page.loads == []
+
+
+async def test_device_desktop_reports_default_viewport(monkeypatch: pytest.MonkeyPatch) -> None:
+    page = _DevPage({"width": 390.0, "height": 844.0, "dpr": 3.0, "x": 0.0, "y": 0.0})
+    brave, _ = _dev_brave(monkeypatch, page)
+    mobile = await brave.device(_fake_session(), {"tabId": "t", "preset": "mobile"})
+    assert mobile["viewport"] == {"width": 390, "height": 844}
+    assert page.waited == []
+    page.after_wait = {"width": 1600.0, "height": 900.0, "dpr": 1.0, "x": 0.0, "y": 0.0}
+    desktop = await brave.device(_fake_session(), {"tabId": "t", "preset": "desktop"})
+    assert page.waited == [100]
+    assert desktop["viewport"] == {"width": 1600, "height": 900}
+
+
+async def test_device_preset_change_reuses_session(monkeypatch: pytest.MonkeyPatch) -> None:
+    page = _DevPage({"width": 820.0, "height": 1180.0, "dpr": 2.0, "x": 0.0, "y": 0.0})
+    brave, _ = _dev_brave(monkeypatch, page)
+    await brave.device(_fake_session(), {"tabId": "t", "preset": "mobile"})
+    await brave.device(_fake_session(), {"tabId": "t", "preset": "tablet"})
+    assert len(page.context.sessions) == 1
+    assert len(page.framenavigated) == 1
+    overrides = [p for m, p in page.context.sessions[0].sent if m == "Emulation.setDeviceMetricsOverride"]
+    assert overrides[-1]["width"] == 820
+    assert overrides[-1]["height"] == 1180
+    assert overrides[-1]["deviceScaleFactor"] == 2
+
+
+async def test_device_custom_requires_width_height(monkeypatch: pytest.MonkeyPatch) -> None:
+    page = _DevPage({"width": 320.0, "height": 640.0, "dpr": 1.0, "x": 0.0, "y": 0.0})
+    brave, _ = _dev_brave(monkeypatch, page)
+    with pytest.raises(BrowserError, match="custom preset requires width and height"):
+        await brave.device(_fake_session(), {"tabId": "t", "preset": "custom"})
+
+
+async def test_device_custom_applies_exact_size(monkeypatch: pytest.MonkeyPatch) -> None:
+    page = _DevPage({"width": 320.0, "height": 640.0, "dpr": 1.0, "x": 0.0, "y": 0.0})
+    brave, _ = _dev_brave(monkeypatch, page)
+    await brave.device(_fake_session(), {"tabId": "t", "preset": "custom", "width": 320, "height": 640})
+    sent = page.context.sessions[0].sent
+    metrics = {
+        "width": 320,
+        "height": 640,
+        "deviceScaleFactor": 1,
+        "mobile": False,
+        "screenWidth": 320,
+        "screenHeight": 640,
+    }
+    assert ("Emulation.setDeviceMetricsOverride", metrics) in sent
+    assert ("Emulation.setTouchEmulationEnabled", {"enabled": False}) in sent
+
+
+async def test_device_reapplies_after_main_frame_navigation(monkeypatch: pytest.MonkeyPatch) -> None:
+    page = _DevPage({"width": 390.0, "height": 844.0, "dpr": 3.0, "x": 0.0, "y": 0.0})
+    brave, _ = _dev_brave(monkeypatch, page)
+    await brave.device(_fake_session(), {"tabId": "t", "preset": "mobile"})
+    assert len(page.framenavigated) == 1
+    assert len(page.loads) == 1
+    metrics = {
+        "width": 390,
+        "height": 844,
+        "deviceScaleFactor": 3,
+        "mobile": True,
+        "screenWidth": 390,
+        "screenHeight": 844,
+    }
+    session = page.context.sessions[0]
+    session.sent.clear()
+    page.framenavigated[0](page.main_frame)
+    await asyncio.sleep(0.01)
+    assert len(page.context.sessions) == 1
+    assert ("Emulation.setDeviceMetricsOverride", metrics) in session.sent
+    session.sent.clear()
+    page.loads[0](page)
+    await asyncio.sleep(0.01)
+    assert ("Emulation.setDeviceMetricsOverride", metrics) in session.sent
+
+
+async def test_device_reapply_recreates_dead_session(monkeypatch: pytest.MonkeyPatch) -> None:
+    page = _DevPage({"width": 390.0, "height": 844.0, "dpr": 3.0, "x": 0.0, "y": 0.0})
+    brave, _ = _dev_brave(monkeypatch, page)
+    await brave.device(_fake_session(), {"tabId": "t", "preset": "mobile"})
+    dead = page.context.sessions[0]
+
+    async def boom(method: str, params: dict[str, Any] | None = None) -> Any:
+        raise RuntimeError("session closed")
+
+    dead.send = boom  # type: ignore[method-assign]
+    page.framenavigated[0](page.main_frame)
+    await asyncio.sleep(0.01)
+    assert len(page.context.sessions) == 2
+    assert brave._device[page]["cdp"] is page.context.sessions[1]  # type: ignore[index]
+    assert any(m == "Emulation.setDeviceMetricsOverride" for m, _ in page.context.sessions[1].sent)
+
+
+async def test_forget_page_drops_device_state(monkeypatch: pytest.MonkeyPatch) -> None:
+    page = _DevPage({"width": 390.0, "height": 844.0, "dpr": 3.0, "x": 0.0, "y": 0.0})
+    brave, _ = _dev_brave(monkeypatch, page)
+    await brave.device(_fake_session(), {"tabId": "t", "preset": "mobile"})
+    await brave._forget_page(_fake_session(), page, "t")  # type: ignore[arg-type]
+    assert page not in brave._device  # type: ignore[comparison-overlap]
+    assert page not in brave._device_hooked  # type: ignore[comparison-overlap]
+    assert page.context.sessions[0].detached is True
+    assert page.framenavigated == []
+    assert page.loads == []

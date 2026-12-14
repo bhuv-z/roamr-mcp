@@ -1,6 +1,6 @@
 # Tools and screenshots
 
-Reference for the 21 `brave_*` tools, how screenshots are sized and saved, and the Sources line. Back to the [README](../README.md).
+Reference for the 23 `brave_*` tools, how screenshots are sized and saved, and the Sources line. Back to the [README](../README.md).
 
 ## Result shape and output protection
 
@@ -13,11 +13,11 @@ Every tool returns its result as a single JSON object per text item. Server-gene
 
 ## Tools
 
-All 21 tools are named `brave_*`.
+All 23 tools are named `brave_*`.
 
-- **Status and tabs:** `brave_status` (reports a short hash of the session key as `session`, the tab count as `tabs`, and the network guard as `networkGuard`, never the raw id), `brave_tabs`, `brave_open`, `brave_close`, `brave_navigate`, `brave_history`. `brave_open` and `brave_navigate` also accept a `file://` absolute path under the allowed roots; see [Local web pages](configuration.md#local-web-pages).
+- **Status and tabs:** `brave_status` (reports a short hash of the session key as `session`, the tab count as `tabs`, and the network guard as `networkGuard`, never the raw id), `brave_tabs`, `brave_open`, `brave_close`, `brave_navigate`, `brave_history`, `brave_device` (emulates a desktop, mobile, tablet or custom viewport on a tab). `brave_open` and `brave_navigate` also accept a `file://` absolute path under the allowed roots; see [Local web pages](configuration.md#local-web-pages).
 - **Search and waiting:** `brave_search`, `brave_wait`
-- **Reading and capture:** `brave_read`, `brave_screenshot`, `brave_save_screenshot`, `brave_trace`
+- **Reading and capture:** `brave_read`, `brave_screenshot`, `brave_save_screenshot`, `brave_errors`, `brave_trace`
 - **Interaction:** `brave_click`, `brave_hover`, `brave_drag`, `brave_key`, `brave_fill`, `brave_upload`
 - **Debug (off by default; the user turns them on with `roamr-mcp debug on`):** `brave_console`, `brave_network`, `brave_eval`. In strict protection mode (the default), these and `brave_upload` are refused even with debug on; switch with `roamr-mcp protection standard`.
 
@@ -61,6 +61,26 @@ In text mode the result adds `hiddenTextRemoved` (characters removed; a lower bo
 
 `brave_wait` takes `tabId`, an optional `frameId`, and exactly one of `text` (at most 200 characters), `selector` (at most 500 characters, plain CSS only) or `networkIdle: true`, with `timeout` between 100 and 30000 ms (default 10000). The `text=`/`xpath=` selector engines and `>>` chaining are rejected. It returns only `{met, waitedMs}` and never page content; `met: false` when the condition did not occur within the timeout is a normal result, not an error. `text` polls the visible text in an isolated world every 500 ms with a page-identity check each poll; `selector` waits for the element to become visible; `networkIdle` waits for network idle. A page change during the wait returns the page-changed error.
 
+### `brave_errors`
+
+`brave_errors` returns console `error`, `pageerror`, and network `failed` or status 400 and above entries, for the current local page only. A page is local when it is a `file://` view on the virtual origin (`https://local.roamr-mcp.invalid`) or when its resolved `ip:port` is in the user's `allow` list (or loopback on an allowlisted port). Any other page is refused: "brave_errors works only on local pages: file views and addresses the user allowed with `roamr-mcp allow`."
+
+Only the main frame's current document is returned. Errors from subframes, remote or local, are dropped, and so are errors from a document before a navigation. It fails closed: an event that cannot be attributed to the main frame's current document is never returned.
+
+The result carries trusted `tabId`, `total` and `origin`; `entries` is page-derived and moves under `untrusted`. A console or pageerror entry is `{type, text}`, with `text` capped at 2000 characters. A network entry is `{method, url, status}` or `{method, url, failed, type}`, and URLs are redacted as in `brave_network`. `limit` (1–100, default 50) pages the last entries. It works with debug off and in strict mode. Entries are scanned by prompt-injection detection.
+
+### `brave_device`
+
+`brave_device` emulates a viewport or device on a tab. `preset` is `desktop` (reset to the real window), `mobile` (390×844, dpr 3, touch, mobile UA), `tablet` (820×1180, dpr 2, touch, tablet UA), or `custom` with `width` and `height` (200–3840, dpr 1, desktop UA, no touch). It uses CDP `Emulation.setDeviceMetricsOverride`, `Emulation.setTouchEmulationEnabled` and `Emulation.setUserAgentOverride`. UA strings come from the running Brave build's own UA (`Browser.getVersion().userAgent`), not hardcoded. The result carries trusted `tabId`, `preset` and `viewport` (the measured CSS width and height after applying).
+
+The emulation lives on a persistent per-tab CDP session and is re-applied after a main-frame navigation, because Chromium resets the metrics override on every navigation. Between the navigation and the re-apply, the page briefly renders at the real window size. `desktop` clears every override and returns the page to the real window size.
+
+Known limits:
+
+- A page without `<meta name="viewport">` renders 980 px wide under `mobile` and `tablet`. That is correct real-mobile behaviour (the 980 px legacy layout width), not a bug. To see the 390 px width, the page must set `<meta name="viewport" content="width=device-width">`.
+- UA Client Hints (`navigator.userAgentData`, the `Sec-CH-UA-*` and `Sec-CH-UA-Mobile` headers) are not overridden by `setUserAgentOverride`; only the classic `navigator.userAgent` string changes.
+- In visible mode the emulated page is drawn smaller inside the real window.
+
 ### Browser or plain fetch
 
 Use the browser tools for pages that need JavaScript, clicks, pagination or "load more", forms, logins or screenshots, for pages that block plain fetching, and when you want to watch a browser. `websearch`, `webfetch` or `curl` are fine for plain search and for static pages and APIs.
@@ -68,6 +88,14 @@ Use the browser tools for pages that need JavaScript, clicks, pagination or "loa
 ### The `screenshot` option
 
 `brave_click`, `brave_hover`, `brave_drag`, `brave_key`, `brave_navigate`, `brave_open` and `brave_history` accept a `screenshot` option. `true` returns a budget-sized screenshot (it fits 1280×720 = 921,600 px, aspect kept); an integer from 320 to 1280 returns a JPEG exactly that width. If a page embeds a blocked site, the action still succeeds, and the result's meta says `"screenshot": "refused: ..."`.
+
+### `brave_screenshot` full page
+
+`brave_screenshot` takes `fullPage` (default `false`). With `true` it captures the whole scrollable page and returns it to the model as a JPEG at quality 80. The output width is the requested `width` (320–1280) when given, otherwise `min(1280, cssWidth × dpr)`, with scale `e = outWidth / cssWidth`. The output height is capped at 4096 px; a taller page is clipped from the top and the result reports `clipped: true` with `pageHeight` in CSS px. A JPEG over 4 MB is re-captured at quality 60 and refused if it is still over 4 MB. `width` is still honoured.
+
+The trusted fields of the `screenshot` result now also include `clipped` and `pageHeight`.
+
+`brave_save_screenshot`'s `fullPage` is unchanged: native resolution, with its own 16384 CSS px and 50 MiB caps.
 
 ### `brave_trace` and sources
 
@@ -77,7 +105,8 @@ Use the browser tools for pages that need JavaScript, clicks, pagination or "loa
 
 - **The page follows the window.** Browser contexts are created with no fixed viewport, so the page fills the real Brave window. In headless mode the Xvfb screen is 1920×1080, and the Brave window is sized (measured and corrected over CDP) so the page content area is 1600×900 CSS pixels.
 - **Screenshots fit a pixel budget.** `brave_screenshot` and the `screenshot` option on the action tools fit a soft budget of 1280×720 = 921,600 px, keep the window's aspect ratio, and never upscale beyond native resolution. By default the effective scale is `e = min(dpr, max(0.75, sqrt(921600 / (cssW × cssH))))`, where `0.75` is the readability floor. With an explicit `width`, `e = min(dpr, width / cssW)`. The image is captured through CDP `clip.scale`, so Chromium re-renders at that scale and no bitmap is resampled. An integer `width` from 320 to 1280 makes the image exactly that width.
-- **Each result reports its size.** Results carry `scale` (output px per CSS px), `viewport` (CSS width/height), `imageWidth` and `imageHeight`.
+- **Full-page capture for the model.** `brave_screenshot` with `fullPage: true` captures the whole scrollable page and returns a JPEG at quality 80. Its width is the requested `width` (320–1280), otherwise `min(1280, cssWidth × dpr)`; its height is capped at 4096 px. A taller page is clipped from the top, with `clipped: true` and `pageHeight` reported in CSS px. A JPEG over 4 MB is re-captured at quality 60, then refused. `brave_save_screenshot` is unchanged: a full-page save is native resolution, with its own 16384 CSS px and 50 MiB caps.
+- **Each result reports its size.** Results carry `scale` (output px per CSS px), `viewport` (CSS width/height), `imageWidth` and `imageHeight`. A full-page `brave_screenshot` also reports `clipped` and `pageHeight`.
 - **Coordinates use the last screenshot.** `brave_click`, `brave_hover` and `brave_drag` take `x` and `y` in the pixel space of the last `brave_screenshot` of that tab; the server divides by that screenshot's `scale`. If no screenshot was taken for the tab, `x` and `y` are CSS pixels. If the window was resized since that screenshot, the server returns "The window was resized; take a new screenshot." The old `screenshotWidth` option is removed.
 - **Reading text from an image.** Screenshots are reliable for layout, prose and numbers. Random codes containing look-alike characters (0/O, 1/l/I, 5/S, 8/B, rn/m) can be misread from an image at any size. Use brave_read for exact strings.
 - **Saving to a file.** `brave_save_screenshot(tabId, path, fullPage=false, width?, overwrite=false)` writes a `.png`, `.jpg` or `.jpeg` file at native resolution (device pixels); an explicit `width` still downscales it, and a full-page capture is native.
