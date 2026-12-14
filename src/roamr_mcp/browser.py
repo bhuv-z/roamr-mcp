@@ -23,7 +23,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal, Protocol, cast
-from urllib.parse import urlsplit, urlunsplit
+from urllib.parse import quote, urlsplit, urlunsplit
 from uuid import uuid4
 from weakref import WeakKeyDictionary
 
@@ -44,6 +44,9 @@ from playwright.async_api import (
     Response,
     Route,
     async_playwright,
+)
+from playwright.async_api import (
+    TimeoutError as PlaywrightTimeoutError,
 )
 
 from roamr_mcp.display import VirtualDisplay
@@ -73,8 +76,18 @@ from roamr_mcp.local_view import (
     virtual_path,
     virtual_url,
 )
-from roamr_mcp.page_scripts import COLLECT, DESCRIBE, SENSITIVE_FOCUS, SOURCE, VISIBLE_TEXT
-from roamr_mcp.search_engines import SEARCH_NOTE, SearchState, bot_check_engine, engine_for, probable_challenge
+from roamr_mcp.page_scripts import COLLECT, DESCRIBE, SEARCH_RESULTS, SENSITIVE_FOCUS, SOURCE, VISIBLE_TEXT
+from roamr_mcp.reader import ArticleError, Reader
+from roamr_mcp.search_engines import (
+    ENGINES,
+    SEARCH_NOTE,
+    SEARCH_TEMPLATES,
+    SearchState,
+    bot_check_engine,
+    engine_for,
+    filter_search_results,
+    probable_challenge,
+)
 from roamr_mcp.settings import Settings, agent_visible, allow_entries, load_settings
 
 _log = logging.getLogger(__name__)
@@ -106,6 +119,28 @@ _FULL_PAGE_MAX_HEIGHT = 16384  # CSS px captured by a full-page screenshot
 _FULL_PAGE_MAX_BYTES = 50 * 1024 * 1024
 _NO_BACK = "No page to go back to."
 _NO_FORWARD = "No page to go forward to."
+
+_WAIT_POLL_MS = 500  # how often a text wait re-reads the visible text
+_WAIT_MIN_MS = 100  # smallest accepted timeout
+_WAIT_MAX_MS = 30000  # largest accepted timeout
+_WAIT_DEFAULT_MS = 10000
+# Playwright selector engines that `selector` must never reach: the css= prefix is forced (see wait()).
+_SELECTOR_ENGINES = (
+    "text=",
+    "text-is=",
+    "xpath=",
+    "id=",
+    "data-testid=",
+    "data-test-id=",
+    "data-test=",
+    "nth=",
+    "first=",
+    "last=",
+    "visible=",
+    "aria=",
+    "role=",
+    "internal:",
+)
 
 _RESOLVE_SECONDS = 5.0
 # Statuses the egress proxy answers with itself: such a document never counts as a loaded private origin.
@@ -294,6 +329,7 @@ class Brave:
         self._shot_scale: WeakKeyDictionary[Page, dict[str, float]] = WeakKeyDictionary()
         self._search = SearchState()  # daemon-wide search throttle and bot-check cool-down
         self._proxy: EgressProxy | None = None
+        self._reader: Reader | None = None  # shared article-extraction worker, started lazily on first use
         self._local_addrs: list[ipaddress.IPv4Address | ipaddress.IPv6Address] = []
         # Hostnames the server itself navigated to that resolved to allowlisted private addresses.
         self._private_hosts: dict[tuple[str, int], set[str]] = {}
@@ -744,6 +780,9 @@ class Brave:
         if display is not None:
             await display.stop()
         await self._stop_proxy()
+        reader, self._reader = self._reader, None
+        if reader is not None:
+            await reader.close()
 
     def _idle_sessions(self) -> list[str]:
         now = time.monotonic()
@@ -993,6 +1032,69 @@ class Brave:
         except Exception:
             return False
 
+    async def _article_reader(self) -> Reader:
+        """The shared article worker, started lazily on first use."""
+        if self._reader is None:
+            self._reader = Reader()
+            await self._reader.start()
+        return self._reader
+
+    async def _read_article(
+        self, sess: _Session, page: Page, frame: Frame, settings: Settings, args: dict[str, Any], tab_id: str
+    ) -> dict[str, Any]:
+        """Article mode: the frame's HTML through the article worker. No controls, no frames."""
+        try:
+            extracted = await frame.evaluate(SOURCE)
+        except Exception:
+            raise BrowserError(CHANGED) from None
+        source_href: str = extracted["href"]
+        html: str = extracted["html"]
+        if not isinstance(source_href, str) or not isinstance(html, str):
+            raise BrowserError(CHANGED)
+        tread = await self._read_text(page, frame)
+        try:
+            if not self._visible(source_href, settings):
+                raise BrowserError(CHANGED)
+            if not self._visible(tread.data["href"], settings):
+                raise BrowserError(CHANGED)
+            if tread.data["href"] != source_href:
+                raise BrowserError(CHANGED)
+            reader = await self._article_reader()
+            try:
+                article = await reader.extract(html, tread.data["text"])
+            except ArticleError as error:
+                raise BrowserError(str(error)) from None
+            body: str = article["body"]
+            limit = min(args.get("maxChars", 6000), _READ_HARD_CAP)
+            char_offset = args.get("charOffset", 0)
+            text = body[char_offset : char_offset + limit]
+            next_char_offset = char_offset + len(text) if char_offset + len(text) < len(body) else None
+            if not await self._text_stable(page, frame, tread):
+                raise BrowserError(CHANGED)
+            if not self.unchanged(page, frame, settings):
+                raise BrowserError(CHANGED)
+            result: dict[str, Any] = {
+                "tabId": tab_id,
+                "frameId": self._id(sess.frames, frame, "frame"),
+                "url": source_href,
+                "charOffset": char_offset,
+                "charsTotal": len(body),
+                "nextCharOffset": next_char_offset,
+                "text": text,
+                "title": str(article.get("title") or ""),
+                "author": str(article.get("author") or ""),
+                "date": str(article.get("date") or ""),
+                "articleHiddenRemoved": article.get("articleHiddenRemoved", 0),
+                **self._bot_check_fields(source_href, html),
+            }
+            if engine_for(source_href) is not None:
+                result["note"] = SEARCH_NOTE
+            return result
+        finally:
+            if tread.cdp is not None:
+                with contextlib.suppress(Exception):
+                    await tread.cdp.detach()
+
     async def read(self, sess: _Session, args: dict[str, Any]) -> dict[str, Any]:
         tab_id: str = args["tabId"]
         frame_id: str | None = args.get("frameId")
@@ -1003,6 +1105,11 @@ class Brave:
         control_filter: str | None = args.get("controlFilter")
         source: bool = args.get("source", False)
         page, frame, settings = await self.frame(sess, tab_id, frame_id)
+        mode = args.get("mode", "text")
+        if mode == "article":
+            if source:
+                raise BrowserError("mode article is incompatible with source:true; use mode text.")
+            return await self._read_article(sess, page, frame, settings, args, tab_id)
         if source:
             try:
                 extracted = await frame.evaluate(SOURCE)
@@ -1156,6 +1263,181 @@ class Brave:
             if tread is not None and tread.cdp is not None:
                 with contextlib.suppress(Exception):
                     await tread.cdp.detach()
+
+    async def wait(self, sess: _Session, args: dict[str, Any]) -> dict[str, Any]:
+        """Wait for visible text (isolated world), a CSS-only selector or network idle; never returns page data."""
+        tab_id: str = args["tabId"]
+        frame_id: str | None = args.get("frameId")
+        text: str | None = args.get("text")
+        selector: str | None = args.get("selector")
+        network_idle: bool = args.get("networkIdle") is True
+        timeout: int = min(max(int(args.get("timeout") or _WAIT_DEFAULT_MS), _WAIT_MIN_MS), _WAIT_MAX_MS)
+        if selector is not None and (selector.startswith(_SELECTOR_ENGINES) or ">>" in selector):
+            raise BrowserError("selector must be plain CSS; engines such as text= and xpath= are not allowed.")
+        page, frame, settings = await self.frame(sess, tab_id, frame_id)
+        started = time.monotonic()
+        met = False
+        if text is not None:
+            deadline = started + timeout / 1000
+            while True:
+                tread = await self._read_text(page, frame)
+                try:
+                    if text in strip_icons(tread.data["text"]):
+                        met = True
+                        break
+                    if not await self._text_stable(page, frame, tread):
+                        raise BrowserError(CHANGED)
+                finally:
+                    if tread.cdp is not None:
+                        with contextlib.suppress(Exception):
+                            await tread.cdp.detach()
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    break
+                await asyncio.sleep(min(_WAIT_POLL_MS / 1000, left))
+        elif selector is not None:
+            handle: ElementHandle | None = None
+            try:
+                handle = await frame.wait_for_selector(f"css={selector}", state="visible", timeout=timeout)
+                met = handle is not None
+            except PlaywrightTimeoutError:
+                met = False
+            finally:
+                if handle is not None:
+                    with contextlib.suppress(Exception):
+                        await handle.dispose()
+        elif network_idle:
+            try:
+                await frame.wait_for_load_state("networkidle", timeout=timeout)
+                met = True
+            except PlaywrightTimeoutError:
+                met = False
+        if not self.unchanged(page, frame, settings):
+            raise BrowserError(CHANGED)
+        return {"met": met, "waitedMs": int((time.monotonic() - started) * 1000)}
+
+    async def _search_extract(self, page: Any) -> dict[str, Any]:
+        """Run SEARCH_RESULTS (isolated world when possible) and keep only results the visible text confirms."""
+        frame = page.main_frame
+        settings = load_settings()
+        if not frame_visible(frame, settings.blocked, None):
+            raise BrowserError(CHANGED)
+        tread = await self._read_text(page, frame)
+        try:
+            if tread.cdp is not None:
+                res = await tread.cdp.send(
+                    "Runtime.evaluate",
+                    {"expression": SEARCH_RESULTS, "contextId": tread.context_id, "returnByValue": True},
+                )
+                value = res.get("result", {}).get("value")
+                if "exceptionDetails" in res or not isinstance(value, dict):
+                    raise BrowserError(CHANGED)
+            else:
+                try:
+                    value = await frame.evaluate(SEARCH_RESULTS)
+                except Exception:
+                    raise BrowserError(CHANGED) from None
+                if not isinstance(value, dict):
+                    raise BrowserError(CHANGED)
+            results_raw = value.get("results")
+            items: list[Any] = results_raw if isinstance(results_raw, list) else []
+            candidates: list[dict[str, str]] = []
+            for item in items:
+                if not isinstance(item, dict):
+                    continue
+                candidates.append(
+                    {
+                        "title": item["title"] if isinstance(item.get("title"), str) else "",
+                        "url": item["url"] if isinstance(item.get("url"), str) else "",
+                        "snippet": item["snippet"] if isinstance(item.get("snippet"), str) else "",
+                    }
+                )
+            if not await self._text_stable(page, frame, tread):
+                raise BrowserError(CHANGED)
+            if not self.unchanged(page, frame, settings):
+                raise BrowserError(CHANGED)
+        finally:
+            if tread.cdp is not None:
+                with contextlib.suppress(Exception):
+                    await tread.cdp.detach()
+        kept, dropped = filter_search_results(candidates, tread.data["text"])
+        return {"results": kept, "hiddenResultsRemoved": dropped}
+
+    async def search(
+        self,
+        sess: Any,
+        args: dict[str, Any],
+        *,
+        session: str,
+        screenshot_dirs: list[str],
+        cwd: str | None,
+        view_dirs: list[str],
+    ) -> dict[str, Any]:
+        """Open engine results pages in turn (at most 3 engines) and return the first page with results."""
+        query = str(args["query"])
+        max_results = int(args.get("maxResults", 8))
+        requested = args.get("engine")
+        first = requested if requested in ENGINES else ENGINES[0]
+        cur = first if not self._search.cooling(first) else self._search.next_engine(first)
+        engines: list[str] = []
+        while cur is not None and len(engines) < 3:
+            engines.append(cur)
+            cur = self._search.next_engine(cur)
+        tried: list[str] = []
+        last_url = ""
+        for engine in engines:
+            tried.append(engine)
+            href = SEARCH_TEMPLATES[engine].replace("<query>", quote(query))
+            last_url = href
+            try:
+                nav = await self.call(
+                    "open",
+                    {"url": href},
+                    session=session,
+                    screenshot_dirs=screenshot_dirs,
+                    cwd=cwd,
+                    view_dirs=view_dirs,
+                )
+            except BrowserError:
+                continue  # the open path already recorded the cool-down and raised the block/refusal message
+            tab_id = nav.get("tabId")
+            page = await self.page(sess, tab_id)
+            extracted = await self._search_extract(page)
+            results = extracted["results"]
+            if results:
+                results = results[:max_results]
+                return {
+                    "tabId": tab_id,
+                    "engine": engine,
+                    "tried": tried,
+                    "count": len(results),
+                    "url": href,
+                    "note": SEARCH_NOTE,
+                    "hiddenResultsRemoved": extracted["hiddenResultsRemoved"],
+                    **self._bot_check_fields(page.url, ""),
+                    "results": results,
+                }
+            if nav.get("botCheck"):
+                self._search.record_bot_check(engine)
+            with contextlib.suppress(Exception):
+                await self.call(
+                    "close",
+                    {"tabId": tab_id},
+                    session=session,
+                    screenshot_dirs=screenshot_dirs,
+                    cwd=cwd,
+                    view_dirs=view_dirs,
+                )
+        return {
+            "tabId": "",
+            "engine": "",
+            "tried": tried,
+            "count": 0,
+            "url": last_url,
+            "note": SEARCH_NOTE,
+            "hiddenResultsRemoved": 0,
+            "results": [],
+        }
 
     async def settle(self, page: _SettlablePage, ms: int = 0) -> None:
         if not ms:
@@ -1490,6 +1772,15 @@ class Brave:
             return await self.tabs(sess)
         if method == "read":
             return await self.read(sess, args)
+        if method == "wait":
+            modes = [args.get("text") is not None, args.get("selector") is not None, args.get("networkIdle") is True]
+            if sum(modes) != 1:
+                raise BrowserError("Give exactly one of text, selector or networkIdle.")
+            return await self.wait(sess, args)
+        if method == "search":
+            return await self.search(
+                sess, args, session=session, screenshot_dirs=screenshot_dirs or [], cwd=cwd, view_dirs=view_dirs
+            )
         if method == "click" and not args.get("ref"):
             before = set(sess.visited)
             tab_id = args["tabId"]
