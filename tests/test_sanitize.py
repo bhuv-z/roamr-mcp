@@ -204,9 +204,12 @@ def test_split_untrusted_structural(
 
 
 def test_read_trusted_gains_detection_fields() -> None:
-    """The extractor's two detection fields pass the read allow-list."""
+    """The extractor's detection and PDF page-count fields pass the read allow-list; page text stays untrusted."""
     assert "hiddenTextRemoved" in _TRUSTED["read"]
     assert "detectionCapped" in _TRUSTED["read"]
+    assert "pdfPages" in _TRUSTED["read"]
+    assert "pdfPagesTruncated" in _TRUSTED["read"]
+    assert "text" not in _TRUSTED["read"]  # page text stays untrusted
 
 
 def test_no_scanned_method_trusts_suspicious_or_warning() -> None:

@@ -34,6 +34,7 @@ from playwright.async_api import (
     BrowserContext,
     CDPSession,
     ConsoleMessage,
+    Dialog,
     Download,
     ElementHandle,
     Error,
@@ -79,6 +80,7 @@ from roamr_mcp.local_view import (
     virtual_url,
 )
 from roamr_mcp.page_scripts import COLLECT, DESCRIBE, SEARCH_RESULTS, SENSITIVE_FOCUS, SOURCE, VISIBLE_TEXT
+from roamr_mcp.pdf import MAX_PDF_BYTES, Pdf, PdfError, PdfTooLarge
 from roamr_mcp.reader import ArticleError, Reader
 from roamr_mcp.search_engines import (
     ENGINES,
@@ -113,6 +115,7 @@ _ERR_REQUESTS_CAP = 1000  # in-flight requests remembered per tab for brave_erro
 _ERR_TEXT_MAX = 2000
 _REF_TTL_MS = 600000
 _REF_CAP = 2000
+_DIALOG_CAP = 20  # dialogs recorded per tab before the oldest is dropped
 
 _IDLE_SECONDS = 900.0  # 15 minutes
 _IDLE_SWEEP_SECONDS = 60.0
@@ -198,6 +201,60 @@ _MEASURE_VIEWPORT = """() => {
     y: vv ? vv.pageTop : window.scrollY,
   };
 }"""
+
+# Isolated-world fetch of the current document for PDF reading: the page's own world can override fetch,
+# so this only ever runs in a CDP isolated world. CAP is MAX_PDF_BYTES, interpolated at import; the
+# streamed read cancels the reader as soon as the cumulative size passes the cap.
+_PDF_FETCH_JS = """(async () => {
+  const CAP = __CAP__;
+  let res;
+  try {
+    res = await fetch(location.href, {credentials: "same-origin", cache: "force-cache"});
+  } catch (e) {
+    return {error: "fetch-failed"};
+  }
+  if (!res.ok) return {error: "fetch-failed"};
+  const declared = Number(res.headers.get("Content-Length"));
+  if (Number.isFinite(declared) && declared > CAP) return {error: "too-large"};
+  const chunks = [];
+  let total = 0;
+  try {
+    if (res.body) {
+      const reader = res.body.getReader();
+      for (;;) {
+        const part = await reader.read();
+        if (part.done) break;
+        chunks.push(part.value);
+        total += part.value.length;
+        if (total > CAP) {
+          await reader.cancel().catch(() => {});
+          return {error: "too-large"};
+        }
+      }
+    } else {
+      const buffer = new Uint8Array(await res.arrayBuffer());
+      if (buffer.byteLength > CAP) return {error: "too-large"};
+      chunks.push(buffer);
+      total = buffer.byteLength;
+    }
+  } catch (e) {
+    return {error: "fetch-failed"};
+  }
+  const data = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    data.set(chunk, offset);
+    offset += chunk.length;
+  }
+  let binary = "";
+  for (let i = 0; i < data.length; i += 0x8000) {
+    binary += String.fromCharCode.apply(null, data.subarray(i, i + 0x8000));
+  }
+  return {base64: btoa(binary)};
+})()""".replace("__CAP__", str(MAX_PDF_BYTES))
+
+# seconds; bounds the in-page PDF fetch (CDP awaitPromise is not bounded by the evaluate timeout)
+_PDF_FETCH_TIMEOUT = 35.0
 
 
 def _effective_scale(width: int | None, css_width: float, css_height: float, dpr: float) -> float:
@@ -332,6 +389,7 @@ class _Session:
     refs: dict[str, dict[str, Any]] = field(default_factory=dict)  # ref -> element/handle entry
     opened: set[Page] = field(default_factory=set)
     logs: WeakKeyDictionary[Page, dict[str, list[dict[str, Any]]]] = field(default_factory=WeakKeyDictionary)
+    dialogs: WeakKeyDictionary[Page, list[dict[str, Any]]] = field(default_factory=WeakKeyDictionary)
     first_navigation: bool = True
     last_used: float = 0.0  # time.monotonic()
     tab_use: dict[Page, float] = field(default_factory=dict)  # Page -> last-used monotonic ts (plain dict)
@@ -372,6 +430,28 @@ def _coerce(value: Any) -> dict[str, Any]:
     }
 
 
+async def _pdf_identity(cdp: CDPSession, context_id: Any) -> Any:
+    """Read ``{href, docId}`` of the current document in the given isolated world (same probe as _text_stable)."""
+    res = await cdp.send(
+        "Runtime.evaluate",
+        {
+            "expression": "({href: location.href, docId: performance.timeOrigin})",
+            "contextId": context_id,
+            "returnByValue": True,
+        },
+    )
+    return res.get("result", {}).get("value")
+
+
+async def _settle_dialog(dialog: Dialog, accept: bool) -> None:
+    """Accept or dismiss a dialog, swallowing the error when the page closed first."""
+    with contextlib.suppress(Exception):
+        if accept:
+            await dialog.accept()
+        else:
+            await dialog.dismiss()
+
+
 class Brave:
     def __init__(self, *, headless: bool) -> None:
         self.headless = headless
@@ -394,6 +474,7 @@ class Brave:
         self._search = SearchState()  # daemon-wide search throttle and bot-check cool-down
         self._proxy: EgressProxy | None = None
         self._reader: Reader | None = None  # shared article-extraction worker, started lazily on first use
+        self._pdf: Pdf | None = None  # shared PDF worker, started lazily on first use
         self._local_addrs: list[ipaddress.IPv4Address | ipaddress.IPv6Address] = []
         # Hostnames the server itself navigated to that resolved to allowlisted private addresses.
         self._private_hosts: dict[tuple[str, int], set[str]] = {}
@@ -403,6 +484,9 @@ class Brave:
         self._loaded: WeakKeyDictionary[Page, tuple[str, str, int] | None] = WeakKeyDictionary()
         # Per tab: the CDP error watcher behind brave_errors (weak-keyed so closed pages are released).
         self._err_watch: WeakKeyDictionary[Page, _ErrState] = WeakKeyDictionary()
+        # Per tab: True when the main-frame document was served as application/pdf. Overwritten on every
+        # main-frame navigation, so a non-PDF navigation clears it.
+        self._pdf_doc: WeakKeyDictionary[Page, bool] = WeakKeyDictionary()
 
     def _bot_check_fields(self, url: str, text: str = "", status: int | None = None) -> dict[str, Any]:
         """Result fields flagging a bot check (and recording the cool-down), or ``{}``."""
@@ -750,6 +834,7 @@ class Brave:
             return
         log: dict[str, list[dict[str, Any]]] = {"console": [], "network": []}
         sess.logs[page] = log
+        sess.dialogs[page] = []
 
         def push(list_: list[dict[str, Any]], entry: dict[str, Any]) -> None:
             list_.append({"at": datetime.now(UTC).isoformat(), **entry})
@@ -768,6 +853,8 @@ class Brave:
                 if request.is_navigation_request() and request.frame is page.main_frame:
                     served = response.status not in _PROXY_STATUSES and not 300 <= response.status < 400
                     self._loaded[page] = _endpoint(request.url) if served else None
+                    content_type = (response.headers.get("content-type") or "").split(";", 1)[0].strip().lower()
+                    self._pdf_doc[page] = served and content_type == "application/pdf"
             push(
                 log["network"],
                 {
@@ -801,12 +888,21 @@ class Brave:
         def on_close(_page: Page) -> None:
             self._track_origin(page, None)
 
+        def on_dialog(dialog: Dialog) -> None:
+            list_ = sess.dialogs[page]
+            list_.append({"type": dialog.type, "message": dialog.message[:500], "at": datetime.now(UTC).isoformat()})
+            if len(list_) > _DIALOG_CAP:
+                del list_[0]
+            # never type into a prompt; only alert and beforeunload are accepted
+            asyncio.create_task(_settle_dialog(dialog, dialog.type in ("alert", "beforeunload")))  # noqa: RUF006
+
         page.on("console", on_console)
         page.on("pageerror", on_pageerror)
         page.on("response", on_response)
         page.on("requestfailed", on_requestfailed)
         page.on("framenavigated", on_framenavigated)
         page.on("close", on_close)
+        page.on("dialog", on_dialog)
 
     async def _watch_errors_quiet(self, sess: _Session, page: Page) -> None:
         with contextlib.suppress(Exception):
@@ -1180,6 +1276,9 @@ class Brave:
         reader, self._reader = self._reader, None
         if reader is not None:
             await reader.close()
+        pdf, self._pdf = self._pdf, None
+        if pdf is not None:
+            await pdf.close()
 
     def _idle_sessions(self) -> list[str]:
         now = time.monotonic()
@@ -1440,6 +1539,13 @@ class Brave:
             await self._reader.start()
         return self._reader
 
+    async def _pdf_client(self) -> Pdf:
+        """The shared PDF worker, started lazily on first use."""
+        if self._pdf is None:
+            self._pdf = Pdf()
+            await self._pdf.start()
+        return self._pdf
+
     async def _read_article(
         self, sess: _Session, page: Page, frame: Frame, settings: Settings, args: dict[str, Any], tab_id: str
     ) -> dict[str, Any]:
@@ -1496,6 +1602,109 @@ class Brave:
                 with contextlib.suppress(Exception):
                     await tread.cdp.detach()
 
+    async def _read_pdf(
+        self,
+        sess: _Session,
+        page: Page,
+        frame: Frame,
+        settings: Settings,
+        args: dict[str, Any],
+        tab_id: str,
+        char_offset: int,
+        limit: int,
+    ) -> dict[str, Any]:
+        """PDF mode: fetch the document bytes in an isolated world, extract text with the PDF worker.
+
+        No controls, no frames: only the paged text plus the page-count fields.
+        """
+        cdp: CDPSession | None = None
+        try:
+            try:
+                cdp = await page.context.new_cdp_session(page)
+                tree = await cdp.send("Page.getFrameTree")
+                frame_id = tree["frameTree"]["frame"]["id"]
+                world = await cdp.send("Page.createIsolatedWorld", {"frameId": frame_id, "worldName": "roamr-pdf"})
+                context_id = world["executionContextId"]
+                before = await _pdf_identity(cdp, context_id)
+                res = await asyncio.wait_for(
+                    cdp.send(
+                        "Runtime.evaluate",
+                        {
+                            "expression": _PDF_FETCH_JS,
+                            "contextId": context_id,
+                            "returnByValue": True,
+                            "awaitPromise": True,
+                        },
+                    ),
+                    timeout=_PDF_FETCH_TIMEOUT,
+                )
+                value = res.get("result", {}).get("value")
+                after = await _pdf_identity(cdp, context_id)
+            except TimeoutError:
+                raise BrowserError("Reading the PDF timed out.") from None
+            except Exception:
+                raise BrowserError(CHANGED) from None
+            if before != after:
+                raise BrowserError(CHANGED)
+            if not isinstance(value, dict):
+                raise BrowserError(CHANGED)
+            error = value.get("error")
+            if error == "too-large":
+                raise BrowserError("PDF too large to read (over 20 MB).")
+            if error is not None:
+                raise BrowserError(CHANGED)  # a hostile page returned junk
+            encoded = value.get("base64")
+            if not isinstance(encoded, str):
+                raise BrowserError(CHANGED)
+            try:
+                data = base64.b64decode(encoded)
+            except Exception:
+                raise BrowserError(CHANGED) from None
+            if len(data) > MAX_PDF_BYTES:
+                raise BrowserError("PDF too large to read (over 20 MB).")  # defense in depth
+            pdf = await self._pdf_client()
+            try:
+                article = await pdf.extract(data)
+            except PdfTooLarge:
+                raise BrowserError("PDF too large to read (over 20 MB).") from None
+            except PdfError as error:
+                raise BrowserError(str(error)) from None
+            try:
+                final = await _pdf_identity(cdp, context_id)
+            except Exception:
+                raise BrowserError(CHANGED) from None
+            if final != after:
+                raise BrowserError(CHANGED)
+            full: str = article["text"]
+            text = full[char_offset : char_offset + limit]
+            next_char_offset = char_offset + len(text) if char_offset + len(text) < len(full) else None
+            if not self.unchanged(page, frame, settings):
+                raise BrowserError(CHANGED)
+            return {
+                "tabId": tab_id,
+                "frameId": self._id(sess.frames, frame, "frame"),
+                "url": page.url,
+                "charOffset": char_offset,
+                "charsTotal": len(full),
+                "nextCharOffset": next_char_offset,
+                "pdfPages": int(article["pdfPages"]),
+                "pdfPagesTruncated": bool(article["pdfPagesTruncated"]),
+                "text": text,
+                "title": str(article["title"]),
+            }
+        finally:
+            if cdp is not None:
+                with contextlib.suppress(Exception):
+                    await cdp.detach()
+
+    def _drain_dialogs(self, sess: _Session, page: Page, result: dict[str, Any]) -> dict[str, Any]:
+        """Move the tab's pending dialogs into the result as ``dialogs`` (omitted when empty), then clear them."""
+        pending = sess.dialogs.get(page)
+        if pending:
+            result["dialogs"] = list(pending)
+            pending.clear()
+        return result
+
     async def read(self, sess: _Session, args: dict[str, Any]) -> dict[str, Any]:
         tab_id: str = args["tabId"]
         frame_id: str | None = args.get("frameId")
@@ -1507,10 +1716,17 @@ class Brave:
         source: bool = args.get("source", False)
         page, frame, settings = await self.frame(sess, tab_id, frame_id)
         mode = args.get("mode", "text")
+        is_pdf = frame is page.main_frame and bool(self._pdf_doc.get(page, False))
+        if is_pdf:
+            if mode == "article" or source:
+                raise BrowserError("This page is a PDF; use mode text (article and source are not supported for PDFs).")
+            pdf_result = await self._read_pdf(sess, page, frame, settings, args, tab_id, char_offset, limit)
+            return self._drain_dialogs(sess, page, pdf_result)
         if mode == "article":
             if source:
                 raise BrowserError("mode article is incompatible with source:true; use mode text.")
-            return await self._read_article(sess, page, frame, settings, args, tab_id)
+            article_result = await self._read_article(sess, page, frame, settings, args, tab_id)
+            return self._drain_dialogs(sess, page, article_result)
         if source:
             try:
                 extracted = await frame.evaluate(SOURCE)
@@ -1550,7 +1766,7 @@ class Brave:
             }
             if engine_for(source_href) is not None:
                 source_result["note"] = SEARCH_NOTE
-            return source_result
+            return self._drain_dialogs(sess, page, source_result)
         tread: _TextRead | None = None
         tread = await self._read_text(page, frame)
         try:
@@ -1654,7 +1870,7 @@ class Brave:
                     await self._log_probable(page, href)
             if engine_for(href) is not None:
                 read_result["note"] = SEARCH_NOTE
-            return read_result
+            return self._drain_dialogs(sess, page, read_result)
         finally:
             for control in controls:
                 with contextlib.suppress(Exception):
@@ -1715,7 +1931,7 @@ class Brave:
                 met = False
         if not self.unchanged(page, frame, settings):
             raise BrowserError(CHANGED)
-        return {"met": met, "waitedMs": int((time.monotonic() - started) * 1000)}
+        return self._drain_dialogs(sess, page, {"met": met, "waitedMs": int((time.monotonic() - started) * 1000)})
 
     async def _search_extract(self, page: Any) -> dict[str, Any]:
         """Run SEARCH_RESULTS (isolated world when possible) and keep only results the visible text confirms."""
@@ -2258,7 +2474,7 @@ class Brave:
                 click_count=args.get("clickCount") or 1,
             )
             await self.settle(target["page"], args.get("wait") or 0)
-            return await self._attach_screenshot(
+            coord_result = await self._attach_screenshot(
                 target["page"],
                 {
                     "clicked": True,
@@ -2270,6 +2486,7 @@ class Brave:
                 args.get("screenshot"),
                 session=session,
             )
+            return self._drain_dialogs(sess, target["page"], coord_result)
         if method == "click":
             before = set(sess.visited)
             tab_id = args["tabId"]
@@ -2301,19 +2518,21 @@ class Brave:
                     result["checked"] = after["checked"]
                 result["visited"] = self._new_visits(sess, before)
                 result.update(self._bot_check_fields(page.url))
-                return await self._attach_screenshot(page, result, args.get("screenshot"), session=session)
+                settled = await self._attach_screenshot(page, result, args.get("screenshot"), session=session)
+                return self._drain_dialogs(sess, page, settled)
             await element.click(
                 timeout=8000,
                 button=args.get("button") or "left",
                 click_count=args.get("clickCount") or 1,
             )
             await self.settle(page, args.get("wait") or 0)
-            return await self._attach_screenshot(
+            result = await self._attach_screenshot(
                 page,
                 {"clicked": True, "visited": self._new_visits(sess, before), **self._bot_check_fields(page.url)},
                 args.get("screenshot"),
                 session=session,
             )
+            return self._drain_dialogs(sess, page, result)
         if method == "hover":
             tab_id = args["tabId"]
             target = await self.point(sess, tab_id, args)
@@ -2322,9 +2541,10 @@ class Brave:
             else:
                 await target["page"].mouse.move(target["x"], target["y"])
             await self.settle(target["page"], args.get("wait") or 300)
-            return await self._attach_screenshot(
+            result = await self._attach_screenshot(
                 target["page"], {"hovered": True}, args.get("screenshot"), session=session
             )
+            return self._drain_dialogs(sess, target["page"], result)
         if method == "drag":
             tab_id = args["tabId"]
             from_target = await self.point(
@@ -2351,9 +2571,10 @@ class Brave:
             await mouse.move(to_target["x"], to_target["y"], steps=15)
             await mouse.up()
             await self.settle(from_target["page"], args.get("wait") or 300)
-            return await self._attach_screenshot(
+            result = await self._attach_screenshot(
                 from_target["page"], {"dragged": True}, args.get("screenshot"), session=session
             )
+            return self._drain_dialogs(sess, from_target["page"], result)
         if method == "key":
             keys = args.get("keys") or []
             text = args.get("text")
@@ -2381,7 +2602,7 @@ class Brave:
             for key in keys:
                 await page.keyboard.press(key)
             await self.settle(page, args.get("wait") or 0)
-            return await self._attach_screenshot(
+            result = await self._attach_screenshot(
                 page,
                 {
                     "pressed": len(keys),
@@ -2392,6 +2613,7 @@ class Brave:
                 args.get("screenshot"),
                 session=session,
             )
+            return self._drain_dialogs(sess, page, result)
         if method == "errors":
             return await self.errors(sess, args)
         if method == "device":
@@ -2446,7 +2668,7 @@ class Brave:
             if self._strict() and await self._sensitive(page, cast("Frame", sess.refs[args["ref"]]["frame"]), element):
                 raise RefusedError(STRICT_SENSITIVE)
             await element.fill(args["text"], timeout=8000)
-            return {"filled": True}
+            return self._drain_dialogs(sess, page, {"filled": True})
         if method == "upload":
             element = await self.element(sess, args["tabId"], args["ref"], True)
             if not await element.evaluate("e => e.matches('input[type=file]')"):
@@ -2546,7 +2768,8 @@ class Brave:
             }
             if closed is not None:
                 nav_result["closedTab"] = closed
-            return await self._attach_screenshot(page, nav_result, args.get("screenshot"), session=session)
+            result = await self._attach_screenshot(page, nav_result, args.get("screenshot"), session=session)
+            return self._drain_dialogs(sess, page, result)
         if method == "close":
             page = await self.page(sess, args["tabId"])
             if page not in sess.opened:
@@ -2581,7 +2804,7 @@ class Brave:
             refused = self._refused_page(page.url, status, refusals_before, nav_started)
             if refused is not None:
                 raise refused
-            return await self._attach_screenshot(
+            result = await self._attach_screenshot(
                 page,
                 {
                     "tabId": tab_id,
@@ -2592,6 +2815,7 @@ class Brave:
                 args.get("screenshot"),
                 session=session,
             )
+            return self._drain_dialogs(sess, page, result)
         if method == "trace":
             entries = args.get("entries") or []
             accepted: list[dict[str, str]] = []
