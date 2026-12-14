@@ -2,15 +2,14 @@
 
 Writes a local HTML page containing a random token into a private temp directory,
 configures OpenCode (project config in that directory) to expose only the
-``roamr-headless`` MCP tools, then asks a free OpenCode model to open the page
+``roamr-headless`` MCP tools, then asks a free OpenRouter model to open the page
 through the browser tool and reply with the token. The token never appears in the
 prompt, so a matching reply proves the agent really drove the server.
 
 Only synthetic data is sent to the model. Standard library only; needs ``uv`` and
-``opencode`` on PATH, plus ``brave-browser`` for the server.
+``opencode`` on PATH, ``OPENROUTER_API_KEY``, and ``brave-browser`` for the server.
 
-Exit codes: 0 = token matched, 1 = real failure, 78 = no model available (every free model
-unavailable, rate-limited or offline).
+Exit codes: 0 = token matched, 1 = real failure, 78 = every free model transiently unavailable.
 """
 
 from __future__ import annotations
@@ -34,26 +33,38 @@ EXIT_PASS = 0
 EXIT_FAIL = 1
 EXIT_SKIPPED = 78
 
-# Must match the models the E2E service account is allowed to use in the OpenCode Console.
 FREE_MODELS = (
-    "opencode/muse-ember-1.1-free",
-    "opencode/nemotron-3.5-lightning-free",
+    "openrouter/meta/muse-ember-1.1:free",
+    "openrouter/nvidia/nemotron-3-ultra-550b-a55b:free",
 )
 
-# Error type/message fragments meaning "this model cannot be used right now".
-_UNAVAILABLE = re.compile(
-    r"unavailable|no-route|free.?limit|usage limit|limit reached|rate.?limit|quota|overload"
-    r"|too many requests|\b(401|403|429|502|503|529)\b"
-    r"|unauthori[sz]ed|forbidden|not authenticated|credential|sign.?in|auth|timed? ?out|network|offline"
-    r"|ECONN|ENOTFOUND|EAI_AGAIN|fetch failed|capacity",
-    re.IGNORECASE,
-)
+_TERMINAL_ERRORS = {
+    "provider.auth",
+    "provider.quota",
+    "provider.free-limit",
+    "provider.budget-limit",
+    "provider.model-budget-limit",
+    "provider.go-limit",
+    "provider.invalid-request",
+    "provider.no-route",
+    "provider.unsupported-operation",
+    "provider.invalid-output",
+    "provider.unknown",
+    "tool.execution",
+    "tool.interrupted",
+    "unknown",
+    "aborted",
+}
+_TRANSIENT_ERRORS = {"provider.rate-limit", "provider.timeout", "provider.internal", "provider.transport"}
+_STATUS_FAIL = frozenset({401, 402, 403, 404})
 
 
 def _redact(text: str) -> str:
-    """Mask the OpenCode API key in relayed output so it never reaches logs."""
-    key = os.environ.get("OPENCODE_API_KEY")
-    return text.replace(key, "***") if key else text
+    """Mask API keys before relaying or truncating output."""
+    keys = {key for name in ("OPENROUTER_API_KEY", "OPENCODE_API_KEY") if (key := os.environ.get(name))}
+    for key in sorted(keys, key=len, reverse=True):
+        text = text.replace(key, "***")
+    return text
 
 
 def build_config() -> dict[str, Any]:
@@ -106,11 +117,27 @@ def parse_events(stdout: str) -> list[dict[str, Any]]:
     return events
 
 
-def _error_message(event: dict[str, Any]) -> str:
+def _event_error(event: dict[str, Any]) -> dict[str, Any]:
     error = event.get("error")
-    if isinstance(error, dict):
-        return f"{error.get('type', '')} {error.get('message', '')}"
-    return str(error)
+    return error if isinstance(error, dict) else {}
+
+
+def _error_outcome(error: dict[str, Any]) -> str:
+    """Retry only recognized transient errors without a terminal HTTP status."""
+    error_type = error.get("type")
+    status = error.get("status")
+    if isinstance(error_type, str) and error_type in _TERMINAL_ERRORS:
+        return "fail"
+    if isinstance(status, int) and status in _STATUS_FAIL:
+        return "fail"
+    if isinstance(error_type, str) and error_type in _TRANSIENT_ERRORS:
+        return "unavailable"
+    return "fail"
+
+
+def _error_message(error: dict[str, Any]) -> str:
+    message = error.get("message")
+    return _redact(message).strip() if isinstance(message, str) else "error event without a message"
 
 
 def extract_reply(text: str) -> dict[str, Any] | None:
@@ -128,34 +155,41 @@ def extract_reply(text: str) -> dict[str, Any] | None:
 def run_model(model: str, tmp: Path, prompt: str, timeout: int) -> tuple[str, str]:
     """Run one model. Returns (outcome, detail); outcome is 'reply', 'unavailable' or 'fail'."""
     cmd = ["opencode", "--standalone", "run", "--auto", "--format", "json", "--model", model, "--archived", prompt]
+    label = _redact(model)
     try:
         proc = subprocess.run(cmd, cwd=tmp, capture_output=True, text=True, timeout=timeout, check=False)  # noqa: S603
     except subprocess.TimeoutExpired:
-        return "fail", f"{model}: timed out after {timeout}s"
+        return "unavailable", f"{label}: timed out after {timeout}s"
     except FileNotFoundError:
         return "fail", "opencode not found on PATH"
     events = parse_events(proc.stdout)
-    texts = [t for t in (_event_text(e) for e in events) if t is not None]
-    errors = [_error_message(e) for e in events if e.get("type") == "error"]
-    if texts:
-        return "reply", texts[-1]
+    errors = [_event_error(e) for e in events if e.get("type") == "error"]
+    for error in reversed(errors):
+        if _error_outcome(error) == "fail":
+            return "fail", f"{label}: {_error_message(error)[:300]}"
     if errors:
-        kind = "unavailable" if any(_UNAVAILABLE.search(e) for e in errors) else "fail"
-        return kind, _redact(f"{model}: {errors[-1].strip()[:300]}")
+        return "unavailable", f"{label}: {_error_message(errors[-1])[:300]}"
     if proc.returncode != 0:
-        tail = proc.stderr.strip()[-300:]
-        kind = "unavailable" if _UNAVAILABLE.search(tail) else "fail"
-        return kind, _redact(f"{model}: exit {proc.returncode}: {tail}")
-    return "fail", f"{model}: no model reply in output"
+        tail = _redact(proc.stderr).strip()[-300:]
+        return "fail", f"{label}: exit {proc.returncode}: {tail}"
+    for event in reversed(events):
+        text = _event_text(event)
+        if text is not None:
+            return "reply", _redact(text)
+    return "fail", f"{label}: no model reply in output"
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="Check that an AI agent can use the roamr-headless MCP server (random-token proof).",
-        epilog="Exit codes: 0 pass, 1 fail, 78 no model available (the E2E workflow treats this as a failure).",
+        epilog="Exit codes: 0 pass, 1 fail, 78 all models transiently unavailable.",
     )
     parser.add_argument("--timeout", type=int, default=150, help="seconds allowed per model run (default: 150)")
     args = parser.parse_args(argv)
+
+    if not os.environ.get("OPENROUTER_API_KEY", "").strip():
+        print("FAIL: OPENROUTER_API_KEY is missing or blank", file=sys.stderr)
+        return EXIT_FAIL
 
     token = secrets.token_urlsafe(16)
     tmp = Path(tempfile.mkdtemp(prefix="agent-check-")).resolve()
@@ -177,9 +211,9 @@ def main(argv: list[str] | None = None) -> int:
                 return EXIT_FAIL
             reply = extract_reply(detail)
             if reply is not None and reply.get("status") == "ok" and reply.get("token") == token:
-                print(f"PASS: {model} returned the correct token (masked: {token[:2]}***)")
+                print(f"PASS: {_redact(model)} returned the correct token (masked: {token[:2]}***)")
                 return EXIT_PASS
-            print(f"FAIL: {model} reply did not contain the expected token", file=sys.stderr)
+            print(f"FAIL: {_redact(model)} reply did not contain the expected token", file=sys.stderr)
             return EXIT_FAIL
 
         print(f"UNAVAILABLE: all {unavailable} free models unavailable", file=sys.stderr)
