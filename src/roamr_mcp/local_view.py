@@ -29,6 +29,7 @@ WEB_EXTENSIONS = (
     ".ico",
     ".woff",
     ".woff2",
+    ".pdf",
 )
 
 VIEW_DENIED = "File not available for viewing."
@@ -47,6 +48,7 @@ _CONTENT_TYPES = {
     ".ico": "image/x-icon",
     ".woff": "font/woff",
     ".woff2": "font/woff2",
+    ".pdf": "application/pdf",
 }
 
 _DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
