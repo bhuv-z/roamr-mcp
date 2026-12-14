@@ -9,10 +9,12 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import getpass
 import json
 import os
 import re
 import sys
+import warnings
 from collections.abc import AsyncIterator
 from typing import Annotated, Any, Literal
 from urllib.parse import urlsplit
@@ -32,6 +34,7 @@ from roamr_mcp.search_engines import engine_for
 from roamr_mcp.settings import load_settings
 
 _LOST = "Lost the local Brave connection; try again."
+_HANDOFF_VISIBLE = "Hand-off needs the visible browser (roamr-visible)."
 
 # Fixed rejection text for invalid tool URLs; never echoes the rejected value.
 _INVALID_URL = "Invalid URL."
@@ -178,17 +181,20 @@ _USAGE = (
     "Usage: roamr-mcp [(no args) MCP server | --headless | --stop | "
     "block [add <domain> | remove <domain>] | allow [<host:port> | --list] | "
     "disallow <host:port> | debug [on | off] | protection [strict | standard] "
-    "| audit [on | off] | datamark [on | off]]\n"
+    "| audit [on | off] | datamark [on | off] | done [<handoffId>]]\n"
 )
 
 _INSTRUCTIONS = (
-    "Tools (23): brave_status (daemon/connection), brave_tabs (list tabs), brave_open (open a URL in a new tab), "
+    "Tools (24): brave_status (daemon/connection), brave_tabs (list tabs), brave_open (open a URL in a new tab), "
     "brave_close (close your own tab), brave_navigate (navigate a tab), brave_history (back/forward/reload), "
     "brave_read (visible text and controls; with source:true, the live DOM as HTML), "
     "brave_search (search the web via an engine's results page), "
     "brave_wait (wait for text, a visible selector or network idle), brave_screenshot, "
     "brave_device (viewport/device emulation), "
     "brave_errors (local-page console and network errors), "
+    "brave_handoff (visible mode only: start opens `url` (or the current URL of `tabId`, that tab is not touched "
+    "and stays usable) in a NEW isolated browser context — fresh cookies, no other tabs — and asks the human "
+    "to do a step you cannot (login, CAPTCHA, 2FA); the source tab is unchanged), "
     "brave_save_screenshot, brave_trace (record visited URLs for the Sources line), brave_click, brave_hover, "
     "brave_drag, brave_key, brave_fill, brave_upload, and the debug tools brave_console, brave_network, brave_eval "
     "(off unless the user switches them on). "
@@ -355,7 +361,7 @@ class _Client:
 
 
 def build_server(headless: bool) -> MCPServer:
-    """Build an ``MCPServer`` registered with the 23 brave_* tools."""
+    """Build an ``MCPServer`` registered with the 24 brave_* tools."""
     client = _Client(headless=headless, api_version=API_VERSION)
     screenshot_dirs = _screenshot_dirs()
     view_dirs = _view_dirs()
@@ -1025,11 +1031,104 @@ def build_server(headless: bool) -> MCPServer:
         brave_device,
     )
 
+    async def brave_handoff(
+        action: Literal["start", "status", "cancel"],
+        ctx: Context,
+        url: str | None = None,
+        tabId: _TabId | None = None,
+        reason: Annotated[str, Field(min_length=1, max_length=200)] | None = None,
+        handoffId: Annotated[str, Field(min_length=1, max_length=64)] | None = None,
+        timeoutMinutes: Annotated[int, Field(ge=1, le=30)] | None = None,
+    ) -> CallToolResult:
+        if headless:
+            return CallToolResult(content=[TextContent(type="text", text=_HANDOFF_VISIBLE)], is_error=True)
+        missing = (reason is None or (url is None and tabId is None)) if action == "start" else handoffId is None
+        if missing:
+            return CallToolResult(
+                content=[
+                    TextContent(
+                        type="text",
+                        text="start needs reason and url or tabId; status and cancel need handoffId.",
+                    )
+                ],
+                is_error=True,
+            )
+        if url is not None:
+            try:
+                validate_url(url)
+            except ValueError:
+                return CallToolResult(content=[TextContent(type="text", text=_INVALID_URL)], is_error=True)
+        return await forward(
+            "handoff",
+            {
+                "action": action,
+                "url": url,
+                "tabId": tabId,
+                "reason": reason,
+                "handoffId": handoffId,
+                "timeoutMinutes": timeoutMinutes,
+            },
+            session=session_key(ctx),
+        )
+
+    tool(
+        "brave_handoff",
+        "handoff",
+        (
+            "Visible browser only. start: opens `url` (default: the current URL of `tabId`; that tab is not touched "
+            "and stays usable) in a NEW isolated browser context (fresh cookies, no other tabs) and asks the human "
+            "to do a step you cannot (login, CAPTCHA, 2FA) for `reason` (max 200 chars). Returns handoffId, status "
+            "waiting and expiresAt (timeoutMinutes, default 10, max 30). The hand-off tab and any popups are "
+            "invisible to every tool. The human finishes with `roamr-mcp done <handoffId>`; you never see the "
+            "completion code. status: poll with handoffId (waiting, done, cancelled or expired); it returns at "
+            "once. When done, status returns the new `tabId`: continue in that tab; its login stays in that tab's "
+            "context only, your other tabs do not get it. If adoption closed another tab to make room, status "
+            "also returns its `evictedTabId`. cancel: ends it and closes the hand-off tab. Cancel, "
+            "expiry, five wrong codes or a closed hand-off window close the tab and it is never given to you."
+        ),
+        False,
+        brave_handoff,
+    )
+
     return server
 
 
 def _run_server(headless: bool) -> None:
     build_server(headless=headless).run("stdio")
+
+
+def _done(args: list[str]) -> int:
+    """``roamr-mcp done [<handoffId>]``: list active hand-offs, or complete one with the code typed by the human."""
+    try:
+        if not args:
+            for item in asyncio.run(bridge.handoff_list(headless=False)):
+                print(clean_text(f"{item.get('handoffId')}  {item.get('origin')}  expires {item.get('expiresAt')}")[0])
+            return 0
+        if len(args) != 1:
+            print(_USAGE, file=sys.stderr, end="")
+            return 1
+        if not sys.stdin.isatty():
+            print("roamr-mcp done needs an interactive terminal: the code is typed by you.", file=sys.stderr)
+            return 1
+        code = ""
+        try:
+            with warnings.catch_warnings():
+                warnings.simplefilter("error", getpass.GetPassWarning)  # echoing fallback: fail closed
+                code = getpass.getpass("Completion code: ")
+            if not code.strip():
+                print("No code given.", file=sys.stderr)
+                return 1
+            asyncio.run(bridge.handoff_done(headless=False, handoff_id=args[0], code=code))
+        except (getpass.GetPassWarning, EOFError, KeyboardInterrupt):
+            print("Could not read the code without echo; nothing was sent.", file=sys.stderr)
+            return 1
+        finally:
+            code = ""
+    except bridge.BridgeError as error:
+        print(clean_text(str(error))[0], file=sys.stderr)
+        return 1
+    print("Hand-off complete; the agent has the tab back.")
+    return 0
 
 
 def main() -> None:
@@ -1042,6 +1141,8 @@ def main() -> None:
         asyncio.run(bridge.serve(headless=headless, api_version=API_VERSION, browser=Brave(headless=headless)))
     elif "--stop" in argv:
         print(json.dumps(asyncio.run(bridge.stop_daemon(headless=headless))))
+    elif argv and argv[0] == "done":
+        sys.exit(_done(argv[1:]))
     elif argv and argv[0] in ("block", "debug", "allow", "disallow", "protection", "audit", "datamark"):
         sys.exit(admin.main(argv))
     elif argv:

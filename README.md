@@ -70,13 +70,15 @@ Use `brave_search` to search: it opens the engine's results page in a new tab an
 - Each agent session gets its own isolated, ephemeral browser context, and nothing session-related is written to disk.
 - Visible mode by default; headless mode runs a normal Brave on a private Xvfb display.
 - Safety defaults: a domain blocklist, uploads read only from one folder, screenshot saves confined to allowed folders, and debug tools off. See [SECURITY.md](SECURITY.md).
+- Visible mode supports a human hand-off for login, CAPTCHA or 2FA without exposing hand-off page contents to the agent. See [tools reference](docs/tools.md).
 
 ## Requirements
 
 | Package | Install | Needed for |
 |---|---|---|
 | **Brave** | install from https://brave.com/linux/ so `brave-browser` is on `PATH` | everything |
-| **Xvfb** | `sudo apt install xvfb` | headless mode only (`--headless` / `BRAVE_MCP_HEADLESS=1`) |
+| **Xvfb** | `sudo apt install xvfb` | headless mode (`--headless` / `BRAVE_MCP_HEADLESS=1`); also the developer smoke tests ([CONTRIBUTING.md](CONTRIBUTING.md)) |
+| **x11-utils** | `sudo apt install x11-utils` | contributor visible hand-off smoke only (provides `xwininfo`); not needed to run the server |
 | **uv** | https://docs.astral.sh/uv/ | everything (installs Python 3.13+ and dependencies) |
 | **Linux or WSL2** | a POSIX system | running the server; on WSL2 visible mode shows the window via WSLg; Windows is not supported directly |
 

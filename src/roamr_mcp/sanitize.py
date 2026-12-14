@@ -107,6 +107,8 @@ _TRUSTED: dict[str, frozenset[str]] = {
     "wait": frozenset(("met", "waitedMs")),
     "search": frozenset(("tabId", "engine", "tried", "count", "note", "url", "hiddenResultsRemoved", *_BOT)),
     "save_screenshot": frozenset(("saved", "bytes", "width", "height")),
+    # daemon-generated, never page-derived
+    "handoff": frozenset(("handoffId", "status", "expiresAt", "tabId", "evictedTabId")),
 }
 
 

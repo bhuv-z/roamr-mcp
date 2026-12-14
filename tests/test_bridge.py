@@ -13,6 +13,7 @@ from typing import Any
 
 import pytest
 
+import roamr_mcp.bridge as bridge_module
 from roamr_mcp.bridge import (
     BridgeError,
     BridgeRefusedError,
@@ -514,3 +515,90 @@ async def test_spawn_detached_daemon_and_it_exits(runtime: Path) -> None:
             break
         await asyncio.sleep(0.1)
     assert not _pid_running(pid)
+
+
+# --- hand-off CLI helpers ------------------------------------------------------
+
+
+class _CliSession:
+    """Stands in for ``Session`` in the hand-off CLI helpers; records connects and requests."""
+
+    connects: list[dict[str, Any]] = []  # noqa: RUF012
+    result: Any = None
+    error: Exception | None = None
+    instances: list["_CliSession"] = []  # noqa: RUF012
+
+    def __init__(self) -> None:
+        self.requests: list[tuple[str, dict[str, Any]]] = []
+        self.closed = False
+
+    @classmethod
+    async def connect(cls, **kwargs: Any) -> "_CliSession":
+        cls.connects.append(kwargs)
+        inst = cls()
+        cls.instances.append(inst)
+        return inst
+
+    async def request(self, method: str, args: dict[str, Any] | None = None, **_kw: Any) -> Any:
+        self.requests.append((method, args or {}))
+        if type(self).error is not None:
+            raise type(self).error  # type: ignore[misc]
+        return type(self).result
+
+    async def close(self) -> None:
+        self.closed = True
+
+
+@pytest.fixture
+def cli_session(monkeypatch: pytest.MonkeyPatch) -> type[_CliSession]:
+    _CliSession.connects = []
+    _CliSession.instances = []
+    _CliSession.result = None
+    _CliSession.error = None
+    monkeypatch.setattr(bridge_module, "Session", _CliSession)
+    return _CliSession
+
+
+async def test_handoff_list_sends_method_without_spawning(cli_session: type[_CliSession]) -> None:
+    cli_session.result = [{"handoffId": "abc", "origin": "https://x:443", "expiresAt": "t"}, "junk", 5]
+    out = await bridge_module.handoff_list()
+    assert out == [{"handoffId": "abc", "origin": "https://x:443", "expiresAt": "t"}]
+    assert cli_session.connects == [{"headless": False, "api_version": 0, "spawn": False}]
+    assert cli_session.instances[0].requests == [("handoff_list", {})]
+    assert cli_session.instances[0].closed
+
+
+async def test_handoff_list_non_list_result_is_empty(cli_session: type[_CliSession]) -> None:
+    cli_session.result = {"oops": 1}
+    assert await bridge_module.handoff_list(headless=True) == []
+    assert cli_session.connects[0]["headless"] is True
+
+
+async def test_handoff_done_sends_id_and_code_without_spawning(cli_session: type[_CliSession]) -> None:
+    cli_session.result = {"status": "done"}
+    out = await bridge_module.handoff_done(handoff_id="hid", code="ABCD2345")
+    assert out == {"status": "done"}
+    assert cli_session.connects == [{"headless": False, "api_version": 0, "spawn": False}]
+    assert cli_session.instances[0].requests == [("handoff_done", {"handoffId": "hid", "code": "ABCD2345"})]
+    assert cli_session.instances[0].closed
+
+
+async def test_handoff_done_non_dict_result_is_empty(cli_session: type[_CliSession]) -> None:
+    cli_session.result = "weird"
+    assert await bridge_module.handoff_done(handoff_id="h", code="c") == {}
+
+
+async def test_handoff_done_error_propagates_and_closes(cli_session: type[_CliSession]) -> None:
+    cli_session.error = BridgeError("Wrong code. 4 attempts left.")
+    with pytest.raises(BridgeError, match="Wrong code"):
+        await bridge_module.handoff_done(handoff_id="h", code="c")
+    assert cli_session.instances[0].closed
+
+
+async def test_handoff_helpers_never_spawn_a_daemon_when_none_runs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("BRAVE_MCP_RUNTIME_DIR", str(tmp_path / "rt"))
+    ensure_runtime_dir()
+    with pytest.raises(BridgeError):
+        await bridge_module.handoff_list()

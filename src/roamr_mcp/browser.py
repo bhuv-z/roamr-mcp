@@ -10,18 +10,21 @@ import asyncio
 import base64
 import contextlib
 import hashlib
+import html
 import ipaddress
 import json
 import logging
 import math
 import os
+import secrets
 import shutil
 import socket
 import sys
 import time
 import weakref
+from collections import Counter
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Literal, Protocol, cast
 from urllib.parse import quote, urlsplit, urlunsplit
@@ -51,6 +54,7 @@ from playwright.async_api import (
     TimeoutError as PlaywrightTimeoutError,
 )
 
+from roamr_mcp import audit_log
 from roamr_mcp.display import VirtualDisplay
 from roamr_mcp.egress import MAX_REFUSALS, EgressProxy, classify, parse_literal_host
 from roamr_mcp.helpers import (
@@ -82,6 +86,7 @@ from roamr_mcp.local_view import (
 from roamr_mcp.page_scripts import COLLECT, DESCRIBE, SEARCH_RESULTS, SENSITIVE_FOCUS, SOURCE, VISIBLE_TEXT
 from roamr_mcp.pdf import MAX_PDF_BYTES, Pdf, PdfError, PdfTooLarge
 from roamr_mcp.reader import ArticleError, Reader
+from roamr_mcp.sanitize import clean_text
 from roamr_mcp.search_engines import (
     ENGINES,
     SEARCH_NOTE,
@@ -123,6 +128,20 @@ _MAX_CONTEXTS = 8
 _TAB_CAP = 10
 _VISITED_CAP = 40
 _SESSION_EXPIRED = "Session expired; its tabs were closed. Open a page again."
+_HANDOFF_VISIBLE = "Hand-off needs the visible browser (roamr-visible)."
+_HANDOFF_NOT_FOUND = "Hand-off not found."
+_HANDOFF_WINDOW = "Could not open the hand-off window; no hand-off was started."
+_HANDOFF_FAILED = "The hand-off could not be completed; its tab was closed."
+_HANDOFF_ALPHABET = "23456789ABCDEFGHJKMNPQRSTUVWXYZ"  # no 0/O/1/I/L
+_HANDOFF_CODE_LEN = 8
+_HANDOFF_WINDOW_BOUNDS = {"left": 0, "top": 0, "width": 520, "height": 300}  # outer window, screen px, top-left
+_HANDOFF_ATTEMPTS = 5
+_HANDOFF_DEFAULT_MINUTES = 10
+_HANDOFF_MAX_MINUTES = 30
+_HANDOFF_REASON_MAX = 200
+_HANDOFF_MAX_ACTIVE = 3  # hand-off contexts open at once, daemon-wide
+_HANDOFF_KEEP = 50  # finished records kept for status polls
+_ADOPTED_CAP = 4  # adopted and reserved hand-off slots per session
 _SOURCES_MAX_URLS = 8
 _SOURCES_MAX_CHARS = 600
 _READ_HARD_CAP = 200_000  # chars one read call can return, whatever maxChars says
@@ -396,6 +415,28 @@ class _Session:
     visited: dict[str, dict[str, str]] = field(default_factory=dict)  # redacted url -> {"url", "title"}
     cwd: str | None = None
     view_dirs: list[str] = field(default_factory=list)
+    adopted: list[BrowserContext] = field(default_factory=list)  # hand-off contexts handed over by a human
+
+
+@dataclass
+class _Handoff:
+    """One human hand-off: a dedicated target context, its single-use code (daemon memory only) and its state."""
+
+    session: str
+    context: BrowserContext  # fresh context holding the hand-off page; in no session until adopted
+    page: Page
+    code: str  # cleared on every terminal path
+    reason: str
+    origin: str
+    expires_at: float  # time.monotonic() deadline
+    expires_iso: str
+    attempts: int = 0
+    status: str = "waiting"  # waiting | adopting | done | cancelled | expired
+    window: Page | None = None
+    task: asyncio.Task[None] | None = None
+    tab_id: str | None = None  # the adopted tab, set only once adoption succeeded
+    source_tab_id: str | None = None
+    evicted_tab_id: str | None = None
 
 
 @dataclass
@@ -471,6 +512,11 @@ class Brave:
         self._device: WeakKeyDictionary[Page, dict[str, Any]] = WeakKeyDictionary()
         self._device_hooked: set[Page] = set()
         self._device_hooks: WeakKeyDictionary[Page, list[tuple[str, Any]]] = WeakKeyDictionary()
+        self._handoffs: dict[str, _Handoff] = {}
+        self._handoff_starting: Counter[str] = Counter()  # reservations before registration
+        # Dedicated context for hand-off windows: never in self.contexts, never in a _Session.
+        self._handoff_context: BrowserContext | None = None
+        self._window_lock = asyncio.Lock()  # one creator of the code-window context at a time
         self._search = SearchState()  # daemon-wide search throttle and bot-check cool-down
         self._proxy: EgressProxy | None = None
         self._reader: Reader | None = None  # shared article-extraction worker, started lazily on first use
@@ -480,6 +526,7 @@ class Brave:
         self._private_hosts: dict[tuple[str, int], set[str]] = {}
         # Per open tab: the allowlisted origins it contributes to the proxy's allowed_origins.
         self._page_origins: dict[Page, set[str]] = {}
+        self._origin_watched: weakref.WeakSet[Page] = weakref.WeakSet()
         # Per tab: (scheme, host, port) of the last main-frame document the proxy did not answer itself.
         self._loaded: WeakKeyDictionary[Page, tuple[str, str, int] | None] = WeakKeyDictionary()
         # Per tab: the CDP error watcher behind brave_errors (weak-keyed so closed pages are released).
@@ -661,6 +708,34 @@ class Brave:
         self._proxy.allowed_origins.clear()
         self._proxy.allowed_origins.update(*self._page_origins.values())
 
+    def _drop_origin_watch(self, page: Page) -> None:
+        self._origin_watched.discard(page)
+        self._loaded.pop(page, None)
+        self._track_origin(page, None)
+
+    def _watch_origin(self, page: Page) -> None:
+        """Keep proxy origin bookkeeping independent of agent logs and visit history."""
+        if page in self._origin_watched:
+            return
+        self._origin_watched.add(page)
+
+        def on_response(response: Response) -> None:
+            if page not in self._origin_watched:
+                return
+            with contextlib.suppress(Exception):  # request.frame can throw
+                request = response.request
+                if request.is_navigation_request() and request.frame is page.main_frame:
+                    served = response.status not in _PROXY_STATUSES and not 300 <= response.status < 400
+                    self._loaded[page] = _endpoint(request.url) if served else None
+
+        def on_framenavigated(frame: Frame) -> None:
+            if page in self._origin_watched and frame is page.main_frame:
+                self._track_origin(page, frame.url)
+
+        page.on("response", on_response)
+        page.on("framenavigated", on_framenavigated)
+        page.on("close", lambda _page: self._drop_origin_watch(page))
+
     def _refusal(self, url: str, since: float) -> BrowserError | None:
         """A fixed, helpful error if the proxy refused this URL's host and port since ``since``, else None."""
         endpoint = _endpoint(url)
@@ -832,6 +907,7 @@ class Brave:
     def _watch(self, sess: _Session, page: Page) -> None:
         if page in sess.logs:
             return
+        self._watch_origin(page)
         log: dict[str, list[dict[str, Any]]] = {"console": [], "network": []}
         sess.logs[page] = log
         sess.dialogs[page] = []
@@ -852,7 +928,6 @@ class Brave:
             with contextlib.suppress(Exception):  # request.frame can throw
                 if request.is_navigation_request() and request.frame is page.main_frame:
                     served = response.status not in _PROXY_STATUSES and not 300 <= response.status < 400
-                    self._loaded[page] = _endpoint(request.url) if served else None
                     content_type = (response.headers.get("content-type") or "").split(";", 1)[0].strip().lower()
                     self._pdf_doc[page] = served and content_type == "application/pdf"
             push(
@@ -882,11 +957,7 @@ class Brave:
                 path = virtual_path(url)
                 if path is not None:
                     url = file_url(path)
-                self._track_origin(page, frame.url)
                 self._record_visit(sess, page, url)
-
-        def on_close(_page: Page) -> None:
-            self._track_origin(page, None)
 
         def on_dialog(dialog: Dialog) -> None:
             list_ = sess.dialogs[page]
@@ -901,7 +972,6 @@ class Brave:
         page.on("response", on_response)
         page.on("requestfailed", on_requestfailed)
         page.on("framenavigated", on_framenavigated)
-        page.on("close", on_close)
         page.on("dialog", on_dialog)
 
     async def _watch_errors_quiet(self, sess: _Session, page: Page) -> None:
@@ -1248,12 +1318,401 @@ class Brave:
     def _new_visits(self, sess: _Session, before: set[str]) -> list[dict[str, str]]:
         return [sess.visited[k] for k in sess.visited if k not in before]
 
+    def _active(self, handoff: _Handoff) -> bool:
+        return handoff.status in ("waiting", "adopting")
+
+    def _pinned(self, session: str) -> bool:
+        return any(self._active(h) and h.session == session for h in self._handoffs.values())
+
+    @staticmethod
+    def _url_origin(url: str) -> str:
+        found = _endpoint(url)
+        return "unknown" if found is None else f"{found[0]}://{_bracketed(found[1])}:{found[2]}"
+
+    def _handoff_audit(self, handoff: _Handoff, outcome: str) -> None:
+        """Audit line for a hand-off event: origin only, never the code or the reason."""
+        try:
+            if load_settings().audit:
+                audit_log.write_audit(
+                    tool="handoff",
+                    session=handoff.session,
+                    origin=handoff.origin,
+                    search=False,
+                    outcome=outcome,
+                    suspicious=[],
+                )
+        except Exception:
+            _log.debug("hand-off audit failed")
+
+    @staticmethod
+    async def _fix_code_window(context: BrowserContext, window: Page) -> None:
+        """Put the code window at fixed bounds (normal state, top-left) and verify them; raises if not applied.
+
+        Only the constant bounds go over CDP, never the code or any hand-off text.
+        """
+        cdp = await context.new_cdp_session(window)
+        try:
+            found = await cdp.send("Browser.getWindowForTarget")
+            window_id = found["windowId"]
+            await cdp.send("Browser.setWindowBounds", {"windowId": window_id, "bounds": {"windowState": "normal"}})
+            await cdp.send(
+                "Browser.setWindowBounds",
+                {"windowId": window_id, "bounds": {"windowState": "normal", **_HANDOFF_WINDOW_BOUNDS}},
+            )
+            bounds = (await cdp.send("Browser.getWindowForTarget"))["bounds"]
+            if bounds.get("windowState", "normal") != "normal" or any(
+                bounds.get(key) != value for key, value in _HANDOFF_WINDOW_BOUNDS.items()
+            ):
+                raise BrowserError("code window bounds not applied")
+        finally:
+            with contextlib.suppress(Exception):
+                await cdp.detach()
+
+    async def _close_window_context(self) -> None:
+        """Close the code-window context once no active hand-off needs it."""
+        context = self._handoff_context
+        # open pages are code windows of starts still in flight: they keep the context alive
+        if context is not None and not context.pages and not any(self._active(h) for h in self._handoffs.values()):
+            self._handoff_context = None
+            with contextlib.suppress(Exception):
+                await context.close()
+
+    async def _end_handoff(self, handoff: _Handoff, status: str) -> None:
+        """Terminal path for everything except a correct code: the whole target context is closed, never adopted."""
+        if handoff.status != "waiting":
+            return
+        handoff.status = status
+        handoff.code = ""
+        if handoff.task is not None and handoff.task is not asyncio.current_task():
+            handoff.task.cancel()
+        self._drop_origin_watch(handoff.page)
+        self._handoff_audit(handoff, {"cancelled": "cancel", "expired": "expire"}.get(status, status))
+        with contextlib.suppress(Exception):
+            await handoff.context.close()
+        window, handoff.window = handoff.window, None
+        if window is not None:
+            with contextlib.suppress(Exception):
+                await window.close()
+        await self._close_window_context()
+
+    async def _expire_handoff(self, handoff: _Handoff) -> None:
+        await asyncio.sleep(max(0.0, handoff.expires_at - time.monotonic()))
+        await self._end_handoff(handoff, "expired")
+
+    def _handoff_gone(self, handoff: _Handoff) -> None:
+        # best-effort, the loop keeps it alive; losing the page, window or context cancels the hand-off
+        asyncio.create_task(self._end_handoff(handoff, "cancelled"))  # noqa: RUF006
+
+    @staticmethod
+    def _handoff_html(handoff_id: str, code: str, reason: str, title: str, origin: str) -> str:
+        e = html.escape
+        return (
+            "<!doctype html><meta charset=utf-8>"
+            "<meta http-equiv=Content-Security-Policy content=\"default-src 'none'; style-src 'unsafe-inline'\">"
+            "<title>Roamr hand-off</title>"
+            "<body style='font:14px sans-serif;margin:8px 12px;background:#fff;color:#000'>"
+            "<p style='margin:0'>Completion code (type it when <code>roamr-mcp done</code> asks):</p>"
+            "<pre style=\"margin:4px 0 8px;font:bold 48px/64px 'DejaVu Sans Mono',monospace;"
+            f'letter-spacing:.25em;white-space:nowrap;color:#000;background:#fff">{e(code)}</pre>'
+            f"<p style='margin:0 0 6px'>Run in a terminal: <code>roamr-mcp done {e(handoff_id)}</code></p>"
+            "<p style='margin:0 0 6px'>Do what the agent asked in the separate hand-off tab.</p>"
+            "<p style='margin:0 0 6px'><b>From the agent (untrusted text):</b> "
+            f"<span style='overflow-wrap:anywhere'>{e(reason)}</span></p>"
+            "<p style='margin:0'><b>Page opened for you (untrusted page data):</b> "
+            f"<span style='overflow-wrap:anywhere'>{e(title)} {e(origin)}</span></p>"
+            "</body>"
+        )
+
+    async def _wire_context(self, sess: _Session, context: BrowserContext) -> None:
+        """Virtual-host route and refused downloads: the guards every agent context has."""
+
+        async def route_local(route: Route) -> None:
+            await self._route_local(sess, route)
+
+        await context.route(f"https://{VIRTUAL_HOST}/**", route_local)
+
+        async def on_download(download: Download) -> None:
+            sys.stderr.write(f"Download refused: {redact_url(download.url)}\n")
+            with contextlib.suppress(Exception):
+                await download.cancel()
+
+        context.on("download", on_download)
+
+    def _prune_handoffs(self, sess: _Session) -> None:
+        """Bound hand-off state: drop old finished records and close adopted contexts that hold no tabs."""
+        finished = [key for key, h in self._handoffs.items() if not self._active(h)]
+        for key in finished[:-_HANDOFF_KEEP]:
+            del self._handoffs[key]
+        for context in [c for c in sess.adopted if not c.pages]:
+            sess.adopted.remove(context)
+            asyncio.create_task(context.close())  # noqa: RUF006 - best-effort
+
+    async def _handoff_target(self, sess: _Session, href: str) -> tuple[BrowserContext, Page, asyncio.Event]:
+        """A fresh context (own cookies, no siblings, no opener) with the page loaded under the normal guards."""
+        browser = await self._launch()
+        context = await browser.new_context(no_viewport=True, accept_downloads=False)
+        lost = asyncio.Event()  # set if the context closes before the hand-off record has its own handlers
+        page: Page | None = None
+
+        def on_close(_context: BrowserContext) -> None:
+            lost.set()
+            if page is not None:
+                self._drop_origin_watch(page)
+
+        context.on("close", on_close)
+        try:
+            await self._wire_context(sess, context)
+            page = await context.new_page()
+            self._watch_origin(page)
+            refusals_before = self._proxy.refusal_count if self._proxy is not None else 0
+            started = time.time()
+            try:
+                status = await self._goto(page, href)
+            except Exception as error:
+                raise self._refusal(href, started) or self._goto_failure(href, error) from None
+            refused = self._refused_page(page.url, status, refusals_before, started)
+            if refused is not None:
+                raise refused
+            if not self._visible(page.url, load_settings()):
+                raise BrowserError(HIDDEN)
+        except BaseException:
+            if page is not None:
+                self._drop_origin_watch(page)
+            with contextlib.suppress(Exception):
+                await context.close()
+            raise
+        return context, page, lost
+
+    async def _handoff_start(self, sess: _Session, session: str, args: dict[str, Any]) -> dict[str, Any]:
+        reason = args.get("reason")
+        minutes = args.get("timeoutMinutes", _HANDOFF_DEFAULT_MINUTES)
+        if not isinstance(reason, str) or not 1 <= len(reason) <= _HANDOFF_REASON_MAX:
+            raise BrowserError(f"Give a reason of 1 to {_HANDOFF_REASON_MAX} characters.")
+        if not _plain_int(minutes) or not 1 <= minutes <= _HANDOFF_MAX_MINUTES:
+            raise BrowserError(f"timeoutMinutes must be 1 to {_HANDOFF_MAX_MINUTES}.")
+        url, tab_id = args.get("url"), args.get("tabId")
+        title = ""
+        if url is None and tab_id is not None:
+            source = await self.page(sess, tab_id)  # read only: the source tab is never touched
+            url = source.url
+            with contextlib.suppress(Exception):
+                title = clean_text((await source.title())[:120])[0]
+        if not isinstance(url, str):
+            raise BrowserError("Give a url or the tabId of the page to hand over.")
+        href = self._open_target(url, cwd=sess.cwd, view_dirs=sess.view_dirs)
+        if not agent_visible(href, load_settings().blocked, None):
+            raise BrowserError(HIDDEN)
+        owner = self.contexts.get(session, sess)
+        self._prune_handoffs(owner)
+        if sum(1 for h in self._handoffs.values() if self._active(h)) >= _HANDOFF_MAX_ACTIVE:
+            raise BrowserError("Too many hand-offs in progress.")
+        pending = sum(1 for h in self._handoffs.values() if h.session == session and self._active(h))
+        if len(owner.adopted) + pending + self._handoff_starting[session] >= _ADOPTED_CAP:
+            raise BrowserError("Too many hand-off tabs are still open; close some first.")
+        self._handoff_starting[session] += 1
+        try:
+            return await self._open_handoff(
+                sess, session, href, title, reason, minutes, source_tab_id=tab_id if isinstance(tab_id, str) else None
+            )
+        finally:
+            self._handoff_starting[session] -= 1
+            if not self._handoff_starting[session]:
+                del self._handoff_starting[session]
+
+    async def _open_handoff(
+        self,
+        sess: _Session,
+        session: str,
+        href: str,
+        title: str,
+        reason: str,
+        minutes: int,
+        *,
+        source_tab_id: str | None,
+    ) -> dict[str, Any]:
+        origin = self._url_origin(href)
+        handoff_id = uuid4().hex[:12]
+        code = "".join(secrets.choice(_HANDOFF_ALPHABET) for _ in range(_HANDOFF_CODE_LEN))
+        clean_reason = clean_text(reason)[0]
+        window: Page | None = None
+        context: BrowserContext | None = None
+        try:
+            # The code window first: if it cannot open, nothing else was started.
+            async with self._window_lock:
+                if self._handoff_context is None:
+                    browser = await self._launch()
+                    self._handoff_context = await browser.new_context(no_viewport=True, accept_downloads=False)
+                window = await self._handoff_context.new_page()
+            await self._fix_code_window(self._handoff_context, window)  # bounds first: no code drawn before this
+            await window.set_content(self._handoff_html(handoff_id, code, clean_reason, title, origin))
+        except Exception:
+            if window is not None:
+                with contextlib.suppress(Exception):
+                    await window.close()
+            await self._close_window_context()
+            raise BrowserError(_HANDOFF_WINDOW) from None
+        try:
+            context, page, lost = await self._handoff_target(sess, href)
+        except BaseException:
+            with contextlib.suppress(Exception):
+                await window.close()
+            await self._close_window_context()
+            raise
+        handoff = _Handoff(
+            session=session,
+            context=context,
+            page=page,
+            code=code,
+            reason=clean_reason,
+            origin=origin,
+            expires_at=time.monotonic() + minutes * 60,
+            expires_iso=(datetime.now(UTC) + timedelta(minutes=minutes)).isoformat(),
+            window=window,
+            source_tab_id=source_tab_id,
+        )
+        self._handoffs[handoff_id] = handoff
+        page.on("close", lambda _page: self._handoff_gone(handoff))
+        window.on("close", lambda _page: self._handoff_gone(handoff))
+        context.on("close", lambda _context: self._handoff_gone(handoff))
+        if (
+            lost.is_set() or window.is_closed() or page.is_closed()
+        ):  # lost while the target loaded: before the handlers existed
+            await self._end_handoff(handoff, "cancelled")
+            raise BrowserError(_HANDOFF_WINDOW)
+        handoff.task = asyncio.create_task(self._expire_handoff(handoff))
+        self._handoff_audit(handoff, "start")
+        return {"handoffId": handoff_id, "status": "waiting", "expiresAt": handoff.expires_iso}
+
+    def _own_handoff(self, session: str, args: dict[str, Any]) -> tuple[str, _Handoff]:
+        handoff_id = args.get("handoffId")
+        handoff = self._handoffs.get(handoff_id) if isinstance(handoff_id, str) else None
+        if handoff is None or handoff.session != session or not isinstance(handoff_id, str):
+            raise BrowserError(_HANDOFF_NOT_FOUND)
+        return handoff_id, handoff
+
+    async def handoff(self, sess: _Session, session: str, args: dict[str, Any]) -> dict[str, Any]:
+        if self.headless:
+            raise BrowserError(_HANDOFF_VISIBLE)
+        action = args.get("action")
+        if action == "start":
+            return await self._handoff_start(sess, session, args)
+        if action not in ("status", "cancel"):
+            raise BrowserError("Unknown hand-off action.")
+        handoff_id, handoff = self._own_handoff(session, args)
+        if action == "cancel":
+            await self._end_handoff(handoff, "cancelled")
+        result: dict[str, Any] = {
+            "handoffId": handoff_id,
+            "status": "waiting" if handoff.status == "adopting" else handoff.status,
+            "expiresAt": handoff.expires_iso,
+        }
+        if handoff.status == "done" and handoff.tab_id is not None:
+            result["tabId"] = handoff.tab_id
+            if handoff.evicted_tab_id is not None:
+                result["evictedTabId"] = handoff.evicted_tab_id
+        return result
+
+    def handoff_list(self) -> list[dict[str, str]]:
+        return [
+            {"handoffId": key, "origin": h.origin, "expiresAt": h.expires_iso}
+            for key, h in self._handoffs.items()
+            if h.status == "waiting"
+        ]
+
+    async def _adopt(self, handoff: _Handoff) -> None:
+        """Hand the target context to its owning session; nothing is published unless every step succeeded."""
+        owner = self.contexts.get(handoff.session)
+        context, page = handoff.context, handoff.page
+        if owner is None or page.is_closed():
+            raise BrowserError(_HANDOFF_FAILED)
+        for popup in [p for p in context.pages if p is not page]:  # the human's leftovers are never handed over
+            await popup.close()  # a failure fails the adoption: no popup is ever handed over
+
+        def ready() -> bool:
+            return (
+                self.contexts.get(handoff.session) is owner
+                and not page.is_closed()
+                and all(p is page for p in context.pages)
+                and self._visible(page.url, load_settings())
+            )
+
+        if not ready():
+            raise BrowserError(_HANDOFF_FAILED)
+        # The target is not in the session yet; protect the source from eviction.
+        source = owner.pages.get(handoff.source_tab_id) if handoff.source_tab_id is not None else None
+        evicted = await self._enforce_tab_cap(owner, exclude=source, reserve=1)
+        if not ready():
+            raise BrowserError(_HANDOFF_FAILED)
+        self._watch(owner, page)
+        await self._watch_errors_quiet(owner, page)
+        if not ready() or len(self._visible_tab_pages(owner)) >= _TAB_CAP:
+            await self._forget_page(owner, page, None)
+            raise BrowserError(_HANDOFF_FAILED)
+        # publish (no await from here on)
+        self._watch_context(owner, context)
+        owner.adopted.append(context)
+        owner.opened.add(page)
+        owner.last_used = time.monotonic()
+        owner.tab_use[page] = owner.last_used
+        handoff.tab_id = self._id(owner.pages, page, "tab")
+        handoff.evicted_tab_id = evicted["tabId"] if evicted is not None else None
+        handoff.status = "done"
+
+    async def handoff_done(self, args: dict[str, Any]) -> dict[str, str]:
+        """Human completion (CLI, no session): the only path that gives the agent the tab."""
+        handoff_id, code = args.get("handoffId"), args.get("code")
+        handoff = self._handoffs.get(handoff_id) if isinstance(handoff_id, str) else None
+        if handoff is None or handoff.status != "waiting" or not isinstance(code, str):
+            raise BrowserError(_HANDOFF_NOT_FOUND)
+        if time.monotonic() >= handoff.expires_at:
+            await self._end_handoff(handoff, "expired")
+            raise BrowserError(_HANDOFF_NOT_FOUND)
+        if not handoff.code or not secrets.compare_digest(code.strip().upper().encode(), handoff.code.encode()):
+            handoff.attempts += 1
+            if handoff.attempts >= _HANDOFF_ATTEMPTS:
+                await self._end_handoff(handoff, "cancelled")
+                raise BrowserError("Wrong code. Too many attempts: the hand-off was cancelled and its tab closed.")
+            raise BrowserError(f"Wrong code. {_HANDOFF_ATTEMPTS - handoff.attempts} attempts left.")
+        handoff.status = "adopting"  # no await since the check: expiry, cancel and window loss cannot interleave
+        handoff.code = ""
+        if handoff.task is not None:
+            handoff.task.cancel()
+        try:
+            await self._adopt(handoff)
+        except BaseException as error:
+            handoff.status = "cancelled"
+            self._drop_origin_watch(handoff.page)
+            self._handoff_audit(handoff, "cancel")
+            with contextlib.suppress(Exception):
+                await handoff.context.close()
+            window, handoff.window = handoff.window, None
+            if window is not None:
+                with contextlib.suppress(Exception):
+                    await window.close()
+            await self._close_window_context()
+            if isinstance(error, BrowserError) or not isinstance(error, Exception):
+                raise
+            raise BrowserError(_HANDOFF_FAILED) from None
+        self._handoff_audit(handoff, "done")
+        window, handoff.window = handoff.window, None
+        if window is not None:
+            with contextlib.suppress(Exception):
+                await window.close()
+        await self._close_window_context()
+        return {"status": "done"}
+
     async def close(self) -> None:
         task, self._idle_task = self._idle_task, None
         if task is not None:
             task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await task
+        for handoff in list(self._handoffs.values()):
+            await self._end_handoff(handoff, "cancelled")
+        context, self._handoff_context = self._handoff_context, None
+        if context is not None:
+            with contextlib.suppress(Exception):
+                await context.close()
         browser, self.browser = self.browser, None
         if browser is not None:
             with contextlib.suppress(Exception):
@@ -1282,19 +1741,27 @@ class Brave:
 
     def _idle_sessions(self) -> list[str]:
         now = time.monotonic()
-        return [key for key, sess in self.contexts.items() if now - sess.last_used >= _IDLE_SECONDS]
+        return [
+            key
+            for key, sess in self.contexts.items()
+            if now - sess.last_used >= _IDLE_SECONDS and not self._pinned(key)
+        ]
 
     def _lru_session(self) -> str | None:
-        if not self.contexts:
+        free = [key for key in self.contexts if not self._pinned(key)]
+        if not free:
             return None
-        return min(self.contexts, key=lambda key: self.contexts[key].last_used)
+        return min(free, key=lambda key: self.contexts[key].last_used)
 
     async def _evict(self, session: str, *, expired: bool) -> None:
+        if self._pinned(session):
+            return
         sess = self.contexts.pop(session, None)
         if sess is None:
             return
-        with contextlib.suppress(Exception):
-            await sess.context.close()
+        for context in [sess.context, *sess.adopted]:
+            with contextlib.suppress(Exception):
+                await context.close()
         if expired:
             self._expired.add(session)
 
@@ -1304,16 +1771,10 @@ class Brave:
             for key in self._idle_sessions():
                 await self._evict(key, expired=False)
 
-    async def _create_session(self, session: str) -> _Session:
-        browser = await self._launch()
-        context = await browser.new_context(no_viewport=True, accept_downloads=False)
-        sess = _Session(context=context, last_used=time.monotonic())
+    def _session_pages(self, sess: _Session) -> list[Page]:
+        return [*sess.context.pages, *(page for context in sess.adopted for page in context.pages)]
 
-        async def route_local(route: Route) -> None:
-            await self._route_local(sess, route)
-
-        await context.route(f"https://{VIRTUAL_HOST}/**", route_local)
-
+    def _watch_context(self, sess: _Session, context: BrowserContext) -> None:
         def on_page(page: Page) -> None:
             self._watch(sess, page)
             # best-effort, the loop keeps it alive; errors() re-attaches if this fails
@@ -1321,12 +1782,13 @@ class Brave:
 
         context.on("page", on_page)
 
-        async def on_download(download: Download) -> None:
-            sys.stderr.write(f"Download refused: {redact_url(download.url)}\n")
-            with contextlib.suppress(Exception):
-                await download.cancel()
+    async def _create_session(self, session: str) -> _Session:
+        browser = await self._launch()
+        context = await browser.new_context(no_viewport=True, accept_downloads=False)
+        sess = _Session(context=context, last_used=time.monotonic())
 
-        context.on("download", on_download)
+        await self._wire_context(sess, context)
+        self._watch_context(sess, context)
         for page in context.pages:
             self._watch(sess, page)
             with contextlib.suppress(Exception):
@@ -1373,7 +1835,7 @@ class Brave:
 
     async def tabs(self, sess: _Session) -> list[dict[str, str]]:
         settings = load_settings()
-        found = [page for page in sess.context.pages if agent_visible(page.url, settings.blocked, None)]
+        found = [page for page in self._session_pages(sess) if agent_visible(page.url, settings.blocked, None)]
         for tab_id, page in list(sess.pages.items()):
             if page.is_closed():
                 del sess.pages[tab_id]
@@ -2379,10 +2841,15 @@ class Brave:
                 with contextlib.suppress(Exception):
                     await item["element"].dispose()
 
-    async def _enforce_tab_cap(self, sess: _Session, *, exclude: Page | None) -> dict[str, str] | None:
+    def _visible_tab_pages(self, sess: _Session) -> list[Page]:
         settings = load_settings()
-        visible = [page for page in sess.context.pages if agent_visible(page.url, settings.blocked, None)]
-        if len(visible) <= _TAB_CAP:
+        return [page for page in self._session_pages(sess) if agent_visible(page.url, settings.blocked, None)]
+
+    async def _enforce_tab_cap(
+        self, sess: _Session, *, exclude: Page | None, reserve: int = 0
+    ) -> dict[str, str] | None:
+        visible = self._visible_tab_pages(sess)
+        if len(visible) + reserve <= _TAB_CAP:
             return None
         candidates = [page for page in visible if page is not exclude]
         if not candidates:
@@ -2421,7 +2888,11 @@ class Brave:
                 debug = False
                 blocked = []
             sess = self.contexts.get(session)
-            tabs = sum(1 for p in sess.context.pages if agent_visible(p.url, blocked, None)) if sess is not None else 0
+            tabs = (
+                sum(1 for p in self._session_pages(sess) if agent_visible(p.url, blocked, None))
+                if sess is not None
+                else 0
+            )
             return {
                 "connected": self.browser is not None,
                 "launches": self.launches,
@@ -2438,6 +2909,11 @@ class Brave:
                     "refusals": self._proxy.refusal_count if self._proxy is not None else 0,
                 },
             }
+        # CLI-only (roamr-mcp done): no session and no browser launch.
+        if method == "handoff_list":
+            return self.handoff_list()
+        if method == "handoff_done":
+            return await self.handoff_done(args)
         # navigate/open reject bad or blocked URLs before any session (and launch) is needed.
         href: str | None = None
         if method in ("navigate", "open"):
@@ -2450,6 +2926,8 @@ class Brave:
         sess = await self._session_context(session)
         sess.cwd = cwd
         sess.view_dirs = view_dirs
+        if method == "handoff":
+            return await self.handoff(sess, session, args)
         if method == "tabs":
             return await self.tabs(sess)
         if method == "read":

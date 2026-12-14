@@ -127,3 +127,21 @@ def test_write_audit_value_error_is_non_fatal(
     monkeypatch.setattr(audit_log, "audit_path", lambda: Path("bad\x00name"))
     audit_log.write_audit(tool="read", session="s", origin=None, search=False, outcome="ok", suspicious=[])
     assert "roamr-mcp: audit log write failed" in capsys.readouterr().err
+
+
+def test_write_audit_handoff_line_has_origin_and_outcome_only(audit_file: Path) -> None:
+    for outcome in ("start", "done", "cancel", "expire"):
+        audit_log.write_audit(
+            tool="handoff",
+            session="ses-h",
+            origin="https://example.com:443",
+            search=False,
+            outcome=outcome,
+            suspicious=[],
+        )
+    entries = [json.loads(line) for line in audit_file.read_text(encoding="utf-8").splitlines()]
+    assert [e["outcome"] for e in entries] == ["start", "done", "cancel", "expire"]
+    for entry in entries:
+        assert set(entry) == {"time", "session", "tool", "outcome", "origin"}
+        assert entry["tool"] == "handoff"
+        assert entry["origin"] == "https://example.com:443"

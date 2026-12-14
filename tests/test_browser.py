@@ -9,11 +9,15 @@ browser is used; the Playwright layer is replaced with small fakes.
 
 import asyncio
 import base64
+import contextlib
 import io
+import ipaddress
+import json
 import logging
 import shutil
 import subprocess
 import time
+from collections.abc import Callable
 from datetime import UTC, datetime
 from types import SimpleNamespace
 from typing import Any, cast
@@ -26,6 +30,11 @@ from playwright.async_api import TimeoutError as PlaywrightTimeoutError
 
 from roamr_mcp.browser import (
     _FULL_PAGE_MAX_HEIGHT,
+    _HANDOFF_ALPHABET,
+    _HANDOFF_FAILED,
+    _HANDOFF_NOT_FOUND,
+    _HANDOFF_VISIBLE,
+    _HANDOFF_WINDOW,
     _READ_HARD_CAP,
     API_VERSION,
     CHANGED,
@@ -42,7 +51,7 @@ from roamr_mcp.browser import (
     _TextRead,
     _visit_key,
 )
-from roamr_mcp.egress import MAX_REFUSALS, EgressProxy
+from roamr_mcp.egress import MAX_REFUSALS, EgressProxy, _parse_request
 from roamr_mcp.local_view import TEMP_ROOT, VIEW_DENIED, VIRTUAL_ORIGIN, file_url, virtual_url
 from roamr_mcp.page_scripts import SENSITIVE_FOCUS, SOURCE
 from roamr_mcp.pdf import PdfError
@@ -3155,10 +3164,14 @@ async def test_history_error_without_a_refusal_is_unchanged(monkeypatch: pytest.
 class _OriginPage:
     def __init__(self) -> None:
         self.main_frame = FakeFrame("about:blank")
-        self.handlers: dict[str, Any] = {}
+        self.handlers: dict[str, list[Any]] = {}
 
     def on(self, event: str, handler: Any) -> None:
-        self.handlers[event] = handler
+        self.handlers.setdefault(event, []).append(handler)
+
+    def fire(self, event: str, payload: Any) -> None:
+        for handler in self.handlers.get(event, []):
+            handler(payload)
 
     async def title(self) -> str:
         return "t"
@@ -3173,9 +3186,9 @@ class _OriginPage:
                 frame=self.main_frame,
                 is_navigation_request=lambda: True,
             )
-            self.handlers["response"](SimpleNamespace(request=request, status=status))
+            self.fire("response", SimpleNamespace(request=request, status=status))
         self.main_frame.url = url
-        self.handlers["framenavigated"](self.main_frame)
+        self.fire("framenavigated", self.main_frame)
 
 
 def _origin_setup(monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> tuple[Brave, _FakeProxy, _Session]:
@@ -3200,7 +3213,7 @@ async def test_allowed_origins_follow_the_main_frame(monkeypatch: pytest.MonkeyP
     second.load("https://10.0.0.5/other")
     await brave._forget_page(sess, first, "t")  # type: ignore[arg-type]
     assert proxy.allowed_origins == {"https://10.0.0.5:443"}  # the second tab still holds it
-    second.handlers["close"](second)
+    second.fire("close", second)
     assert proxy.allowed_origins == set()
 
 
@@ -4538,3 +4551,1503 @@ async def test_read_pdf_times_out_on_hanging_fetch(monkeypatch: pytest.MonkeyPat
     with pytest.raises(BrowserError) as exc:
         await brave.read(_fake_session(), {"tabId": "t"})
     assert str(exc.value) == "Reading the PDF timed out."
+
+
+# --- human hand-off (isolated context, adoption) --------------------------------
+#
+# Unit tests only: every browser object is a fake. They prove the daemon's bookkeeping
+# (what is registered where, what is closed on which path, what is never recorded or
+# returned), NOT that Chromium isolates the contexts. Needs a real-browser smoke test:
+#   - a script in an agent tab (window.open, window.opener, same-origin access) cannot
+#     reach the hand-off page, which sits in its own BrowserContext
+#   - cookies set in the hand-off context never appear in the agent's other contexts,
+#     and DO appear in the adopted tab
+#   - a popup opened by the hand-off page (OAuth) stays in the hand-off context, is
+#     invisible to brave_tabs, and is closed (not adopted) at done
+#   - closing the window or the hand-off context in the real UI cancels the hand-off
+#   - the real proxy/guards apply to the hand-off page (same launch flags and proxy)
+# (lead's smoke step, outside this file)
+
+
+class _HPage:
+    """A tab or window fake: records close calls and fires registered handlers like Playwright."""
+
+    def __init__(self, ctx: Any = None, url: str = "about:blank", title: str = "") -> None:
+        self.context = ctx
+        self.url = url
+        self.main_frame = FakeFrame(url)
+        self._title = title
+        self.closed = False
+        self.fail_close = False
+        self.close_calls = 0
+        self.handlers: dict[str, list[Any]] = {}
+        self.html = ""
+
+    def on(self, event: str, callback: Any) -> None:
+        self.handlers.setdefault(event, []).append(callback)
+
+    def fire(self, event: str, payload: Any = None) -> None:
+        for callback in list(self.handlers.get(event, [])):
+            callback(payload)
+
+    def load(self, url: str, status: int = 200) -> None:
+        request = SimpleNamespace(
+            url=url, method="GET", resource_type="document", frame=self.main_frame, is_navigation_request=lambda: True
+        )
+        self.fire("response", SimpleNamespace(request=request, status=status, headers={}))
+        self.url = self.main_frame.url = url
+        self.fire("framenavigated", self.main_frame)
+
+    async def title(self) -> str:
+        return self._title
+
+    async def set_content(self, html: str) -> None:
+        self.html = html
+
+    def is_closed(self) -> bool:
+        return self.closed
+
+    async def close(self) -> None:
+        self.close_calls += 1
+        if self.fail_close:
+            raise Error("close failed")
+        if not self.closed:
+            self.closed = True
+            if self.context is not None and self in self.context.pages:
+                self.context.pages.remove(self)
+            self.fire("close", self)
+
+
+class _HCDP:
+    """Window-bounds CDP fake: records (method, params, html at call time) and applies bounds like a real window."""
+
+    def __init__(self, ctx: Any, page: Any) -> None:
+        self.ctx = ctx
+        self.page = page
+
+    async def send(self, method: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
+        ctx = self.ctx
+        ctx.cdp_calls.append((method, params, self.page.html))
+        if ctx.cdp_fail == method:
+            raise Error("cdp boom")
+        if method == "Browser.setWindowBounds":
+            assert params is not None
+            if not ctx.cdp_ignore_bounds:
+                ctx.window_bounds.update(params["bounds"])
+        return {"windowId": 7, "bounds": dict(ctx.window_bounds)}
+
+    async def detach(self) -> None:
+        self.ctx.cdp_detached += 1
+
+
+class _HContext:
+    def __init__(self, *, fail_page: bool = False, yield_in_new_page: bool = False) -> None:
+        self.cdp_calls: list[tuple[str, Any, str]] = []
+        self.cdp_fail: str | None = None
+        self.cdp_ignore_bounds = False
+        self.cdp_detached = 0
+        self.window_bounds: dict[str, Any] = {
+            "left": 100,
+            "top": 80,
+            "width": 1200,
+            "height": 800,
+            "windowState": "normal",
+        }
+        self.fail_page = fail_page
+        self.pages: list[_HPage] = []
+        self.handlers: dict[str, list[Any]] = {}
+        self.closed = False
+        self.close_calls = 0
+        self.cookies: dict[str, str] = {}
+        self.yield_in_new_page = yield_in_new_page
+
+    def on(self, event: str, callback: Any) -> None:
+        self.handlers.setdefault(event, []).append(callback)
+
+    def fire(self, event: str, payload: Any = None) -> None:
+        for callback in list(self.handlers.get(event, [])):
+            callback(payload)
+
+    async def route(self, *_a: Any, **_k: Any) -> None:
+        return None
+
+    async def new_cdp_session(self, page: Any) -> Any:
+        return _HCDP(self, page)
+
+    async def new_page(self) -> _HPage:
+        if self.yield_in_new_page:
+            await asyncio.sleep(0)
+        if self.fail_page:
+            raise Error("boom")
+        page = _HPage(self)
+        self.pages.append(page)
+        self.fire("page", page)
+        return page
+
+    async def close(self) -> None:
+        self.close_calls += 1
+        self.closed = True
+        for page in list(self.pages):
+            page.closed = True
+            page.fire("close", page)
+        self.pages.clear()
+        self.fire("close", self)
+
+
+class _HBrowser:
+    """new_context #0 is the code-window context, #1.. are hand-off target contexts."""
+
+    def __init__(
+        self, *, fail_at: set[int] | None = None, fail_page: bool = False, yield_new_page: bool = False
+    ) -> None:
+        self.fail_at = fail_at or set()
+        self.fail_page = fail_page
+        self.yield_new_page = yield_new_page
+        self.contexts: list[_HContext] = []
+        self.calls = 0
+
+    async def new_context(self, **_kw: Any) -> _HContext:
+        index = self.calls
+        self.calls += 1
+        await asyncio.sleep(0)
+        if index in self.fail_at:
+            raise Error("boom")
+        ctx = _HContext(fail_page=self.fail_page and index == 0, yield_in_new_page=self.yield_new_page)
+        self.contexts.append(ctx)
+        return ctx
+
+
+class _Rig:
+    def __init__(self, brave: Brave, sess: _Session, ctx: Any, page: Any, tab_id: str, browser: _HBrowser):
+        self.brave = brave
+        self.sess = sess
+        self.ctx = ctx  # the agent session's own context
+        self.page = page  # the agent's source tab
+        self.tab_id = tab_id
+        self.browser = browser
+        self.audit: Any = None
+        self.goto_hook: Any = None
+
+    async def start(self, *, session: str = "s", tab: bool = True, **extra: Any) -> tuple[dict[str, Any], Any]:
+        args: dict[str, Any] = {"action": "start", "reason": "log in please", "timeoutMinutes": 1, **extra}
+        if tab:
+            args["tabId"] = self.tab_id
+        result = await self.brave.handoff(self.sess, session, args)
+        return result, self.brave._handoffs[result["handoffId"]]
+
+    async def status(self, hid: str, session: str = "s") -> dict[str, Any]:
+        return await self.brave.handoff(self.sess, session, {"action": "status", "handoffId": hid})
+
+    async def cancel(self, hid: str, session: str = "s") -> dict[str, Any]:
+        return await self.brave.handoff(self.sess, session, {"action": "cancel", "handoffId": hid})
+
+    async def done(self, handoff: Any, hid: str, code: str | None = None) -> dict[str, str]:
+        return await self.brave.handoff_done({"handoffId": hid, "code": code if code is not None else handoff.code})
+
+    def code_ctx(self) -> _HContext:
+        return self.browser.contexts[0]
+
+    def window(self) -> _HPage:
+        return self.code_ctx().pages[0]
+
+    def audit_lines(self) -> list[dict[str, Any]]:
+        if not self.audit.exists():
+            return []
+        return [json.loads(line) for line in self.audit.read_text(encoding="utf-8").splitlines()]
+
+
+async def _settle() -> None:
+    for _ in range(8):
+        await asyncio.sleep(0)
+
+
+async def _make_rig(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Any,
+    *,
+    headless: bool = False,
+    blocked: list[str] | None = None,
+    **kw: Any,
+) -> _Rig:
+    settings = tmp_path / "settings.json"
+    settings.write_text(json.dumps({"audit": True, "protection": "standard", "debug": True, "blocked": blocked or []}))
+    monkeypatch.setenv("BRAVE_MCP_SETTINGS", str(settings))
+    monkeypatch.setenv("BRAVE_MCP_AUDIT", str(tmp_path / "audit.log"))
+    brave = Brave(headless=headless)
+    fake_browser = _HBrowser(**kw)
+
+    async def launch() -> Any:
+        return fake_browser
+
+    monkeypatch.setattr(brave, "_launch", launch)
+    agent_ctx = _HContext()
+    page = _HPage(agent_ctx, "https://example.com/login", "Secret title")
+    agent_ctx.pages.append(page)
+    sess = _fake_session(agent_ctx)
+    sess.last_used = time.monotonic()
+    brave.contexts["s"] = sess
+    tab_id = (await brave.tabs(sess))[0]["tabId"]
+    rig = _Rig(brave, sess, agent_ctx, page, tab_id, fake_browser)
+    rig.audit = tmp_path / "audit.log"
+
+    async def goto(target: Any, href: str) -> int:
+        target.url = href
+        if rig.goto_hook is not None:
+            await rig.goto_hook(target, href)
+        return 200
+
+    monkeypatch.setattr(brave, "_goto", goto)
+    return rig
+
+
+@pytest.fixture
+async def rig(monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> Any:
+    made = await _make_rig(monkeypatch, tmp_path)
+    yield made
+    for handoff in made.brave._handoffs.values():
+        if handoff.task is not None:
+            handoff.task.cancel()
+    await _settle()
+
+
+@pytest.fixture
+def private_handoff_gate(rig: _Rig, monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> Callable[[], bool]:
+    _settings(monkeypatch, tmp_path, '{"allow": ["10.0.0.5:443"]}')
+    allowed = {("10.0.0.5", 443)}
+    proxy = EgressProxy(allowlist=lambda: allowed)
+    request = _parse_request(b"CONNECT 10.0.0.5:443 HTTP/1.1", [])
+    rig.brave._proxy = proxy
+    return lambda: proxy._passes_gate(ipaddress.ip_address("10.0.0.5"), request, allowed)
+
+
+async def test_handoff_private_origin_before_and_after_adoption(
+    rig: _Rig, private_handoff_gate: Callable[[], bool]
+) -> None:
+    url = "https://10.0.0.5/fixture"
+    during_load = []
+
+    async def hook(target: _HPage, href: str) -> None:
+        target.load(href)
+        during_load.append(private_handoff_gate())
+
+    rig.goto_hook = hook
+    result, handoff = await rig.start(tab=False, url=url)
+    page = handoff.page
+    assert during_load == [True]
+    assert private_handoff_gate()
+    page.load("https://example.com/")
+    assert not private_handoff_gate()
+    page.load(url)
+    assert private_handoff_gate()
+    assert page not in rig.sess.logs
+    assert page not in rig.sess.dialogs
+    assert page not in rig.brave._err_watch
+    assert not rig.sess.visited
+
+    assert await rig.done(handoff, result["handoffId"]) == {"status": "done"}
+    assert private_handoff_gate()
+    page.load("https://example.com/")
+    assert not private_handoff_gate()
+    page.load(url, status=403)
+    assert not private_handoff_gate()
+    page.load(url)
+    assert private_handoff_gate()
+    await page.close()
+    assert not private_handoff_gate()
+    assert page not in rig.brave._page_origins
+    assert page not in rig.brave._loaded
+
+
+@pytest.mark.parametrize("ending", ["cancel", "close", "adopt-fails", "start-fails", "cancel-close-fails"])
+async def test_handoff_private_origin_cleanup(
+    rig: _Rig, private_handoff_gate: Callable[[], bool], monkeypatch: pytest.MonkeyPatch, ending: str
+) -> None:
+    url = "https://10.0.0.5/fixture"
+    during_load = []
+
+    async def hook(target: _HPage, href: str) -> None:
+        target.load(href)
+        during_load.append(private_handoff_gate())
+        if ending == "start-fails":
+            raise Error("net::ERR_CONNECTION_REFUSED")
+
+    rig.goto_hook = hook
+    if ending == "start-fails":
+        with pytest.raises(Error, match="ERR_CONNECTION_REFUSED"):
+            await rig.start(tab=False, url=url)
+    else:
+        result, handoff = await rig.start(tab=False, url=url)
+        if ending == "close":
+            handoff.context.fire("close", handoff.context)
+            assert not private_handoff_gate()
+            await _settle()
+        elif ending == "adopt-fails":
+            popup = await handoff.context.new_page()
+            popup.fail_close = True
+            with pytest.raises(BrowserError) as info:
+                await rig.done(handoff, result["handoffId"])
+            assert str(info.value) == _HANDOFF_FAILED
+        else:
+            if ending == "cancel-close-fails":
+
+                async def fail_close() -> None:
+                    raise Error("close failed")
+
+                monkeypatch.setattr(handoff.context, "close", fail_close)
+            assert (await rig.cancel(result["handoffId"]))["status"] == "cancelled"
+            if ending == "cancel-close-fails":
+                handoff.page.load(url)  # a live orphan cannot register the origin again
+    assert during_load == [True]
+    assert not private_handoff_gate()
+    assert not rig.brave._page_origins
+    assert not rig.brave._loaded
+    assert not rig.sess.adopted
+
+
+def _all_text(*parts: Any) -> str:
+    return "\n".join(json.dumps(part, default=str) for part in parts)
+
+
+# A. code secrecy
+
+
+async def test_handoff_code_shape_and_uniqueness(rig: _Rig) -> None:
+    codes = set()
+    for _ in range(5):
+        result, handoff = await rig.start()
+        assert len(handoff.code) == 8
+        assert set(handoff.code) <= set(_HANDOFF_ALPHABET)
+        codes.add(handoff.code)
+        await rig.cancel(result["handoffId"])
+    assert len(codes) == 5
+
+
+def test_alphabet_has_no_ambiguous_characters() -> None:
+    assert len(set(_HANDOFF_ALPHABET)) == len(_HANDOFF_ALPHABET)
+    assert not set(_HANDOFF_ALPHABET) & set("01OIL")  # the constant's own comment promises this
+
+
+async def test_code_only_in_code_window_never_in_target_or_urls(rig: _Rig) -> None:
+    _, handoff = await rig.start()
+    assert handoff.code in rig.window().html
+    assert handoff.window is rig.window()
+    assert handoff.page.html == ""
+    assert handoff.code not in handoff.page.url
+    assert handoff.code not in rig.window().url
+    assert rig.window().context is rig.code_ctx()
+    assert handoff.context is not rig.code_ctx()
+    assert handoff.page.context is handoff.context
+
+
+async def test_code_never_in_any_output(
+    rig: _Rig, caplog: pytest.LogCaptureFixture, capsys: pytest.CaptureFixture[str]
+) -> None:
+    caplog.set_level(logging.DEBUG)
+    outputs: list[Any] = []
+    codes: list[str] = []
+    r1, h1 = await rig.start(reason="REASON-ONE")
+    codes.append(h1.code)
+    outputs += [r1, await rig.status(r1["handoffId"])]
+    for _ in range(2):
+        with pytest.raises(BrowserError) as info:
+            await rig.done(h1, r1["handoffId"], "AAAAAAAA")
+        outputs.append(str(info.value))
+    with pytest.raises(BrowserError) as info:
+        await rig.done(h1, "nope", h1.code)
+    outputs.append(str(info.value))
+    outputs += [rig.brave.handoff_list(), await rig.cancel(r1["handoffId"])]
+    with pytest.raises(BrowserError) as info:
+        await rig.done(h1, r1["handoffId"], "AAAAAAAA")
+    outputs.append(str(info.value))
+    r2, h2 = await rig.start()
+    codes.append(h2.code)
+    outputs += [r2, await rig.done(h2, r2["handoffId"]), await rig.status(r2["handoffId"])]
+    r3, h3 = await rig.start(tab=False, url="https://example.org/a")
+    codes.append(h3.code)
+    h3.expires_at = time.monotonic()
+    await rig.brave._expire_handoff(h3)
+    outputs.append(await rig.status(r3["handoffId"]))
+    outputs.append(await rig.brave.tabs(rig.sess))
+    blob = _all_text(*outputs) + rig.audit.read_text(encoding="utf-8") + caplog.text
+    captured = capsys.readouterr()
+    blob += captured.out + captured.err
+    for code in codes:
+        assert code not in blob
+    assert "REASON-ONE" not in rig.audit.read_text(encoding="utf-8")
+    # every record's code is wiped on a terminal path, including done
+    assert all(h.code == "" for h in rig.brave._handoffs.values())
+
+
+# B. new isolated context; the agent session does not contain it
+
+
+async def test_target_is_new_context_in_no_session(rig: _Rig) -> None:
+    before = len(rig.page.handlers.get("close", []))
+    result, handoff = await rig.start()
+    assert handoff.context is not rig.ctx
+    assert handoff.context is rig.browser.contexts[1]
+    assert not any(cast(Any, handoff.context) is c for c in rig.sess.adopted)
+    assert handoff.page not in rig.brave._session_pages(rig.sess)
+    assert handoff.page not in rig.sess.pages.values()
+    assert handoff.page not in rig.sess.logs
+    assert handoff.page not in rig.brave._err_watch
+    assert set(handoff.page.handlers) == {"close", "framenavigated", "response"}  # proxy bookkeeping only
+    assert "page" not in handoff.context.handlers  # no per-page watcher for popups
+    assert len(rig.page.handlers.get("close", [])) == before  # source tab not hooked
+    assert set(result) == {"handoffId", "status", "expiresAt"}  # no tabId before adoption
+    for ctx in rig.brave.contexts.values():
+        assert not any(cast(Any, handoff.context) is c for c in (ctx.context, *ctx.adopted))
+
+
+async def test_source_tab_untouched_and_still_usable(rig: _Rig) -> None:
+    result, handoff = await rig.start()
+    assert handoff.page.url == "https://example.com/login"  # defaulted to the source tab's URL
+    assert not rig.page.closed
+    assert rig.page.close_calls == 0
+    assert await rig.brave.page(rig.sess, rig.tab_id) is rig.page
+    listed = await rig.brave.tabs(rig.sess)
+    assert [(t["title"], t["url"]) for t in listed] == [("Secret title", "https://example.com/login")]
+    await rig.page.close()  # agent closes its own tab: the hand-off is independent
+    await _settle()
+    assert (await rig.status(result["handoffId"]))["status"] == "waiting"
+
+
+async def test_start_with_url_needs_no_tab_and_requires_one_of_them(rig: _Rig) -> None:
+    _, handoff = await rig.start(tab=False, url="https://example.org/signin")
+    assert handoff.page.url == "https://example.org/signin"
+    assert handoff.origin == "https://example.org:443"
+    with pytest.raises(BrowserError, match="Give a url or the tabId"):
+        await rig.start(tab=False)
+    with pytest.raises(BrowserError, match="Give a url or the tabId"):
+        await rig.start(tab=False, url=5)
+
+
+async def test_hidden_popup_in_target_context_is_not_listed_or_buffered(rig: _Rig) -> None:
+    _, handoff = await rig.start()
+    popup = await handoff.context.new_page()  # e.g. an OAuth window opened by the hand-off page
+    popup.fire("console", SimpleNamespace(type="log", text="pw=hunter2"))
+    handoff.page.fire("console", SimpleNamespace(type="log", text="pw=hunter2"))
+    handoff.page.fire("dialog", SimpleNamespace(type="alert", message="m"))
+    assert popup not in rig.brave._session_pages(rig.sess)
+    assert popup not in rig.sess.logs
+    assert popup not in rig.sess.dialogs
+    assert popup not in rig.brave._err_watch
+    assert handoff.page not in rig.sess.logs
+    assert [t["url"] for t in await rig.brave.tabs(rig.sess)] == ["https://example.com/login"]
+    assert not any(v in (popup, handoff.page) for v in rig.sess.pages.values())
+    await rig.brave.handoff(rig.sess, "s", {"action": "cancel", "handoffId": next(iter(rig.brave._handoffs))})
+    assert popup.closed  # closing the context takes its popups with it
+
+
+# C. page cannot end a hand-off
+
+
+async def test_page_actions_never_complete_or_end_handoff(rig: _Rig) -> None:
+    result, handoff = await rig.start()
+    page = handoff.page
+    page.fire("framenavigated", SimpleNamespace(url="https://example.com/done?code=ABCD2345"))
+    page.fire("console", SimpleNamespace(type="log", text="Done"))
+    page.fire("request", None)
+    page.url = "https://example.com/done"  # navigation never completes it
+    await _settle()
+    assert handoff.status == "waiting"
+    assert (await rig.status(result["handoffId"]))["status"] == "waiting"
+    assert handoff.context.close_calls == 0
+
+
+async def test_page_window_close_cancels_and_closes_whole_context(rig: _Rig) -> None:
+    _, handoff = await rig.start()
+    await handoff.page.close()  # window.close() from the page
+    await _settle()
+    assert handoff.status == "cancelled"
+    assert handoff.context.closed
+
+
+# D. scoped to the owning session
+
+
+async def test_other_session_cannot_status_cancel_or_learn_tab(rig: _Rig) -> None:
+    result, handoff = await rig.start()
+    hid = result["handoffId"]
+    for action in ("status", "cancel"):
+        with pytest.raises(BrowserError) as info:
+            await rig.brave.handoff(rig.sess, "other", {"action": action, "handoffId": hid})
+        assert str(info.value) == _HANDOFF_NOT_FOUND
+    assert handoff.status == "waiting"
+    assert not handoff.context.closed
+    await rig.done(handoff, hid)
+    with pytest.raises(BrowserError) as info:
+        await rig.status(hid, session="other")
+    assert str(info.value) == _HANDOFF_NOT_FOUND
+    assert "tabId" in await rig.status(hid)
+
+
+async def test_unknown_or_non_string_handoff_id_not_found(rig: _Rig) -> None:
+    await rig.start()
+    for bad in ("nope", None, 5, ["x"]):
+        with pytest.raises(BrowserError) as info:
+            await rig.brave.handoff(rig.sess, "s", {"action": "status", "handoffId": bad})
+        assert str(info.value) == _HANDOFF_NOT_FOUND
+
+
+# E. every non-done path closes the whole hand-off context and never adopts
+
+
+async def test_handoff_done_expired_deadline(rig: _Rig) -> None:
+    result, handoff = await rig.start()
+    hid = result["handoffId"]
+    handoff.expires_at = time.monotonic() - 1
+    assert handoff.status == "waiting"
+    # Call completion before yielding to the expiry task.
+    with pytest.raises(BrowserError) as info:
+        await rig.done(handoff, hid)
+    assert str(info.value) == _HANDOFF_NOT_FOUND
+    status = await rig.status(hid)
+    assert status["status"] == "expired"
+    assert "tabId" not in status
+    assert handoff.context.closed
+    assert rig.code_ctx().closed
+    assert handoff.code == ""
+    assert handoff.context not in rig.sess.adopted
+    assert handoff.page not in rig.brave._session_pages(rig.sess)
+
+
+async def _t_cancel(rig: _Rig, h: Any, hid: str) -> str:
+    assert (await rig.cancel(hid))["status"] == "cancelled"
+    return "cancelled"
+
+
+async def _t_expire(rig: _Rig, h: Any, hid: str) -> str:
+    assert h.task is not None
+    h.task.cancel()
+    h.expires_at = time.monotonic() + 0.01
+    await rig.brave._expire_handoff(h)
+    return "expired"
+
+
+async def _t_wrong_codes(rig: _Rig, h: Any, hid: str) -> str:
+    for _ in range(4):
+        with pytest.raises(BrowserError, match="Wrong code"):
+            await rig.done(h, hid, "AAAAAAAA")
+        assert h.status == "waiting"
+        assert not h.context.closed
+    with pytest.raises(BrowserError, match="Too many attempts"):
+        await rig.done(h, hid, "AAAAAAAA")
+    return "cancelled"
+
+
+async def _t_window_closed(rig: _Rig, h: Any, hid: str) -> str:
+    assert h.window is not None
+    await h.window.close()
+    await _settle()
+    return "cancelled"
+
+
+async def _t_page_closed(rig: _Rig, h: Any, hid: str) -> str:
+    await h.page.close()
+    await _settle()
+    return "cancelled"
+
+
+async def _t_context_crash(rig: _Rig, h: Any, hid: str) -> str:
+    h.context.fire("close", h.context)  # the browser dropped the context
+    await _settle()
+    return "cancelled"
+
+
+async def _t_shutdown(rig: _Rig, h: Any, hid: str) -> str:
+    await rig.brave.close()
+    return "cancelled"
+
+
+@pytest.mark.parametrize(
+    "trigger",
+    [_t_cancel, _t_expire, _t_wrong_codes, _t_window_closed, _t_page_closed, _t_context_crash, _t_shutdown],
+)
+async def test_non_done_paths_close_context_and_never_adopt(rig: _Rig, trigger: Any) -> None:
+    result, handoff = await rig.start()
+    hid = result["handoffId"]
+    code = handoff.code
+    window = rig.window()
+    expected = await trigger(rig, handoff, hid)
+    assert handoff.status == expected
+    assert handoff.status != "done"
+    assert handoff.context.close_calls >= 1
+    assert handoff.context.closed
+    assert handoff.tab_id is None
+    assert handoff.code == ""
+    assert handoff.window is None
+    assert window.closed or rig.code_ctx().closed
+    assert rig.code_ctx().closed  # no active hand-off left: the code-window context goes too
+    assert handoff.context not in rig.sess.adopted
+    assert handoff.page not in rig.brave._session_pages(rig.sess)
+    assert handoff.page not in rig.sess.pages.values()
+    status = (await rig.status(hid)) if trigger is not _t_shutdown else {"status": handoff.status}
+    assert status["status"] == expected
+    assert "tabId" not in status
+    with pytest.raises(BrowserError) as info:
+        await rig.done(handoff, hid, code)  # even the real code is dead now
+    assert str(info.value) == _HANDOFF_NOT_FOUND
+    assert "done" not in [e["outcome"] for e in rig.audit_lines()]
+    assert not rig.brave._pinned("s")
+
+
+async def test_end_handoff_is_idempotent_after_terminal(rig: _Rig) -> None:
+    _, handoff = await rig.start()
+    await rig.brave._end_handoff(handoff, "cancelled")
+    calls = handoff.context.close_calls
+    await rig.brave._end_handoff(handoff, "expired")
+    assert handoff.status == "cancelled"
+    assert handoff.context.close_calls == calls
+    assert [e["outcome"] for e in rig.audit_lines()] == ["start", "cancel"]
+
+
+async def test_shutdown_closes_every_hand_off_and_adopted_unaffected_status(rig: _Rig) -> None:
+    r1, h1 = await rig.start()
+    r2, h2 = await rig.start(tab=False, url="https://example.org/x")
+    await rig.brave.close()
+    for h in (h1, h2):
+        assert h.status == "cancelled"
+        assert h.context.closed
+        assert h.code == ""
+    assert rig.code_ctx().closed
+    assert r1["handoffId"] != r2["handoffId"]
+
+
+# F. done = adoption
+
+
+async def test_handoff_adoption_refreshes_idle_time(rig: _Rig, monkeypatch: pytest.MonkeyPatch) -> None:
+    now = time.monotonic()
+    monkeypatch.setattr("roamr_mcp.browser.time", SimpleNamespace(monotonic=lambda: now, time=time.time))
+    rig.sess.last_used = now
+    result, handoff = await rig.start(timeoutMinutes=30)
+    hid = result["handoffId"]
+    now += 16 * 60
+
+    assert await rig.done(handoff, hid) == {"status": "done"}
+    # Run one idle sweep before any owner call can refresh its activity.
+    for session in rig.brave._idle_sessions():
+        await rig.brave._evict(session, expired=False)
+    assert not handoff.context.closed
+
+    status = await rig.brave.call("handoff", {"action": "status", "handoffId": hid}, session="s")
+    assert status["status"] == "done"
+    assert await rig.brave.page(rig.sess, status["tabId"]) is handoff.page
+
+
+@pytest.mark.parametrize("outcome", ["evicts-lru", "eviction-fails", "target-closes"])
+async def test_handoff_adoption_enforces_tab_cap(rig: _Rig, monkeypatch: pytest.MonkeyPatch, outcome: str) -> None:
+    pages = []
+    for index in range(9):
+        page = await rig.ctx.new_page()
+        page.url = f"https://example.com/{index}"
+        rig.sess.tab_use[page] = float(index)
+        pages.append(page)
+    lru = pages[4]
+    rig.sess.tab_use[lru] = -1
+    hidden = await rig.ctx.new_page()  # about:blank does not count and cannot be evicted
+    rig.sess.tab_use[hidden] = -2
+    before = await rig.brave.tabs(rig.sess)
+    assert len(before) == 10
+    lru_id = next(tab["tabId"] for tab in before if tab["url"] == lru.url)
+
+    result, handoff = await rig.start()
+    hid = result["handoffId"]
+    if outcome == "eviction-fails":
+        lru.fail_close = True
+    elif outcome == "target-closes":
+        close = lru.close
+
+        async def close_both() -> None:
+            await close()
+            await handoff.page.close()
+
+        monkeypatch.setattr(lru, "close", close_both)
+
+    if outcome != "evicts-lru":
+        with pytest.raises(BrowserError) as info:
+            await rig.done(handoff, hid)
+        assert str(info.value) == _HANDOFF_FAILED
+        status = await rig.status(hid)
+        assert status["status"] == "cancelled"
+        assert "tabId" not in status
+        assert handoff.context.closed
+        assert handoff.context not in rig.sess.adopted
+        assert await rig.brave.tabs(rig.sess) == [
+            tab for tab in before if outcome == "eviction-fails" or tab["tabId"] != lru_id
+        ]
+    else:
+        assert await rig.done(handoff, hid) == {"status": "done"}
+        adopted_id = (await rig.status(hid))["tabId"]
+        after = await rig.brave.tabs(rig.sess)
+        assert len(after) == 10
+        assert {tab["tabId"] for tab in after} == ({tab["tabId"] for tab in before} - {lru_id}) | {adopted_id}
+        assert lru.closed
+        assert await rig.brave.page(rig.sess, adopted_id) is handoff.page
+    assert not hidden.closed
+
+
+@pytest.fixture
+async def other_tab_at_cap(rig: _Rig, monkeypatch: pytest.MonkeyPatch) -> Any:
+    monkeypatch.setattr("roamr_mcp.browser._TAB_CAP", 2)
+    other = await rig.ctx.new_page()
+    other.url = "https://example.com/other"
+    return other
+
+
+@pytest.mark.parametrize("url", [None, "https://example.org/signin"])
+async def test_handoff_adoption_preserves_source_on_success(rig: _Rig, other_tab_at_cap: Any, url: str | None) -> None:
+    other = other_tab_at_cap
+    other_id = next(tab["tabId"] for tab in await rig.brave.tabs(rig.sess) if tab["url"] == other.url)
+    result, handoff = await rig.start(url=url)
+    hid = result["handoffId"]
+    rig.sess.tab_use[rig.page] = 0
+    rig.sess.tab_use[other] = 1
+    assert handoff.page.url == (url or rig.page.url)
+    assert "evictedTabId" not in await rig.status(hid)
+
+    assert await rig.done(handoff, hid) == {"status": "done"}
+
+    assert not rig.page.closed
+    assert other.closed
+    status = await rig.status(hid)
+    assert status["status"] == "done"
+    assert status["evictedTabId"] == other_id
+    assert rig.sess.pages[status["tabId"]] is handoff.page
+    assert rig.sess.pages[rig.tab_id] is rig.page
+    assert other_id not in rig.sess.pages
+
+
+async def test_handoff_adoption_preserves_source_on_failure(
+    rig: _Rig, other_tab_at_cap: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    other = other_tab_at_cap
+    result, handoff = await rig.start()
+    hid = result["handoffId"]
+    rig.sess.tab_use[rig.page] = 0
+    rig.sess.tab_use[other] = 1
+    watch_errors = rig.brave._watch_errors_quiet
+
+    async def close_target(sess: _Session, page: Any) -> None:
+        await watch_errors(sess, page)
+        await page.close()
+
+    monkeypatch.setattr(rig.brave, "_watch_errors_quiet", close_target)
+
+    with pytest.raises(BrowserError, match=_HANDOFF_FAILED):
+        await rig.done(handoff, hid)
+
+    assert not rig.page.closed
+    assert rig.sess.pages[rig.tab_id] is rig.page
+    assert other.closed  # eviction is not rolled back
+    assert handoff.context.closed
+    status = await rig.status(hid)
+    assert status["status"] == "cancelled"
+    assert "tabId" not in status
+    assert "evictedTabId" not in status
+
+
+async def test_done_adopts_context_and_returns_new_tab_id_only_then(rig: _Rig) -> None:
+    result, handoff = await rig.start()
+    hid = result["handoffId"]
+    waiting = await rig.status(hid)
+    assert waiting["status"] == "waiting"
+    assert "tabId" not in waiting
+    handoff.context.cookies["sid"] = "login-cookie"  # set by the human in the hand-off context
+    assert await rig.done(handoff, hid) == {"status": "done"}
+    status = await rig.status(hid)
+    assert status["status"] == "done"
+    assert "evictedTabId" not in status
+    new_tab = status["tabId"]
+    assert new_tab != rig.tab_id
+    assert rig.sess.pages[new_tab] is handoff.page
+    assert handoff.context in rig.sess.adopted
+    assert not handoff.context.closed
+    assert handoff.context.close_calls == 0
+    assert handoff.window is None
+    assert rig.code_ctx().closed
+    assert await rig.brave.page(rig.sess, new_tab) is handoff.page
+    assert {t["tabId"] for t in await rig.brave.tabs(rig.sess)} == {rig.tab_id, new_tab}
+    assert handoff.code == ""
+    # cookie jars stay separate objects (real isolation needs the browser smoke test)
+    assert rig.ctx.cookies == {}
+    assert rig.sess.context is rig.ctx
+    assert [e["outcome"] for e in rig.audit_lines()] == ["start", "done"]
+    with pytest.raises(BrowserError) as info:
+        await rig.done(handoff, hid, "AAAAAAAA")  # single use
+    assert str(info.value) == _HANDOFF_NOT_FOUND
+
+
+async def test_adoption_does_not_replay_or_share_buffers(rig: _Rig) -> None:
+    result, handoff = await rig.start()
+    page = handoff.page
+    page.fire("console", SimpleNamespace(type="log", text="typed-secret"))
+    page.fire("dialog", SimpleNamespace(type="alert", message="m"))
+    await rig.done(handoff, result["handoffId"])
+    assert [e["text"] for e in rig.sess.logs[page]["console"]] == []
+    assert rig.sess.logs[page]["network"] == []
+    assert rig.sess.dialogs[page] == []
+    page.fire("console", SimpleNamespace(type="log", text="after"))
+    assert [e["text"] for e in rig.sess.logs[page]["console"]] == ["after"]
+
+
+async def test_adopted_context_watches_later_popups(rig: _Rig) -> None:
+    result, handoff = await rig.start()
+    await rig.done(handoff, result["handoffId"])
+    popup = await handoff.context.new_page()
+    assert popup in rig.sess.logs  # normal agent-tab watching after adoption
+
+
+async def test_done_leaves_other_tabs_and_their_state_alone(rig: _Rig) -> None:
+    rig.sess.logs[rig.page] = {"console": [{"text": "mine"}], "network": []}
+    result, handoff = await rig.start()
+    await rig.done(handoff, result["handoffId"])
+    assert rig.sess.logs[rig.page]["console"] == [{"text": "mine"}]
+    assert rig.sess.pages[rig.tab_id] is rig.page
+
+
+async def test_wrong_code_attempts_and_exact_comparison(rig: _Rig) -> None:
+    result, handoff = await rig.start()
+    hid = result["handoffId"]
+    near = handoff.code[:-1] + ("2" if handoff.code[-1] != "2" else "3")
+    for used, bad in enumerate((near, handoff.code[:-1], handoff.code + "2", "   "), start=1):
+        with pytest.raises(BrowserError) as info:
+            await rig.done(handoff, hid, bad)
+        assert str(info.value) == f"Wrong code. {5 - used} attempts left."
+        assert handoff.attempts == used
+        assert handoff.status == "waiting"
+    for bad_type in (None, 12345678, b"x"):
+        with pytest.raises(BrowserError) as info:
+            await rig.brave.handoff_done({"handoffId": hid, "code": bad_type})
+        assert str(info.value) == _HANDOFF_NOT_FOUND
+    assert handoff.attempts == 4
+    assert await rig.done(handoff, hid, f"  {handoff.code.lower()}\n") == {"status": "done"}
+
+
+# F2. adoption races and failures
+
+
+async def test_adopting_state_is_waiting_and_uncancellable(rig: _Rig, monkeypatch: pytest.MonkeyPatch) -> None:
+    result, handoff = await rig.start()
+    hid = result["handoffId"]
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def gated(sess: Any, page: Any) -> None:
+        entered.set()
+        await release.wait()
+
+    monkeypatch.setattr(rig.brave, "_watch_errors_quiet", gated)
+    task = asyncio.create_task(rig.done(handoff, hid))
+    await entered.wait()
+    assert handoff.status == "adopting"
+    status = await rig.status(hid)
+    assert status == {"handoffId": hid, "status": "waiting", "expiresAt": handoff.expires_iso}
+    assert rig.brave._pinned("s")
+    assert rig.brave.handoff_list() == []  # not offered for completion again
+    await rig.cancel(hid)  # no effect on an adopting hand-off
+    await rig.brave._end_handoff(handoff, "expired")
+    assert handoff.status == "adopting"
+    assert not handoff.context.closed
+    with pytest.raises(BrowserError) as info:
+        await rig.done(handoff, hid, "AAAAAAAA")
+    assert str(info.value) == _HANDOFF_NOT_FOUND
+    release.set()
+    assert await task == {"status": "done"}
+    assert (await rig.status(hid))["status"] == "done"
+    assert not rig.brave._pinned("s")
+
+
+async def test_owner_session_evicted_during_adoption_fails_closed(rig: _Rig, monkeypatch: pytest.MonkeyPatch) -> None:
+    result, handoff = await rig.start()
+
+    async def evict(sess: Any, page: Any) -> None:
+        rig.brave.contexts.pop("s", None)
+
+    monkeypatch.setattr(rig.brave, "_watch_errors_quiet", evict)
+    with pytest.raises(BrowserError) as info:
+        await rig.done(handoff, result["handoffId"])
+    assert str(info.value) == _HANDOFF_FAILED
+    assert handoff.status == "cancelled"
+    assert handoff.context.closed
+    assert handoff.tab_id is None
+    assert handoff.context not in rig.sess.adopted
+    assert handoff.page not in rig.sess.pages.values()
+    assert rig.code_ctx().closed
+    assert [e["outcome"] for e in rig.audit_lines()] == ["start", "cancel"]
+
+
+async def test_target_page_closed_during_adoption_fails_closed(rig: _Rig, monkeypatch: pytest.MonkeyPatch) -> None:
+    result, handoff = await rig.start()
+
+    async def close_page(sess: Any, page: Any) -> None:
+        await page.close()
+
+    monkeypatch.setattr(rig.brave, "_watch_errors_quiet", close_page)
+    with pytest.raises(BrowserError) as info:
+        await rig.done(handoff, result["handoffId"])
+    assert str(info.value) == _HANDOFF_FAILED
+    assert handoff.status == "cancelled"
+    assert handoff.context.closed
+    assert handoff.tab_id is None
+
+
+async def test_unexpected_error_during_adoption_fails_closed(rig: _Rig, monkeypatch: pytest.MonkeyPatch) -> None:
+    result, handoff = await rig.start()
+
+    def boom(sess: Any, page: Any) -> None:
+        raise RuntimeError("SECRET-INTERNAL " + handoff.code)
+
+    monkeypatch.setattr(rig.brave, "_watch", boom)
+    with pytest.raises(BrowserError) as info:
+        await rig.done(handoff, result["handoffId"])
+    assert str(info.value) == _HANDOFF_FAILED
+    assert "SECRET-INTERNAL" not in str(info.value)
+    assert handoff.status == "cancelled"
+    assert handoff.context.closed
+    assert handoff.tab_id is None
+
+
+async def test_popup_close_failure_during_adoption_never_hands_popup_to_agent(rig: _Rig) -> None:
+    result, handoff = await rig.start()
+    popup = await handoff.context.new_page()
+    popup.url = "https://oauth.example/consent"
+    popup.fail_close = True  # the human's leftover window refuses to close
+    try:
+        await rig.done(handoff, result["handoffId"])
+    except BrowserError:
+        # failing closed is fine: the whole context must then be gone
+        assert handoff.status == "cancelled"
+        assert handoff.context.closed
+        assert handoff.tab_id is None
+    else:
+        # if adoption went on, the leftover popup must not be visible to the agent
+        assert popup not in rig.brave._session_pages(rig.sess)
+        assert "oauth.example" not in _all_text(await rig.brave.tabs(rig.sess))
+
+
+# G. window / target problems at start
+
+
+async def test_code_window_context_failure_creates_nothing(monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> None:
+    rig = await _make_rig(monkeypatch, tmp_path, fail_at={0})
+    with pytest.raises(BrowserError) as info:
+        await rig.start()
+    assert str(info.value) == _HANDOFF_WINDOW
+    assert rig.brave._handoffs == {}
+    assert rig.brave._handoff_context is None
+    assert rig.browser.contexts == []
+    assert not rig.brave._pinned("s")
+    assert rig.audit_lines() == []
+
+
+async def test_code_window_page_failure_closes_window_context(monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> None:
+    rig = await _make_rig(monkeypatch, tmp_path, fail_page=True)
+    with pytest.raises(BrowserError) as info:
+        await rig.start()
+    assert str(info.value) == _HANDOFF_WINDOW
+    assert rig.brave._handoffs == {}
+    assert rig.brave._handoff_context is None
+    assert rig.browser.contexts[0].closed
+    assert len(rig.browser.contexts) == 1  # the target context was never created
+
+
+async def test_set_content_failure_creates_nothing(monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> None:
+    rig = await _make_rig(monkeypatch, tmp_path)
+
+    async def boom(self: _HPage, html: str) -> None:
+        raise Error("boom")
+
+    monkeypatch.setattr(_HPage, "set_content", boom)
+    with pytest.raises(BrowserError) as info:
+        await rig.start()
+    assert str(info.value) == _HANDOFF_WINDOW
+    assert rig.brave._handoffs == {}
+    assert rig.browser.contexts[0].closed
+    assert len(rig.browser.contexts) == 1
+
+
+async def test_code_window_bounds_calls_and_order(rig: _Rig) -> None:
+    result, handoff = await rig.start()
+    ctx = rig.code_ctx()
+    assert [c[0] for c in ctx.cdp_calls] == [
+        "Browser.getWindowForTarget",
+        "Browser.setWindowBounds",
+        "Browser.setWindowBounds",
+        "Browser.getWindowForTarget",
+    ]
+    assert ctx.cdp_calls[1][1] == {"windowId": 7, "bounds": {"windowState": "normal"}}
+    assert ctx.cdp_calls[2][1] == {
+        "windowId": 7,
+        "bounds": {"windowState": "normal", "left": 0, "top": 0, "width": 520, "height": 300},
+    }
+    assert ctx.window_bounds["width"] == 520 and ctx.window_bounds["height"] == 300
+    assert all(call[2] == "" for call in ctx.cdp_calls)  # no code drawn before or during the bounds calls
+    assert handoff.code in rig.window().html
+    assert ctx.cdp_detached == 1
+    assert handoff.code not in _all_text(ctx.cdp_calls)
+    assert result["status"] == "waiting"
+
+
+def test_code_window_html_is_large_monospace_high_contrast() -> None:
+    page = Brave._handoff_html("abc", "ABCD2345", "why", "t", "https://example.com")
+    assert "bold 48px/64px" in page and "monospace" in page
+    assert "letter-spacing:.25em" in page and "color:#000" in page and "background:#fff" in page
+    assert page.index("ABCD2345") < page.index("why")  # the code comes first
+
+
+@pytest.mark.parametrize("fail", ["Browser.getWindowForTarget", "Browser.setWindowBounds"])
+async def test_code_window_bounds_error_fails_atomically(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Any, fail: str
+) -> None:
+    rig = await _make_rig(monkeypatch, tmp_path)
+    original = _HContext.new_cdp_session
+
+    async def failing(self: _HContext, page: Any) -> Any:
+        self.cdp_fail = fail
+        return await original(self, page)
+
+    monkeypatch.setattr(_HContext, "new_cdp_session", failing)
+    with pytest.raises(BrowserError) as info:
+        await rig.start()
+    assert str(info.value) == _HANDOFF_WINDOW
+    ctx = rig.browser.contexts[0]
+    assert all(call[2] == "" for call in ctx.cdp_calls)
+    assert ctx.cdp_detached == 1
+    assert ctx.closed
+    assert len(rig.browser.contexts) == 1  # target never created
+    assert rig.brave._handoffs == {}
+    assert rig.brave._handoff_context is None
+    assert rig.audit_lines() == []
+
+
+async def test_code_window_bounds_not_applied_fails_atomically(monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> None:
+    rig = await _make_rig(monkeypatch, tmp_path)
+    original = _HContext.new_cdp_session
+
+    async def ignoring(self: _HContext, page: Any) -> Any:
+        self.cdp_ignore_bounds = True
+        return await original(self, page)
+
+    monkeypatch.setattr(_HContext, "new_cdp_session", ignoring)
+    with pytest.raises(BrowserError) as info:
+        await rig.start()
+    assert str(info.value) == _HANDOFF_WINDOW
+    ctx = rig.browser.contexts[0]
+    assert all(call[2] == "" for call in ctx.cdp_calls)
+    assert ctx.closed and len(rig.browser.contexts) == 1
+    assert rig.brave._handoffs == {} and rig.brave._handoff_context is None
+    assert not rig.brave._pinned("s")
+
+
+async def test_target_context_failure_closes_code_window(monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> None:
+    rig = await _make_rig(monkeypatch, tmp_path, fail_at={1})
+    with pytest.raises(Error):
+        await rig.start()
+    assert rig.brave._handoffs == {}
+    assert rig.brave._handoff_context is None
+    assert rig.code_ctx().closed
+    assert rig.audit_lines() == []
+
+
+async def test_target_load_failure_closes_both_contexts(rig: _Rig) -> None:
+    async def hook(target: Any, href: str) -> None:
+        raise Error("net::ERR_CONNECTION_REFUSED")
+
+    rig.goto_hook = hook
+    with pytest.raises(Exception, match="ERR_CONNECTION_REFUSED"):
+        await rig.start()
+    assert rig.brave._handoffs == {}
+    assert rig.browser.contexts[1].closed
+    assert rig.code_ctx().closed
+    assert rig.brave._handoff_context is None
+    assert not rig.brave._pinned("s")
+    assert rig.audit_lines() == []
+
+
+async def test_redirect_to_blocked_host_closes_both_contexts(monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> None:
+    rig = await _make_rig(monkeypatch, tmp_path, blocked=["evil.example"])
+
+    async def hook(target: Any, href: str) -> None:
+        target.url = "https://evil.example/landing"
+
+    rig.goto_hook = hook
+    with pytest.raises(BrowserError) as info:
+        await rig.start()
+    assert str(info.value) == HIDDEN
+    assert rig.brave._handoffs == {}
+    assert rig.browser.contexts[1].closed
+    assert rig.code_ctx().closed
+
+
+async def test_blocked_start_url_creates_nothing(monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> None:
+    rig = await _make_rig(monkeypatch, tmp_path, blocked=["evil.example"])
+    with pytest.raises(BrowserError) as info:
+        await rig.start(tab=False, url="https://evil.example/x")
+    assert str(info.value) == HIDDEN
+    assert rig.browser.contexts == []
+    assert rig.brave._handoffs == {}
+
+
+async def test_window_closed_during_target_startup_is_not_left_waiting(rig: _Rig) -> None:
+    async def hook(target: Any, href: str) -> None:
+        await rig.window().close()  # the human (or a crash) closes the code window while the target loads
+
+    rig.goto_hook = hook
+    with contextlib.suppress(BrowserError):
+        await rig.start()
+    await _settle()
+    # a hand-off whose code window is gone can never be completed by a human: it must not stay active
+    assert rig.brave.handoff_list() == []
+    assert not rig.brave._pinned("s")
+    for ctx in rig.browser.contexts[1:]:
+        assert ctx.closed
+
+
+async def test_target_page_closed_during_startup_is_not_left_waiting(rig: _Rig) -> None:
+    async def hook(target: Any, href: str) -> None:
+        await target.close()
+
+    rig.goto_hook = hook
+    with contextlib.suppress(BrowserError):
+        await rig.start()
+    await _settle()
+    assert rig.brave.handoff_list() == []
+    assert not rig.brave._pinned("s")
+    assert rig.browser.contexts[1].closed
+
+
+async def test_target_context_crash_during_startup_is_not_left_waiting(rig: _Rig) -> None:
+    async def hook(target: Any, href: str) -> None:
+        target.context.fire("close", target.context)
+
+    rig.goto_hook = hook
+    with contextlib.suppress(BrowserError):
+        await rig.start()
+    await _settle()
+    assert rig.brave.handoff_list() == []
+    assert not rig.brave._pinned("s")
+
+
+# H. pinning, caps, concurrency
+
+
+async def test_pinned_session_skips_idle_lru_and_evict(rig: _Rig, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("roamr_mcp.browser._IDLE_SECONDS", 0.000001)
+    brave = rig.brave
+    rig.sess.last_used = time.monotonic() - 100
+    idle = _fake_session(_HContext())
+    idle.last_used = time.monotonic() - 50
+    brave.contexts["idle"] = idle
+    assert set(brave._idle_sessions()) == {"s", "idle"}
+    await rig.start()
+    assert brave._pinned("s")
+    assert brave._idle_sessions() == ["idle"]
+    assert brave._lru_session() == "idle"
+    await brave._evict("s", expired=True)
+    assert "s" in brave.contexts
+    assert "s" not in brave._expired
+    await brave._evict("idle", expired=False)
+    assert "idle" not in brave.contexts
+    assert brave._lru_session() is None
+
+
+async def test_evicting_unpinned_session_closes_adopted_contexts_too(rig: _Rig) -> None:
+    result, handoff = await rig.start()
+    await rig.done(handoff, result["handoffId"])
+    assert not rig.brave._pinned("s")
+    await rig.brave._evict("s", expired=False)
+    assert handoff.context.closed
+    assert rig.ctx.closed
+
+
+async def test_hand_off_context_of_other_session_not_closed_by_evicting_another(rig: _Rig) -> None:
+    other = _fake_session(_HContext())
+    other.last_used = time.monotonic()
+    rig.brave.contexts["o"] = other
+    _, handoff = await rig.start()
+    await rig.brave._evict("o", expired=False)
+    assert not handoff.context.closed
+    assert handoff.status == "waiting"
+
+
+async def test_max_active_and_independent_ids_codes_attempts(rig: _Rig) -> None:
+    started = [await rig.start(tab=False, url=f"https://example.org/{n}") for n in range(3)]
+    ids = [r["handoffId"] for r, _ in started]
+    codes = [h.code for _, h in started]
+    assert len(set(ids)) == 3
+    assert len(set(codes)) == 3
+    with pytest.raises(BrowserError, match="Too many hand-offs"):
+        await rig.start()
+    assert len(rig.browser.contexts) == 4  # code window + 3 targets; nothing created for the refused one
+    a, b = started[0][1], started[1][1]
+    with pytest.raises(BrowserError, match="Wrong code"):
+        await rig.done(a, ids[0], codes[1])  # B's code on A
+    assert a.attempts == 1
+    assert b.attempts == 0
+    await rig.cancel(ids[0])
+    assert a.context.closed
+    assert not b.context.closed
+    assert not rig.code_ctx().closed  # still needed by the others
+    assert {i["handoffId"] for i in rig.brave.handoff_list()} == {ids[1], ids[2]}
+    await rig.done(b, ids[1])
+    assert not rig.code_ctx().closed  # one more still waiting
+    await rig.cancel(ids[2])
+    assert rig.code_ctx().closed
+    tab_b = (await rig.status(ids[1]))["tabId"]
+    assert rig.sess.pages[tab_b] is b.page
+
+
+async def test_concurrent_starts_do_not_leak_a_code_window_context(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Any
+) -> None:
+    rig = await _make_rig(monkeypatch, tmp_path, yield_new_page=True)
+    first, second = await asyncio.gather(
+        rig.start(tab=False, url="https://example.org/a"), rig.start(tab=False, url="https://example.org/b")
+    )
+    assert first[0]["handoffId"] != second[0]["handoffId"]
+    await rig.cancel(first[0]["handoffId"])
+    await rig.cancel(second[0]["handoffId"])
+    await _settle()
+    # every context the daemon opened is closed once nothing is active
+    assert all(c.closed for c in rig.browser.contexts)
+
+
+async def test_adopted_cap_and_pruning(rig: _Rig) -> None:
+    hands = []
+    for n in range(4):
+        result, handoff = await rig.start(tab=False, url=f"https://example.org/{n}")
+        await rig.done(handoff, result["handoffId"])
+        hands.append(handoff)
+    assert len(rig.sess.adopted) == 4
+    with pytest.raises(BrowserError, match="Too many hand-off tabs"):
+        await rig.start(tab=False, url="https://example.org/5")
+    await hands[0].page.close()  # the agent closes one adopted tab; its empty context is pruned next start
+    await rig.start(tab=False, url="https://example.org/6")
+    await _settle()
+    assert hands[0].context.closed
+    assert hands[0].context not in rig.sess.adopted
+
+
+async def test_handoff_reserves_adoption_capacity_while_waiting(rig: _Rig) -> None:
+    for _ in range(3):
+        result, handoff = await rig.start()
+        await rig.done(handoff, result["handoffId"])
+
+    result, pending = await rig.start()
+    assert pending.context not in rig.sess.adopted
+    calls = rig.browser.calls
+    with pytest.raises(BrowserError, match="Too many hand-off tabs"):
+        await rig.start()
+    assert rig.browser.calls == calls
+
+    await rig.cancel(result["handoffId"])
+    result, replacement = await rig.start()
+    await rig.done(replacement, result["handoffId"])
+    assert len(rig.sess.adopted) == 4
+
+
+async def test_handoff_reserves_adoption_capacity_during_start(rig: _Rig) -> None:
+    for _ in range(3):
+        result, handoff = await rig.start()
+        await rig.done(handoff, result["handoffId"])
+
+    loading = asyncio.Event()
+    finish = asyncio.Event()
+    url = "https://example.org/slow"
+
+    async def hook(target: Any, href: str) -> None:
+        if href == url:
+            loading.set()
+            await finish.wait()
+
+    rig.goto_hook = hook
+    starting = asyncio.create_task(rig.start(tab=False, url=url))
+    try:
+        await loading.wait()
+        assert rig.brave.handoff_list() == []
+        with pytest.raises(BrowserError, match="Too many hand-off tabs"):
+            await rig.start()
+    finally:
+        starting.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await starting
+
+    result, replacement = await rig.start()
+    await rig.done(replacement, result["handoffId"])
+    assert len(rig.sess.adopted) == 4
+
+
+async def test_finished_records_are_bounded(rig: _Rig, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("roamr_mcp.browser._HANDOFF_KEEP", 2)
+    ids = []
+    for n in range(5):
+        result, _ = await rig.start(tab=False, url=f"https://example.org/{n}")
+        ids.append(result["handoffId"])
+        await rig.cancel(result["handoffId"])
+    await rig.start(tab=False, url="https://example.org/z")
+    assert len(rig.brave._handoffs) <= 3
+    with pytest.raises(BrowserError) as info:
+        await rig.status(ids[0])
+    assert str(info.value) == _HANDOFF_NOT_FOUND
+
+
+# I. headless refusal and input validation
+
+
+async def test_headless_refuses_handoff_and_creates_none(monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> None:
+    rig = await _make_rig(monkeypatch, tmp_path, headless=True)
+    for action in ("start", "status", "cancel"):
+        with pytest.raises(BrowserError) as info:
+            await rig.brave.handoff(
+                rig.sess, "s", {"action": action, "tabId": rig.tab_id, "reason": "r", "handoffId": "x"}
+            )
+        assert str(info.value) == _HANDOFF_VISIBLE
+    with pytest.raises(BrowserError) as info:
+        await rig.brave.call("handoff", {"action": "start", "tabId": rig.tab_id, "reason": "r"}, session="s")
+    assert str(info.value) == _HANDOFF_VISIBLE
+    assert rig.brave._handoffs == {}
+    assert rig.browser.contexts == []
+
+
+async def test_start_input_validation_creates_nothing(rig: _Rig) -> None:
+    for extra in (
+        {"reason": ""},
+        {"reason": "x" * 201},
+        {"reason": 5},
+        {"timeoutMinutes": 0},
+        {"timeoutMinutes": 31},
+        {"timeoutMinutes": True},
+        {"timeoutMinutes": "5"},
+    ):
+        with pytest.raises(BrowserError):
+            await rig.start(**extra)
+    with pytest.raises(BrowserError, match="Unknown hand-off action"):
+        await rig.brave.handoff(rig.sess, "s", {"action": "bogus"})
+    assert rig.brave._handoffs == {}
+    assert rig.browser.contexts == []
+
+
+# K. audit lines
+
+
+async def test_handoff_audit_lines_origin_only(rig: _Rig) -> None:
+    leaky = "SECRETREASON-do-not-log"
+    r1, h1 = await rig.start(reason=leaky, tab=False, url="https://example.org/path/secret?token=abc")
+    c1 = h1.code
+    await rig.cancel(r1["handoffId"])
+    r2, h2 = await rig.start(reason=leaky)
+    c2 = h2.code
+    await rig.done(h2, r2["handoffId"], c2)
+    _, h3 = await rig.start(reason=leaky, tab=False, url="https://example.net/")
+    c3 = h3.code
+    h3.expires_at = time.monotonic()
+    await rig.brave._expire_handoff(h3)
+    lines = rig.audit_lines()
+    assert [(e["tool"], e["outcome"]) for e in lines] == [
+        ("handoff", "start"),
+        ("handoff", "cancel"),
+        ("handoff", "start"),
+        ("handoff", "done"),
+        ("handoff", "start"),
+        ("handoff", "expire"),
+    ]
+    assert [e["origin"] for e in lines] == [
+        "https://example.org:443",
+        "https://example.org:443",
+        "https://example.com:443",
+        "https://example.com:443",
+        "https://example.net:443",
+        "https://example.net:443",
+    ]
+    raw = rig.audit.read_text(encoding="utf-8")
+    for needle in (c1, c2, c3, "SECRETREASON", "token=abc", "/path", "/login", r1["handoffId"]):
+        assert needle not in raw
+    assert all(set(e) == {"time", "session", "tool", "outcome", "origin"} for e in lines)
+
+
+async def test_handoff_audit_failure_is_swallowed(rig: _Rig, monkeypatch: pytest.MonkeyPatch) -> None:
+    def boom(**_kw: Any) -> None:
+        raise OSError("disk")
+
+    monkeypatch.setattr("roamr_mcp.browser.audit_log.write_audit", boom)
+    _, handoff = await rig.start()
+    assert handoff.status == "waiting"
+
+
+async def test_handoff_audit_off_writes_nothing(rig: _Rig, tmp_path: Any) -> None:
+    (tmp_path / "settings.json").write_text(json.dumps({"audit": False}))
+    await rig.start()
+    assert rig.audit_lines() == []
+
+
+# M. expiry via timer, not polling
+
+
+async def test_start_schedules_one_timer_task_that_expires(rig: _Rig, monkeypatch: pytest.MonkeyPatch) -> None:
+    real_sleep = asyncio.sleep
+    delays: list[float] = []
+
+    async def fake_sleep(delay: float, *a: Any, **k: Any) -> None:
+        delays.append(delay)
+        await real_sleep(0)
+
+    monkeypatch.setattr("roamr_mcp.browser.asyncio.sleep", fake_sleep)
+    _, handoff = await rig.start(timeoutMinutes=1)
+    assert isinstance(handoff.task, asyncio.Task)
+    await handoff.task
+    waits = [d for d in delays if d > 1]  # other fake awaits sleep(0)
+    assert len(waits) == 1
+    assert 55 < waits[0] <= 60
+    assert handoff.status == "expired"
+    assert handoff.context.closed
+    assert [e["outcome"] for e in rig.audit_lines()] == ["start", "expire"]
+
+
+async def test_expire_waits_remaining_time_then_ends(rig: _Rig, monkeypatch: pytest.MonkeyPatch) -> None:
+    _, handoff = await rig.start()
+    assert handoff.task is not None
+    assert not handoff.task.done()
+    handoff.task.cancel()
+    waits: list[float] = []
+    real_sleep = asyncio.sleep
+
+    async def fake_sleep(delay: float, *a: Any, **k: Any) -> None:
+        waits.append(delay)
+        await real_sleep(0)
+
+    monkeypatch.setattr("roamr_mcp.browser.asyncio.sleep", fake_sleep)
+    handoff.expires_at = time.monotonic() + 7
+    await rig.brave._expire_handoff(handoff)
+    assert 6 < waits[0] <= 7
+    assert handoff.status == "expired"
+    past = rig.brave._handoffs[next(iter(rig.brave._handoffs))]
+    assert past is handoff
+    handoff.status = "waiting"
+    handoff.expires_at = 0.0
+    await rig.brave._expire_handoff(handoff)
+    assert waits[-1] == 0.0
+
+
+async def test_done_cancels_expiry_timer_and_late_expiry_is_noop(rig: _Rig) -> None:
+    result, handoff = await rig.start()
+    task = handoff.task
+    assert task is not None
+    await rig.done(handoff, result["handoffId"])
+    await _settle()
+    assert task.cancelled()
+    await rig.brave._end_handoff(handoff, "expired")
+    assert handoff.status == "done"
+    assert not handoff.context.closed
+
+
+async def test_handoff_list_has_no_codes_and_only_waiting(rig: _Rig) -> None:
+    result, handoff = await rig.start()
+    listing = rig.brave.handoff_list()
+    assert listing == [
+        {"handoffId": result["handoffId"], "origin": "https://example.com:443", "expiresAt": handoff.expires_iso}
+    ]
+    assert handoff.code not in json.dumps(listing)
+    assert await rig.brave.call("handoff_list", {}, session="s") == listing
+    await rig.brave.call("handoff_done", {"handoffId": result["handoffId"], "code": handoff.code}, session="s")
+    assert rig.brave.handoff_list() == []
