@@ -49,7 +49,7 @@ def make_state() -> tuple[SearchState, Clock, FakeSleep]:
 
 
 def test_constants() -> None:
-    assert ENGINES == ("Brave", "DuckDuckGo", "Google", "Bing", "Yahoo")
+    assert ENGINES == ("DuckDuckGo", "Google", "Bing", "Yahoo", "Brave")
     assert SEARCH_TEMPLATES == {
         "Brave": "https://search.brave.com/search?q=<query>",
         "DuckDuckGo": "https://duckduckgo.com/?q=<query>",
@@ -359,9 +359,91 @@ async def test_wait_gap_fractional_remaining_sleeps() -> None:
     assert sleep.calls == [pytest.approx(0.5)]
 
 
-def test_next_engine_unknown_engine_wraps_to_brave() -> None:
+def test_next_engine_unknown_engine_starts_at_first() -> None:
     state, _, _ = make_state()
-    assert state.next_engine("Unknown") == "Brave"
+    assert state.next_engine("Unknown") == "DuckDuckGo"
+
+
+def test_suggest_engine_excludes_brave_cooling_and_tried() -> None:
+    state, _, _ = make_state()
+    assert state.suggest_engine([]) == "DuckDuckGo"
+    assert state.suggest_engine(["DuckDuckGo"]) == "Google"
+    state.record_bot_check("Google")
+    assert state.suggest_engine(["DuckDuckGo"]) == "Bing"
+    assert state.suggest_engine(["DuckDuckGo", "Bing", "Brave"]) == "Yahoo"
+    assert state.suggest_engine(["DuckDuckGo", "Bing", "Yahoo"]) is None
+
+
+def test_brave_notice_with_and_without_suggestion() -> None:
+    state, _, _ = make_state()
+    note = state.brave_notice([])
+    assert "Brave Search hides result addresses (cloaked redirects)" in note
+    assert "DuckDuckGo: https://duckduckgo.com/?q=<query>" in note
+    none = state.brave_notice(["DuckDuckGo", "Google", "Bing", "Yahoo"])
+    assert "No other engine is available" in none
+    assert "Open the official pages directly." in none
+
+
+@pytest.mark.parametrize(
+    ("engine", "url", "kept"),
+    [
+        ("Brave", "https://search.brave.com/search?q=x", False),
+        ("Brave", "https://example.com/a", True),
+        ("DuckDuckGo", "https://duckduckgo.com/y.js?x=1", False),
+        ("DuckDuckGo", "https://html.duckduckgo.com/html?q=x", False),
+        ("DuckDuckGo", "https://links.duckduckgo.com/d.js", False),
+        ("DuckDuckGo", "https://duckduckgo.com.evil.example/a", True),
+        ("Google", "https://www.google.com/search?q=x", False),
+        ("Google", "https://google.co.uk/search?q=x", False),
+        ("Google", "https://consent.google.com/m", False),
+        ("Google", "https://notgoogle.com/a", True),
+        ("Bing", "https://www.bing.com/images/search?q=x", False),
+        ("Bing", "https://bing.com.evil.example/a", True),
+        ("Yahoo", "https://search.yahoo.com/search?p=x", False),
+        ("Yahoo", "https://r.search.yahoo.com/_ylt=x", False),
+        ("Yahoo", "https://example.com/search.yahoo.com", True),
+    ],
+)
+def test_own_host_dropped_and_counted(engine: str, url: str, kept: bool) -> None:
+    cands = [{"title": "Example Domain", "url": url, "snippet": ""}]
+    res, dropped = filter_search_results(cands, "Example Domain", engine)
+    assert (len(res), dropped) == ((1, 0) if kept else (0, 1))
+
+
+def test_own_host_not_applied_without_engine() -> None:
+    cands = [{"title": "Example Domain", "url": "https://search.brave.com/x", "snippet": ""}]
+    assert filter_search_results(cands, "Example Domain")[1] == 0
+
+
+def test_wrapper_unwrapping_to_own_host_dropped() -> None:
+    wrapped = "https://duckduckgo.com/l/?uddg=https%3A%2F%2Fduckduckgo.com%2Fsettings"
+    cands = [{"title": "Example Domain", "url": wrapped, "snippet": ""}]
+    assert filter_search_results(cands, "Example Domain", "DuckDuckGo") == ([], 1)
+
+
+def test_yahoo_ru_unwrap_wrapper_path() -> None:
+    target = "https://example.com/page?a=1"
+    path_form = (
+        "https://r.search.yahoo.com/_ylt=A/RV=2/RE=1/RO=10/RU=https%3a%2f%2fexample.com%2fpage%3fa%3d1/RK=2/RS=z"
+    )
+    assert unwrap_result_url(path_form) == target
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://example.org/x/RU=https%3A%2F%2Fexample.com%2F/RK=2",
+        "https://search.yahoo.com/x/RU=https%3A%2F%2Fexample.com%2F/RK=2",
+        "https://r.search.yahoo.com/x/RU=https%3A%2F%2Fexample.com%2F",
+        "https://r.search.yahoo.com/x/RK=2?RU=https%3A%2F%2Fexample.com%2F",
+        "https://r.search.yahoo.com/x/RU=https%3A%2F%2Fa.example%2F/RU=https%3A%2F%2Fb.example%2F/RK=2",
+        "https://r.search.yahoo.com/x/RU=/RK=2",
+        "https://r.search.yahoo.com/x/RU=javascript%3Aalert(1)/RK=2",
+        "https://r.search.yahoo.com/x/RU=https%3A%2F%2F/RK=2",
+    ],
+)
+def test_yahoo_ru_not_unwrapped_without_valid_wrapper(url: str) -> None:
+    assert unwrap_result_url(url) == url
 
 
 def test_engine_for_path_must_match_exactly() -> None:

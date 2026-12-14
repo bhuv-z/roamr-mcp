@@ -2395,8 +2395,38 @@ class Brave:
             raise BrowserError(CHANGED)
         return self._drain_dialogs(sess, page, {"met": met, "waitedMs": int((time.monotonic() - started) * 1000)})
 
-    async def _search_extract(self, page: Any) -> dict[str, Any]:
-        """Run SEARCH_RESULTS (isolated world when possible) and keep only results the visible text confirms."""
+    async def _settle_search_document(self, page: Page) -> None:
+        """Wait for a quiet URL and document before starting the guarded search read."""
+        previous: tuple[str, int | float] | None = None
+        quiet_since = 0.0
+        try:
+            async with asyncio.timeout(2.5):
+                while not page.is_closed():
+                    url = page.url
+                    identity = None
+                    try:
+                        probe = await page.main_frame.evaluate("({href: location.href, docId: performance.timeOrigin})")
+                        if isinstance(probe, dict) and probe.get("href") == url == page.url:
+                            doc_id = probe.get("docId")
+                            if isinstance(doc_id, int | float) and not isinstance(doc_id, bool):
+                                identity = (url, doc_id)
+                    except Error:
+                        pass  # A navigation can destroy the execution context between polls.
+                    now = time.monotonic()
+                    if identity != previous:
+                        previous, quiet_since = identity, now
+                    elif identity is not None and now - quiet_since >= 0.4:
+                        return
+                    await asyncio.sleep(0.05)
+        except TimeoutError:
+            pass
+        raise BrowserError(CHANGED)
+
+    async def _search_extract(self, page: Any, engine: str | None = None) -> dict[str, Any]:
+        """Run SEARCH_RESULTS (isolated world when possible) and keep only results the visible text confirms.
+
+        ``engine`` is the engine that actually responded; its own-host results are dropped.
+        """
         frame = page.main_frame
         settings = load_settings()
         if not frame_visible(frame, settings.blocked, None):
@@ -2439,8 +2469,21 @@ class Brave:
             if tread.cdp is not None:
                 with contextlib.suppress(Exception):
                     await tread.cdp.detach()
-        kept, dropped = filter_search_results(candidates, tread.data["text"])
+        kept, dropped = filter_search_results(candidates, tread.data["text"], engine)
         return {"results": kept, "hiddenResultsRemoved": dropped}
+
+    def _brave_notice_result(self, query: str, tried: list[str]) -> dict[str, Any]:
+        """Zero-result shape carrying the Brave notice; no navigation and no cool-down change."""
+        return {
+            "tabId": "",
+            "engine": "Brave",
+            "tried": tried,
+            "count": 0,
+            "url": SEARCH_TEMPLATES["Brave"].replace("<query>", quote(query)),
+            "note": self._search.brave_notice([t for t in tried if t != "Brave"]),
+            "hiddenResultsRemoved": 0,
+            "results": [],
+        }
 
     async def search(
         self,
@@ -2457,6 +2500,8 @@ class Brave:
         max_results = int(args.get("maxResults", 8))
         requested = args.get("engine")
         first = requested if requested in ENGINES else ENGINES[0]
+        if first == "Brave":
+            return self._brave_notice_result(query, ["Brave"])
         cur = first if not self._search.cooling(first) else self._search.next_engine(first)
         engines: list[str] = []
         while cur is not None and len(engines) < 3:
@@ -2465,6 +2510,8 @@ class Brave:
         tried: list[str] = []
         last_url = ""
         for engine in engines:
+            if engine == "Brave":
+                return self._brave_notice_result(query, [*tried, "Brave"])
             tried.append(engine)
             href = SEARCH_TEMPLATES[engine].replace("<query>", quote(query))
             last_url = href
@@ -2481,7 +2528,8 @@ class Brave:
                 continue  # the open path already recorded the cool-down and raised the block/refusal message
             tab_id = nav.get("tabId")
             page = await self.page(sess, tab_id)
-            extracted = await self._search_extract(page)
+            await self._settle_search_document(page)
+            extracted = await self._search_extract(page, engine)
             results = extracted["results"]
             if results:
                 results = results[:max_results]

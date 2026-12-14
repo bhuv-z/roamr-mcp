@@ -53,9 +53,9 @@ from roamr_mcp.browser import (
 )
 from roamr_mcp.egress import MAX_REFUSALS, EgressProxy, _parse_request
 from roamr_mcp.local_view import TEMP_ROOT, VIEW_DENIED, VIRTUAL_ORIGIN, file_url, virtual_url
-from roamr_mcp.page_scripts import SENSITIVE_FOCUS, SOURCE
+from roamr_mcp.page_scripts import SEARCH_RESULTS, SENSITIVE_FOCUS, SOURCE, VISIBLE_TEXT
 from roamr_mcp.pdf import PdfError
-from roamr_mcp.search_engines import SEARCH_NOTE, SEARCH_TEMPLATES
+from roamr_mcp.search_engines import ENGINES, SEARCH_NOTE, SEARCH_TEMPLATES
 from roamr_mcp.settings import agent_visible
 
 
@@ -3795,18 +3795,14 @@ async def test_wait_raises_changed_when_page_changed(monkeypatch: pytest.MonkeyP
 # --- search: the engine fallback loop -----------------------------------------
 
 
-class _SearchPage:
-    """Fake page for brave.search: only .url is read, because the extraction is stubbed."""
-
-    def __init__(self, url: str = "https://example.com/results") -> None:
-        self.url = url
-        self.main_frame = object()
-
-
 def _search_brave(
-    monkeypatch: pytest.MonkeyPatch, navs: list[dict[str, Any]], extracted: list[dict[str, Any]]
+    monkeypatch: pytest.MonkeyPatch,
+    navs: list[dict[str, Any]],
+    extracted: list[dict[str, Any]] | None = None,
+    *,
+    search_page: _FakeTab | None = None,
 ) -> tuple[Brave, list[dict[str, Any]]]:
-    """Brave with call/_search_extract/page stubbed: `navs` and `extracted` are consumed in order."""
+    """Stub navigation, and optionally bypass settling and extraction to test fallback routing alone."""
     brave = Brave(headless=True)
     opened: list[dict[str, Any]] = []
 
@@ -3816,16 +3812,76 @@ def _search_brave(
             return navs.pop(0)
         return {}
 
-    async def extract(_page: Any) -> dict[str, Any]:
+    async def extract(_page: Any, _engine: str | None = None) -> dict[str, Any]:
+        assert extracted is not None
         return extracted.pop(0)
 
-    async def page(_sess: Any, _tab_id: str) -> Any:
-        return _SearchPage()
+    async def settle(_page: Any) -> None:
+        pass
 
     monkeypatch.setattr(brave, "call", call)
-    monkeypatch.setattr(brave, "_search_extract", extract)
-    monkeypatch.setattr(brave, "page", page)
+    if extracted is not None:
+        monkeypatch.setattr(brave, "_settle_search_document", settle)
+        monkeypatch.setattr(brave, "_search_extract", extract)
+    page = search_page or _FakeTab("https://example.com/results", "Results")
+    monkeypatch.setattr(brave, "page", _stub_page_sess(page))
     return brave, opened
+
+
+_SEARCH_RESULT = {"title": "Example result", "url": "https://example.com/", "snippet": ""}
+
+
+class _SearchFrame(FakeFrame):
+    def __init__(self, url: str, *, change: str = "") -> None:
+        super().__init__(url)
+        self.change = change
+        self.ready_at = time.monotonic() + 0.15
+        self.doc_id = 1
+        self.reads = 0
+
+    async def evaluate(self, expr: str) -> dict[str, Any]:
+        if self.change == "settling":
+            self.doc_id += 1  # Reload the same URL with a new document on every poll.
+        identity = {"href": self.url, "docId": self.doc_id}
+        ready = time.monotonic() >= self.ready_at
+        if expr == VISIBLE_TEXT:
+            self.reads += 1
+            return {**identity, "text": _SEARCH_RESULT["title"] if ready else ""}
+        if expr == SEARCH_RESULTS:
+            if self.change == "extracting":
+                self.doc_id += 1
+            return {**identity, "results": [_SEARCH_RESULT] if ready else []}
+        assert expr.startswith("({href:")
+        return identity
+
+
+class _SearchPage(_FakeTab):
+    def __init__(self, *, change: str = "") -> None:
+        super().__init__("https://duckduckgo.com/?q=cats", "Cats")
+        self.main_frame = _SearchFrame(self.url, change=change)
+        self.frames = [self.main_frame]
+        self.context = _ReadContext(_NoWorldCDP())  # Exercise the real search read using the fake frame.
+
+
+async def test_search_waits_for_delayed_same_document_results(monkeypatch: pytest.MonkeyPatch) -> None:
+    page = _SearchPage()
+    brave, opened = _search_brave(monkeypatch, [{"tabId": "t1", "botCheck": False}], search_page=page)
+    result = await brave.search(
+        _fake_session(), {"query": "cats"}, session="s", screenshot_dirs=[], cwd=None, view_dirs=[]
+    )
+    assert result["results"] == [_SEARCH_RESULT]
+    assert page.main_frame.reads == len(opened) == 1
+
+
+@pytest.mark.parametrize(("change", "reads"), [("settling", 0), ("extracting", 1)])
+async def test_search_rejects_document_changes(monkeypatch: pytest.MonkeyPatch, change: str, reads: int) -> None:
+    page = _SearchPage(change=change)
+    brave, opened = _search_brave(monkeypatch, [{"tabId": "t1", "botCheck": False}], search_page=page)
+    with pytest.raises(BrowserError) as exc:
+        await brave.search(_fake_session(), {"query": "cats"}, session="s", screenshot_dirs=[], cwd=None, view_dirs=[])
+    assert str(exc.value) == CHANGED
+    assert page.main_frame.reads == reads
+    assert len(opened) == 1
 
 
 # guards browser.py search: results on the first engine are returned without advancing
@@ -3839,14 +3895,14 @@ async def test_search_returns_results_from_first_engine(monkeypatch: pytest.Monk
     result = await brave.search(
         _fake_session(), {"query": "cats"}, session="s", screenshot_dirs=[], cwd=None, view_dirs=[]
     )
-    assert result["engine"] == "Brave"
-    assert result["tried"] == ["Brave"]
+    assert result["engine"] == "DuckDuckGo"
+    assert result["tried"] == ["DuckDuckGo"]
     assert result["count"] == 1
     assert result["results"] == [first]
     assert result["tabId"] == "t1"
     assert result["note"] == SEARCH_NOTE
     assert len(opened) == 1  # the second engine was never opened
-    assert opened[0]["url"] == SEARCH_TEMPLATES["Brave"].replace("<query>", quote("cats"))
+    assert opened[0]["url"] == SEARCH_TEMPLATES["DuckDuckGo"].replace("<query>", quote("cats"))
 
 
 # guards browser.py search: empty results with a bot check advance to the next engine and cool it down
@@ -3860,12 +3916,12 @@ async def test_search_falls_back_after_bot_check(monkeypatch: pytest.MonkeyPatch
     result = await brave.search(
         _fake_session(), {"query": "cats"}, session="s", screenshot_dirs=[], cwd=None, view_dirs=[]
     )
-    assert result["engine"] == "DuckDuckGo"
-    assert result["tried"] == ["Brave", "DuckDuckGo"]
+    assert result["engine"] == "Google"
+    assert result["tried"] == ["DuckDuckGo", "Google"]
     assert len(result["tried"]) == 2
     assert result["results"] == [second]
     assert len(opened) == 2
-    assert brave._search.cooling("Brave") is True  # the bot check started a cool-down
+    assert brave._search.cooling("DuckDuckGo") is True  # the bot check started a cool-down
 
 
 # guards browser.py search: maxResults truncates the returned results
@@ -3901,12 +3957,47 @@ async def test_search_all_engines_empty(monkeypatch: pytest.MonkeyPatch) -> None
     )
     assert result["count"] == 0
     assert result["results"] == []
-    assert result["tried"] == ["Brave", "DuckDuckGo", "Google"]
+    assert result["tried"] == ["DuckDuckGo", "Google", "Bing"]
     assert len(result["tried"]) <= 3
     assert result["tabId"] == ""
     assert result["engine"] == ""
-    assert result["url"] == SEARCH_TEMPLATES["Google"].replace("<query>", quote("cats"))
+    assert result["url"] == SEARCH_TEMPLATES["Bing"].replace("<query>", quote("cats"))
     assert len(opened) == 3
+
+
+# guards browser.py search: explicit Brave returns the notice, opens nothing, changes no cool-down
+async def test_search_explicit_brave_returns_notice(monkeypatch: pytest.MonkeyPatch) -> None:
+    brave, opened = _search_brave(monkeypatch, [], [])
+    result = await brave.search(
+        _fake_session(), {"query": "cats", "engine": "Brave"}, session="s", screenshot_dirs=[], cwd=None, view_dirs=[]
+    )
+    assert opened == []
+    assert result["engine"] == "Brave"
+    assert result["tried"] == ["Brave"]
+    assert result["count"] == 0
+    assert result["results"] == []
+    assert result["tabId"] == ""
+    assert result["hiddenResultsRemoved"] == 0
+    assert result["url"] == SEARCH_TEMPLATES["Brave"].replace("<query>", quote("cats"))
+    assert "Brave Search hides result addresses (cloaked redirects)" in result["note"]
+    assert "DuckDuckGo" in result["note"]
+    assert not any(brave._search.cooling(e) for e in ENGINES)
+
+
+# guards browser.py search: a fallback that reaches Brave stops with the notice and never opens Brave
+async def test_search_fallback_reaching_brave_returns_notice(monkeypatch: pytest.MonkeyPatch) -> None:
+    empty = {"results": [], "hiddenResultsRemoved": 0}
+    brave, opened = _search_brave(monkeypatch, [{"tabId": "t1", "botCheck": False}], [empty])
+    result = await brave.search(
+        _fake_session(), {"query": "cats", "engine": "Yahoo"}, session="s", screenshot_dirs=[], cwd=None, view_dirs=[]
+    )
+    assert [o["url"] for o in opened] == [SEARCH_TEMPLATES["Yahoo"].replace("<query>", quote("cats"))]
+    assert result["engine"] == "Brave"
+    assert result["tried"] == ["Yahoo", "Brave"]
+    assert result["count"] == 0
+    assert "Brave Search hides result addresses (cloaked redirects)" in result["note"]
+    assert "Yahoo" not in result["note"]
+    assert not brave._search.cooling("Brave")
 
 
 # guards browser.py call: the search method dispatches to the search() method

@@ -439,11 +439,11 @@ SEARCH_RESULTS = r"""(() => {
       return collapse(text).slice(0, MAX_SNIPPET);
     };
     const seen = new Set();
-    const add = (a, container) => {
+    const add = (a, container, given) => {
       if (out.results.length >= MAX_RESULTS) return false;
       const url = absUrl(a.getAttribute('href'));
       if (!url || seen.has(url)) return true;
-      const title = titleOf(a);
+      const title = given || titleOf(a);
       if (!title) return true;
       if (!shown(a) || (container && !shown(container))) return true;
       seen.add(url);
@@ -461,16 +461,35 @@ SEARCH_RESULTS = r"""(() => {
     }
     if (!out.results.length) {
       let n = 0;
+      // Internal links (own host, /go/, settings, vertical tabs, altered-query) never reach the candidate budget.
+      const WRAP = /^\/(?:url|l|ck\/a)\/?$/;
+      const INTERNAL = /^\/(?:go\/|settings|images|videos)/;
+      const internal = a => {
+        try {
+          const u = new URL(a.getAttribute('href'), location.href);
+          if (u.hostname.toLowerCase() !== host) return false;
+          if (INTERNAL.test(u.pathname) || /alteredQuery/i.test(u.search)) return true;
+          return !WRAP.test(u.pathname);
+        } catch (e) { return true; }
+      };
+      // Fallback title: heading text, else the anchor's first non-empty line (breadcrumb/URL lines follow it).
+      const fbTitle = a => {
+        const h = a.matches('h1,h2,h3,h4,h5,h6') ? a : a.querySelector('h1,h2,h3,h4,h5,h6');
+        if (h && h.innerText) return collapse(h.innerText).slice(0, MAX_TITLE);
+        const lines = String(a.innerText || a.textContent || '').split(/\n+/).map(collapse).filter(Boolean);
+        return (lines[0] || '').slice(0, MAX_TITLE);
+      };
       for (const a of document.querySelectorAll('a[href]')) {
         if (n >= MAX_FALLBACK) break;
-        const label = titleOf(a);
+        if (internal(a)) continue;
+        const label = fbTitle(a);
         if (label.replace(/[^\p{L}\p{N}]/gu, '').length < 8) continue;
         let c = a.parentElement;
         for (let d = 0; c && d < 4; d++, c = c.parentElement) {
           if (collapse(c.innerText).length > label.length + 20 || c.matches('li,article,section')) break;
         }
         const before = out.results.length;
-        add(a, c);
+        add(a, c, label);
         if (out.results.length > before) n++;
       }
     }

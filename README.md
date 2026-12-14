@@ -62,7 +62,7 @@ See the [WSL2 guide](https://serverlessdna.com/strands/ai-assisted-development/c
 2. Read the results, then open one.
 3. Open a local page with a `file://` URL under an allowed root.
 
-Use `brave_search` to search: it opens the engine's results page in a new tab and falls back across engines. `brave_read` adds an `article` mode to extract a page's main article. Use the browser for pages that need JavaScript, clicks, pagination or forms; `webfetch` or `curl` is fine for static pages and APIs. The full tool reference is in [docs/tools.md](docs/tools.md); settings, commands and environment variables are in [docs/configuration.md](docs/configuration.md).
+Use `brave_search` to search: it opens the engine's results page in a new tab, defaults to DuckDuckGo, and falls back across engines; asking for Brave returns a notice (no results) because Brave hides result addresses. `brave_read` adds an `article` mode to extract a page's main article. Use the browser for pages that need JavaScript, clicks, pagination or forms; `webfetch` or `curl` is fine for static pages and APIs. The full tool reference is in [docs/tools.md](docs/tools.md); settings, commands and environment variables are in [docs/configuration.md](docs/configuration.md).
 
 ## Key properties
 
