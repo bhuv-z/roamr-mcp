@@ -39,7 +39,7 @@ import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from typing import Any, cast
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 
 import handoff_smoke
 import pypdf
@@ -268,6 +268,23 @@ def _tab_id(result: types.CallToolResult) -> str:
         return ""
     tab_id = _json(result).get("tabId")
     return tab_id if isinstance(tab_id, str) else ""
+
+
+# DuckDuckGo hosts that only wrap result addresses; a search result must not point at one.
+_DDG_OWN_HOSTS = frozenset({"duckduckgo.com", "html.duckduckgo.com", "links.duckduckgo.com"})
+
+
+def _url_hostname(url: Any) -> str:
+    """The hostname of ``url`` when it is an absolute http(s) URL with a hostname, else ``""``."""
+    if not isinstance(url, str):
+        return ""
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return ""
+    if parts.scheme not in ("http", "https"):
+        return ""
+    return parts.hostname or ""
 
 
 async def _read_text(session: ClientSession, tab_id: str, meta: RequestParamsMeta) -> str:
@@ -1293,8 +1310,9 @@ async def _run_checks(
             await session.call_tool("brave_close", {"tabId": before_tab})
         checker.check("beforeunload dialog reported on navigate", unload_ok, unload_detail)
 
-        # (k2e) brave_search returns the result shape (online only; the result count is not
-        # asserted because engines may bot-check and return empty results)
+        # (k2e) brave_search: the default search returns DuckDuckGo results with unwrapped
+        # addresses, while an explicit Brave request returns zero results plus the notice
+        # (online only)
         if offline:
             print("SKIP: brave_search (offline)")
         else:
@@ -1304,16 +1322,45 @@ async def _run_checks(
             if not search_res.is_error:
                 data = _json(search_res)
                 results = data.get("results")
+                hits: list[tuple[Any, str]] = []
+                if isinstance(results, list):
+                    hits = [(r, _url_hostname(r.get("url"))) for r in results if isinstance(r, dict)]
                 search_ok = (
-                    isinstance(data.get("engine"), str)
-                    and isinstance(data.get("tried"), list)
-                    and isinstance(results, list)
+                    data.get("engine") == "DuckDuckGo"
                     and isinstance(data.get("count"), int)
+                    and data["count"] >= 1
+                    and isinstance(results, list)
+                    and any(
+                        str(r.get("title") or "").strip() and host and host not in _DDG_OWN_HOSTS for r, host in hits
+                    )
+                    and all(host not in _DDG_OWN_HOSTS for _, host in hits)
                 )
-                search_detail = f"engine={data.get('engine')!r} tried={data.get('tried')!r} count={data.get('count')}"
+                search_detail = (
+                    f"engine={data.get('engine')!r} tried={data.get('tried')!r} "
+                    f"count={data.get('count')!r} note={data.get('note')!r}"
+                )
             else:
                 search_detail = _text(search_res)
-            checker.check("brave_search returns result shape", search_ok, search_detail)
+            checker.check("brave_search default returns DuckDuckGo results", search_ok, search_detail)
+
+            brave_res = await session.call_tool("brave_search", {"query": "python", "engine": "Brave"})
+            brave_ok = False
+            brave_detail = ""
+            if not brave_res.is_error:
+                brave_data = _json(brave_res)
+                brave_ok = (
+                    brave_data.get("engine") == "Brave"
+                    and brave_data.get("count") == 0
+                    and brave_data.get("results") == []
+                    and "Brave Search hides result addresses" in str(brave_data.get("note") or "")
+                )
+                brave_detail = (
+                    f"engine={brave_data.get('engine')!r} tried={brave_data.get('tried')!r} "
+                    f"count={brave_data.get('count')!r} note={brave_data.get('note')!r}"
+                )
+            else:
+                brave_detail = _text(brave_res)
+            checker.check("brave_search engine=Brave returns zero results and notice", brave_ok, brave_detail)
 
         # (k3) local page viewing through the virtual origin
         view = tmp / "view"

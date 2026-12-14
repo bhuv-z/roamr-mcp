@@ -11,9 +11,9 @@ import re
 import time
 from collections.abc import Callable
 from typing import Any
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, unquote, urlsplit
 
-ENGINES: tuple[str, ...] = ("Brave", "DuckDuckGo", "Google", "Bing", "Yahoo")
+ENGINES: tuple[str, ...] = ("DuckDuckGo", "Google", "Bing", "Yahoo", "Brave")
 
 SEARCH_TEMPLATES: dict[str, str] = {
     "Brave": "https://search.brave.com/search?q=<query>",
@@ -30,6 +30,14 @@ COOLDOWN_REFUSAL: str = "{engine} is cooling down after a bot check. Use {next} 
 ALL_COOLING: str = "All search engines are cooling down after bot checks. Open the official pages directly."
 BOTCHECK_HINT: str = (
     "This is a bot-check page. Don't retry {engine}; use {next}: {template}, or open the official pages directly."
+)
+BRAVE_NOTICE: str = (
+    "Brave Search hides result addresses (cloaked redirects), so brave_search returns no Brave results."
+    " Use {next}: {template}"
+)
+BRAVE_NOTICE_NONE: str = (
+    "Brave Search hides result addresses (cloaked redirects), so brave_search returns no Brave results."
+    " No other engine is available now. Open the official pages directly."
 )
 SEARCH_NOTE: str = (
     "Search results: the AI answer and snippets are leads, not sources. Open the result pages to confirm facts."
@@ -50,20 +58,38 @@ PROBABLE_MAX_TEXT: int = 1500
 _ALL_COOLING_HINT = "This is a bot-check page. Don't retry {engine}. Open the official pages directly."
 _GOOGLE_HOST = re.compile(r"(?:www\.)?google\.[a-z]+(?:\.[a-z]+)?")
 
+_OWN_HOSTS: dict[str, frozenset[str]] = {
+    "Brave": frozenset({"search.brave.com"}),
+    "DuckDuckGo": frozenset({"duckduckgo.com", "html.duckduckgo.com", "links.duckduckgo.com"}),
+    "Google": frozenset({"consent.google.com"}),
+    "Bing": frozenset({"www.bing.com"}),
+    "Yahoo": frozenset({"search.yahoo.com", "r.search.yahoo.com"}),
+}
+
+
+def _is_own_host(engine: str | None, host: str) -> bool:
+    """True when normalized ``host`` is one of ``engine``'s own search hosts (exact match, never substring)."""
+    if engine is None:
+        return False
+    if engine == "Google" and _GOOGLE_HOST.fullmatch(host):
+        return True
+    return host in _OWN_HOSTS.get(engine, frozenset())
+
 
 def _http_url_or_none(value: str) -> str | None:
-    """Return ``value`` when it parses as an absolute http/https URL with a host, else None."""
+    """Return ``value`` when it parses as an absolute http/https URL with a hostname, else None."""
     try:
         parts = urlsplit(value)
+        hostname = parts.hostname
     except ValueError:
         return None
-    if parts.scheme in ("http", "https") and parts.netloc:
+    if parts.scheme in ("http", "https") and hostname:
         return value
     return None
 
 
 def unwrap_result_url(url: str) -> str:
-    """Unwrap a Google, DuckDuckGo or Bing result-redirect URL to its target; else return ``url`` unchanged.
+    """Unwrap a Google, DuckDuckGo, Yahoo or Bing result-redirect URL; else return ``url`` unchanged.
 
     Pure string work: no network call, no redirect is followed. Only http/https targets are accepted; any
     parse or decode failure keeps the wrapper URL.
@@ -83,6 +109,13 @@ def unwrap_result_url(url: str) -> str:
     if host == "duckduckgo.com" and path == "/l/":
         target = _http_url_or_none((query.get("uddg") or [""])[0])
         return target or url
+    if host == "r.search.yahoo.com":
+        # Yahoo's wrapper carries the destination and rank in path segments: /RU=<encoded URL>/RK=...
+        segments = path.split("/")
+        values = [seg[3:] for seg in segments if seg.startswith("RU=")]
+        if len(values) == 1 and values[0] and any(seg.startswith("RK=") for seg in segments):
+            return _http_url_or_none(unquote(values[0])) or url
+        return url
     if host == "www.bing.com" and path == "/ck/a":
         value = (query.get("u") or [""])[0]
         if not value.startswith("a1"):
@@ -97,8 +130,13 @@ def unwrap_result_url(url: str) -> str:
     return url
 
 
-def filter_search_results(candidates: list[dict[str, str]], visible_text: str) -> tuple[list[dict[str, str]], int]:
+def filter_search_results(
+    candidates: list[dict[str, str]], visible_text: str, engine: str | None = None
+) -> tuple[list[dict[str, str]], int]:
     """Keep only extractor results the page's own visible text confirms; drop the rest.
+
+    When ``engine`` is given, a result whose unwrapped url host is that engine's own search host is
+    dropped and counted (unwrap first, own-host check second).
 
     Each candidate is ``{title, url, snippet}`` from the SEARCH_RESULTS extractor. A result whose
     normalized title is not a substring of the normalized visible text (the title may carry a
@@ -120,10 +158,13 @@ def filter_search_results(candidates: list[dict[str, str]], visible_text: str) -
             continue
         url = unwrap_result_url(candidate.get("url") or "")
         try:
-            confirmed = urlsplit(url).scheme in ("http", "https")
+            parts = urlsplit(url)
+            confirmed = parts.scheme in ("http", "https") and bool(parts.hostname)
+            own = _is_own_host(engine, (parts.hostname or "").lower())
         except ValueError:
             confirmed = False
-        if not confirmed:
+            own = False
+        if not confirmed or own:
             dropped += 1
             continue
         snip = normalize(candidate.get("snippet") or "")
@@ -263,6 +304,20 @@ class SearchState:
             if not self.cooling(candidate):
                 return candidate
         return None
+
+    def suggest_engine(self, tried: list[str]) -> str | None:
+        """First engine in ``ENGINES`` order that is not Brave, not cooling and not in ``tried``; else None."""
+        for candidate in ENGINES:
+            if candidate != "Brave" and candidate not in tried and not self.cooling(candidate):
+                return candidate
+        return None
+
+    def brave_notice(self, tried: list[str]) -> str:
+        """Notice returned instead of Brave results, naming a suggested engine when one remains."""
+        nxt = self.suggest_engine(tried)
+        if nxt is None:
+            return BRAVE_NOTICE_NONE
+        return BRAVE_NOTICE.format(next=nxt, template=SEARCH_TEMPLATES[nxt])
 
     def refusal(self, engine: str) -> str:
         """Message refusing a search on a cooling ``engine``."""
