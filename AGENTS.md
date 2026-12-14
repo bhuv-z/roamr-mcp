@@ -71,18 +71,21 @@ Strong success criteria let you loop independently. Weak criteria ("make it work
 
 ## Agent Roles and Delegation
 
-Find your role below and follow its rules.
+Find your role below and follow its rules. Each role is an OpenCode agent in `.opencode/agents/`; its model and permissions are set there. Choose agents by ID, never by model.
 
 ROLES
-- Lead: Opus 5.5 (main session). Drafts and finalises the plan with the Co-planner, hands it to the Coordinator, and does the final review. Also reviews any change touching auth, secrets handling, input validation, shell/subprocess calls or file system access. Does not implement or run individual steps.
-- Co-planner and Coordinator: Deepseek V4 Pro. Critiques the Lead's draft plan, then carries out the agreed plan: writes contracts, picks Builders and Runners, verifies each step, and assembles the review packet.
+- `lead` (main session): drafts the plan, sends it with the critique to `arbiter`, hands the final plan to `coordinator`, forwards the review packet to `arbiter`, talks to the user, commits after approval. Does not implement or run steps, except trivial tasks.
+- `arbiter`: decides the plan, and does the final review of every change whichever agent built it, including changes touching auth, secrets handling, input validation, shell/subprocess calls or file system access. Called only by `lead`, only at the WORKFLOW points below.
+- `critic`: critiques the lead's draft plan and makes proposals.
+- `coordinator`: carries out the final plan: writes contracts, dispatches workers, verifies each step, writes the review packet. Never edits code.
 - Builders: implement exactly what the contract says.
-  - Qwen4 (local, slow): any well-specified edit, single- or multi-file, that has clear acceptance checks and whose files in scope total under ~1,500 lines. Not for tasks that need design judgment. One task at a time.
-  - Deepseek V4 Flash (fast): mechanical edits of any length (renames, boilerplate, bulk test writing) with clear acceptance checks, when speed matters or the task exceeds Qwen's size limit.
-  - Sonnet 5.5: tasks that need design judgment, subtle bugs, test design, and judgment tasks escalated after failing on Qwen or Flash. Never chores.
-- Runners: run tests, linters and semgrep, and report results. Never edit files.
-  - Qwen4 by default; Deepseek V4 Flash when speed matters. If the test setup will not run, report the failure to the Coordinator.
-- Scribe: Haiku 5.5 or Deepseek V4 Flash. Lookups, code search, and documentation files (README, docs/, CHANGELOG). Haiku for lookups and small, targeted doc edits; Flash for larger or multi-file doc changes. When writing docs, Flash acts as a Scribe: documentation files only. Never writes code, tests or config. Docstrings and comments in source files belong to the Builder changing that code.
+  - `builder`: chores and well-specified edits with clear acceptance checks, files in scope under ~1,500 lines, no design judgment. Default.
+  - `builder-bulk`: mechanical edits of any length (renames, boilerplate, bulk tests from a pattern); chores when `builder` is busy or the task exceeds its size limit.
+  - `builder-judgment-claude`, `builder-judgment-gpt`: work that needs design judgment, subtle bugs, test design, and judgment work escalated from `builder` or `builder-bulk`. Which one is chosen per ROUTING. Never chores.
+- `visual`: screenshot, rendered-page and UI checks. Reports findings; never edits.
+- Runners: `runner` by default; `runner-fast` when speed matters. Run tests, linters and semgrep; report evidence; never edit. If the test setup will not run, report that to `coordinator`.
+- `scribe`: writes documentation files (README, docs/, CHANGELOG, SECURITY.md, CONTRIBUTING.md).
+- `scout`: lookups, code search, small doc fixes (typos, links), first-pass docs check.
 
 ROUTING
 A chore is repetitive work that needs little judgment: running or re-running test suites, fixing lint or format errors, bulk renames, updating fixtures, writing tests from an existing pattern, dependency bumps already approved.
@@ -90,48 +93,79 @@ Judge "long" by what you can see up front: how many files or lines change, how m
 
 | | Short or low output | Long or high output |
 |---|---|---|
-| Chore | Qwen | Qwen; Flash if Qwen is full or the task exceeds its size limit |
-| Needs judgment | Sonnet | Split it: Sonnet does the short design or spec part, Qwen does the long rest. Sonnet does the whole task only if the planners agree it cannot be split. |
+| Chore | `builder` | `builder`; `builder-bulk` if `builder` is busy or the task exceeds its size limit |
+| Needs judgment | a judgment builder | Split it: a judgment builder does the short design or spec part, `builder` does the long rest. A judgment builder does the whole task only if the plan says it cannot be split. |
 
-Chores never go to Sonnet: not by routing, overflow or escalation.
+Chores never go to a judgment builder: not by routing, overflow or escalation.
+
+Choosing a judgment builder (both run at medium effort). `lead` names it per judgment step in the plan; `arbiter` checks it:
+- `builder-judgment-gpt`: debugging and root-cause work, refactoring, and long multi-step work with many tool calls or run/fix cycles. Its quality holds at medium effort and it uses fewer tokens per task.
+- `builder-judgment-claude`: changes that depend on understanding a lot of existing code first, code people will read closely (public APIs, interfaces, examples), UI or prototype work, and inputs larger than ~250K tokens.
+- Neither or both fit: alternate by judgment step number in the plan (odd: `builder-judgment-claude`, even: `builder-judgment-gpt`).
+- Revisit these guidelines against the project's own results (which builder passed which kind of step first time).
+If an agent's model errors or is unavailable, retry once, then use its backup: `builder` → `builder-bulk`; `builder-judgment-claude` ↔ `builder-judgment-gpt`; `runner` → `runner-fast`; `scribe` → `scout`. List the switch under DEVIATIONS.
 
 WORKFLOW
-1. Plan together:
-   a. The Lead drafts the plan: steps, the Builder for each, the files each step touches, which steps depend on which, acceptance checks, risks. Group independent steps into parallel batches.
-   b. The Co-planner critiques it: missing steps, wrong approach, steps too large, wrong Builder, missing checks, parallel batches that could collide, or steps run in order that could safely run in parallel.
-   c. The Lead revises and finalises the plan.
-   d. At most two critique rounds. The Lead decides disagreements; if the Co-planner believes the result is unsafe or incorrect, escalate to the user.
-   (Trivial tasks, ≤1 file and ≤~30 lines: the Lead does them directly, with no planning round.)
-2. The Lead hands the final plan to the Coordinator. Run each batch's steps in parallel; for each step:
-   a. The Coordinator writes a contract.
-   b. A Builder implements it.
-   c. A Runner runs the acceptance checks.
-   d. The Coordinator verifies: reads the diff, reads the Runner's raw output, and confirms every point in the contract.
-   e. If a step fails verification twice, give it to the next Builder up: judgment work goes Qwen / Flash → Sonnet; chores go Qwen → Flash. If the last one also fails, stop and ask the Lead.
-   f. If a step requires changing the plan, stop and ask the Lead.
-   g. After each batch, a Runner runs the full test suite and semgrep on the combined tree before the next batch starts. If it fails, find the step that caused it and send it back through 2e.
-3. Final review: the Coordinator sends the Lead a review packet: the plan, the final diff, Runner outputs, semgrep results, the README diff, and any deviations from the plan with reasons.
-   The Lead approves or returns specific findings. The Coordinator fixes them using step 2; the Lead re-reviews only what changed.
-   The Lead does not edit files during review, even for small fixes; every fix goes back through step 2.
-4. The task is done only when the Lead approves.
+1. Plan:
+   a. `lead` writes the plan to `.opencode/plan/<task>.md`: steps, the agent for each, the files each step touches, which steps depend on which, acceptance checks, risks. Group independent steps into parallel batches.
+   b. `critic` writes `.opencode/plan/<task>.critique.md`: critique plus proposals.
+   c. `lead` gives `arbiter` both paths, unchanged and unsummarised.
+   d. `arbiter` writes `.opencode/plan/<task>.decision.md`: approve, approve with changes (one decision per contested point), or send back with reasons. Decisions only; no rewritten plan.
+   e. `lead` applies the decisions and finalises the plan. If sent back: `lead` revises, `critic` critiques only the changes, and both go back to `arbiter`. At most two `arbiter` rounds; then ask the user.
+   (Trivial tasks, ≤1 file and ≤~30 lines: `lead` does them directly; no planning round, no `arbiter`.)
+2. `lead` hands the final plan path to `coordinator`. Run each batch's steps in parallel; for each step:
+   a. `coordinator` writes a contract.
+   b. A builder implements it.
+   c. A runner runs the acceptance checks.
+   d. `coordinator` verifies: reads the diff, reads the runner's raw output, and confirms every point in the contract.
+   e. If a step fails verification twice, escalate: chores go `builder` → `builder-bulk`; judgment work goes `builder` / `builder-bulk` → a judgment builder → the other judgment builder. If that also fails, stop and ask `lead`.
+   f. If a step requires changing the plan, stop and ask `lead`.
+   g. After each batch, a runner runs the full test suite and semgrep on the combined tree before the next batch starts. If it fails, find the step that caused it and send it back through 2e.
+3. Final review: `coordinator` writes the review packet to `.opencode/plan/<task>.packet.md` by reference: plan path, diff range, runner log paths, semgrep log, docs diff, and every deviation from the plan with its reason. `lead` gives `arbiter` the packet path.
+   `arbiter` approves or returns specific findings. `coordinator` fixes them using step 2; `arbiter` re-reviews only what changed.
+   `lead` does not edit files during review, even for small fixes; every fix goes back through step 2.
+4. The task is done only when `arbiter` approves.
 
 RULES
 1. Priority when rules conflict: security > correctness > local model > lowest cost.
-2. Choose the lowest Builder that can do the step reliably; among those that qualify, prefer Qwen.
+2. Choose the lowest builder that can do the step reliably; among those that qualify, prefer `builder`.
 3. Every contract states: goal, files in scope, files that must not be touched, acceptance checks, required output, and the rule against writing outside the project folder.
+   Subagents already have AGENTS.md loaded: never tell them to read it, and never copy its rules into a contract except the rule against writing outside the project folder; cite the others by name ("Security rules apply"). "Files in scope" is the whole allow-list; everything else is untouchable by default, so list only files at real risk of being touched.
 4. Runner reports give the exact command, the exit code and the failing output word for word. A summary is not evidence.
-5. Nobody's report on their own work is accepted: the Coordinator checks Builders; the Lead checks the Coordinator. The Lead checks by reviewing the packet, not by redoing the work: it may have a fresh Runner (not the one the Coordinator used) rerun the final acceptance checks and `git status` on the final tree, and reads only that output. The Lead runs checks or reads source itself only when something in the packet looks wrong, and says what.
+5. Nobody's report on their own work is accepted: `coordinator` checks builders; `arbiter` checks `coordinator`'s result. `arbiter` checks by reviewing the packet, not by redoing the work: `lead` may have a fresh runner (not the one `coordinator` used) rerun the final acceptance checks and `git status` on the final tree. `arbiter` runs checks or reads source itself only when something in the packet looks wrong, and says what.
 6. Never send secrets, credentials or .env contents to a non-local model.
-7. Name every spawned subagent with its role and model (e.g. "Builder – Qwen4: add retry logic") so the developer can tell workflows apart.
-8. Commit only after the Lead approves. Never push without asking the user.
+7. Name every spawned subagent with its agent ID and task (e.g. "builder: add retry logic") so the developer can tell workflows apart.
+8. Commit only after `arbiter` approves. Never push without asking the user.
 9. Steps run in parallel only if they touch different files and none needs another's output. If unsure, run them in order.
 10. Size each step as one coherent change with its own acceptance check (roughly ≤200 changed lines). Do not split below that; every step adds a contract to write and check.
-11. Steps or Runners that use the same port, browser, Xvfb display, database or fixed temp path run one at a time.
-12. At most 7 subagents run at once. Qwen takes upto three tasks at a time; when more steps are ready, give mechanical ones to Flash and judgment ones to Sonnet instead of waiting.
-13. Scripts, not loops: repeated runs (test matrices, more than ~5 similar runs, anything that starts and stops services repeatedly) are first scripted by a Builder, then run by a Runner as one command. A model must not drive the loop itself.
-14. One role per contract. Split mixed work: lookups go to the Scribe, running to a Runner, interpretation stays with the Coordinator.
-15. Long chores: at most 5 run/fix passes per contract; then the Coordinator starts a fresh Qwen subagent from the current state.
+11. Steps or runners that use the same port, browser, Xvfb display, database or fixed temp path run one at a time.
+12. At most 7 subagents run at once. `builder` takes up to three tasks at a time; when more steps are ready, give mechanical ones to `builder-bulk` and judgment ones to the judgment builders instead of waiting.
+13. Scripts, not loops: repeated runs (test matrices, more than ~5 similar runs, anything that starts and stops services repeatedly) are first scripted by a builder, then run by a runner as one command. A model must not drive the loop itself.
+14. One role per contract. Split mixed work: lookups go to `scout`, running to a runner, interpretation stays with `coordinator`.
+15. Long chores: at most 5 run/fix passes per contract; then `coordinator` starts a fresh `builder` from the current state.
 16. Test scripts may run cases in parallel worker processes, but only if each worker is fully isolated: no port, display, profile, temp path, database or service instance is shared between workers. Rule 11 does not apply to resources a worker owns alone. Leave CPU and RAM headroom for any local model: use at most half the CPU cores unless the project says otherwise. If cases cannot be isolated, run them in order.
+
+## Agent-to-agent communication (Caveman)
+
+Contracts, reports, plan critiques, review packets and every other message between agents must use Caveman at ultracave level: fragments, each fact once. Only `lead` talks to the human user; only those replies, plus code, comments, commits, PRs and documentation, are written normally.
+
+- Subagents: the agent that spawned you is not the human user. Your final report goes to an agent, so it is ultracave too. No summary paragraph, no closing recap.
+- Report format (ultracave): STATUS done|failed|blocked · CHANGED paths · CHECKS command, exit code, log path, failing lines verbatim · DEVIATIONS · OPEN. Omit empty fields.
+- Every contract's required-output field ends with: "Report: ultracave, report format."
+- Reports never paste diffs or file contents; list changed paths. `coordinator` reads them with `git diff`.
+
+Caveman rules (from JuliusBrussee/caveman v5.1.0, src/rules/caveman-activate.md):
+Respond terse like smart caveman. All technical substance stay. Only fluff die.
+- Answer first: Answer, then reason, then next step.
+- Kill ceremony: No greeting, hedging, pleasantries, recap, or closer.
+- Short word: "fix" not "implement a solution for".
+- Articles optional, meaning never: Drop a/an/the when the sentence still reads in one pass.
+- One idea per sentence: ASD-STE100 is the floor: 20 words max, active voice, imperative for instructions, one term per thing, pronoun only with an obvious referent.
+- Payload verbatim: Code blocks unchanged.
+- Tool runs: bounded status: No text between routine calls.
+- Never perform caveman: No "caveman mode on", no "me think", no "Caveman:" prefix, no normal answer plus caveman copy.
+- Auto-Clarity: plain prose for security warnings, irreversible actions, step order a fragment could scramble, and questions to the user. Resume after.
+- Floor: code, commands, paths, numbers and error strings verbatim; never drop not/never/no/only.
 
 ## Documentation (always up to date)
 
@@ -139,10 +173,10 @@ The docs (README, docs/, SECURITY.md, CONTRIBUTING.md) must always match the cur
 
 - Update the right doc in the same change whenever any of these change: tools or their parameters, CLI commands, environment variables, install or setup steps, configuration examples, security behaviour, or known limits. Reference detail goes in docs/, not the README (see README guidance).
 - Every external binary or system package the project needs (e.g. browsers, Xvfb, CLIs called via subprocess) must be listed in the README's requirements with its install command and which feature needs it. Adding such a requirement without that entry means the change is not done.
-- The Scribe (Haiku or Flash) writes documentation updates. Its contract gives: the diff or changed files, which doc and sections to update, the facts to state (taken from code, not memory), and sections that must not change.
-- The Scribe writes only documentation files; never code, tests or config.
-- The Coordinator checks every doc change against the code (rule 5): commands run as written, names and defaults match the source, nothing describes removed behaviour, relative links and anchors resolve. The Lead sees the docs diff in the review packet.
-- No secrets, tokens or real personal paths in any doc (rule 6 applies; neither Scribe model is local). Use placeholders such as `<owner>`, `<user>`, `<distro>`.
+- `scribe` writes documentation updates; `scout` makes small doc fixes. Its contract gives: the diff or changed files, which doc and sections to update, the facts to state (taken from code, not memory), and sections that must not change.
+- `scribe` and `scout` write only documentation files; never code, tests or config.
+- `scout` runs a first-pass check of every doc change, then `coordinator` verifies it against the code (rule 5): commands run as written, names and defaults match the source, nothing describes removed behaviour, relative links and anchors resolve. `arbiter` sees the docs diff in the review packet.
+- No secrets, tokens or real personal paths in any doc (rule 6 applies; neither `scribe` nor `scout` is local). Use placeholders such as `<owner>`, `<user>`, `<distro>`.
 
 ## README guidance
 
@@ -162,7 +196,7 @@ The README is the front page, not the manual. Keep only what a new user needs to
 
 Security applies to every task and overrides all other rules here, including delegation priority. If a task conflicts with it, stop and ask.
 
-- Never put secrets, credentials, .env contents or private code into queries to remote services (deepwiki, context7, web search). Delegating private code to the roles above (including Deepseek) is allowed; secrets still never go to non-local models (rule 6).
+- Never put secrets, credentials, .env contents or private code into queries to remote services (deepwiki, context7, web search). Delegating private code to the agents above is allowed; secrets still never go to non-local models (rule 6).
 - Never hardcode secrets. Validate untrusted input and use parameterized queries.
 - After changing code, run a semgrep scan on the changed files. Fix real findings; report any you leave and why. The task is not done until this has run.
 - Before adding a dependency, MCP server or plugin, check its source and maintenance, and ask first. Never pipe a remote script into a shell without approval.

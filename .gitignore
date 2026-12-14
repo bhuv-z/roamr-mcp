@@ -11,6 +11,7 @@ dist/
 .pytest_cache/
 .ruff_cache/
 .coverage
+.serena/
 coverage.xml
 htmlcov/
 mutants/
@@ -22,7 +23,8 @@ reports/
 .env.*
 
 # Local OpenCode config (machine-specific model/provider settings)
-.opencode/
+.opencode/*
+!.opencode/agents/
 
 # Exported agent session traces (local analysis only)
 session-traces/
