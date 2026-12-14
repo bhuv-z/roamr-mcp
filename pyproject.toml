@@ -1,6 +1,6 @@
 [project]
 name = "roamr-mcp"
-version = "0.9.0.1"
+version = "0.9.1"
 description = "MCP server that gives local AI agents token-efficient access to a dedicated Brave browser."
 readme = "README.md"
 license = "MIT"

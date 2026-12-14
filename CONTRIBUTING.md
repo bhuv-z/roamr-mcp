@@ -63,9 +63,9 @@ The pre-commit hooks (`.pre-commit-config.yaml`) run on each commit:
 
   It needs Brave for Linux on your `PATH` (or `BRAVE_BIN`), Xvfb and network access to `search.brave.com`. `--offline` skips the Brave Search open/read, throttle and controlFilter checks and uses a local page instead. Both modes run visible hand-off checks in private Xvfb and require `xwininfo`; missing `xwininfo` fails the hand-off checks.
 
-`scripts/agent_check.py` proves the chain end to end: it writes a page with a random token into a temp dir, configures OpenCode to allow only the `roamr-headless` tools, and asks a free model (`deepseek-v4.1-flash-free`, `hy4-flash-free`, `nemotron-3.5-lightning-free`) to read the page and return the token. It exits 0 on a match, 1 on a real failure, and 78 when every free model is unavailable; the E2E workflow treats 78 as a failure (no model available).
+`scripts/agent_check.py` proves the chain end to end: it writes a page with a random token into a temp dir, configures OpenCode to allow only the `roamr-headless` tools, and asks the OpenRouter free models `openrouter/meta/muse-ember-1.1:free` and `openrouter/nvidia/nemotron-3-ultra-550b-a55b:free` to read the page and return the token. It requires `OPENROUTER_API_KEY`. It exits 0 when the token matches, 1 on a real failure, and 78 when every free model is transiently unavailable (timeout, rate limit, overload).
 
-In the E2E workflow, a "Sign in to OpenCode" step runs before the agent check. It signs in to OpenCode Console via GitHub OIDC token exchange, using the secret `OPENC_ROAMR_E2E_CLIENT_ID`. That secret holds the client id, an identifier; the exchanged short-lived access token is the sensitive part. `scripts/agent_check.py` runs `opencode --standalone` so that `OPENCODE_API_KEY` reaches the OpenCode server process, and it masks the key value (as `***`) in anything it relays.
+The E2E workflow reads the GitHub secret `OPENROUTER_API_KEY_E2E` into `OPENROUTER_API_KEY` on the agent-check step only. `scripts/agent_check.py` runs `opencode --standalone` so the key reaches the OpenCode server process, and masks `OPENROUTER_API_KEY` (and legacy `OPENCODE_API_KEY`) as `***` in anything it relays. Only synthetic data is sent to OpenRouter and its model providers.
 
 ## 5. Dependency updates
 
@@ -116,9 +116,9 @@ The E2E workflow (`.github/workflows/e2e.yml`) runs on push to `main`, weekly (`
 Outcomes:
 
 - A smoke failure fails the job.
-- A sign-in failure (empty secret, failed token fetch, or empty/null token) fails the job with `::error::OpenCode sign-in failed`.
 - Agent exit 0 is PASS (green).
-- Agent exit 78 is a failure (red): `::error::E2E agent check failed: no model available (with key)` when `OPENCODE_API_KEY` is set, or `(without key)` when it is not.
+- Agent exit 78 fails the job with `::error::E2E agent check failed: no model available (OpenRouter free models unavailable)`.
+- A missing or blank `OPENROUTER_API_KEY` exits 1 and fails the job.
 - Any other agent exit fails the job.
 
 The result is written to the job step summary. The weekly scheduled run can turn red when the free models are unavailable, so the E2E badge reflects model availability by design: the check fails unless inference actually succeeded.

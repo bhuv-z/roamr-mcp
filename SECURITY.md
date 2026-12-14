@@ -135,7 +135,7 @@ A flag means "treat with extra caution"; the agent still decides. A flag on a pa
 - **CI checks** (`.github/workflows/ci.yml`): `semgrep`, `bandit`, `pip-audit` (with hashes required), a license allowlist, and `gitleaks`.
 - **Local checks:** the pre-commit hooks run `gitleaks` and `semgrep`, and also `ruff`, `mypy` and `pytest`. See [CONTRIBUTING.md](CONTRIBUTING.md).
 - **Pinned actions:** GitHub Actions are pinned to full commit SHAs. Dependabot proposes updates weekly.
-- **E2E sign-in via GitHub OIDC:** the E2E workflow (`.github/workflows/e2e.yml`) mints a short-lived OpenCode Console access token by exchanging a GitHub OIDC token (audience `https://opencode.ai/console`) through RFC 8693 token exchange, using the `client_id` from the `OPENC_ROAMR_E2E_CLIENT_ID` secret. The service account's trust is restricted to this repository and its usage is budget-capped in the Console. The token is masked (`::add-mask::`) and never echoed. `id-token: write` is granted only in that workflow, which never runs on `pull_request`.
+- **E2E model access:** the E2E workflow keeps a dedicated restricted OpenRouter API key in the `OPENROUTER_API_KEY_E2E` secret and exposes it only on the agent-check step through step-scoped environment, never job-level environment. The workflow uses no `id-token` or OIDC and uses free models only. Prompts (synthetic data only) go to OpenRouter and its model providers. Use a dedicated restricted key for E2E.
 - **Release artifacts:** each GitHub Release includes `SHA256SUMS` and a CycloneDX SBOM (`sbom.cdx.json`), so users can check downloads and see the dependency list.
 
 A clean scan does not prove the code is secure. Review changes to authentication, file access and data handling by hand.
