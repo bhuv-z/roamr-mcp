@@ -1,4 +1,4 @@
-"""Tests for roamr_mcp.admin (the block, allow/disallow and debug CLI commands).
+"""Tests for roamr_mcp.admin (the block, allow/disallow, debug, protection, audit and datamark CLI commands).
 
 There is no "mode" command, no agent profile and no front-tab lookup, so
 ``block add`` without a domain is a usage error. Every test points BRAVE_MCP_SETTINGS
@@ -15,9 +15,13 @@ from roamr_mcp.admin import main
 _BLOCK_USAGE = "Usage: block [add <domain> | remove <domain>]\n"
 _ALLOW_USAGE = "Usage: allow [<host:port> | --list]\nUsage: disallow <host:port>\n"
 _DEBUG_USAGE = "Usage: debug [on | off]\n"
+_PROTECTION_USAGE = "Usage: protection [strict | standard]\n"
+_AUDIT_USAGE = "Usage: audit [on | off]\n"
+_DATAMARK_USAGE = "Usage: datamark [on | off]\n"
 _MAIN_USAGE = (
     "Usage: roamr-mcp [block [add <domain> | remove <domain>] | debug [on | off] "
-    "| allow [<host:port> | --list] | disallow <host:port>]\n"
+    "| allow [<host:port> | --list] | disallow <host:port> | protection [strict | standard] "
+    "| audit [on | off] | datamark [on | off]]\n"
 )
 _DEBUG_ON = (
     "Debug tools ON: agents can read console and network logs and run JavaScript in agent tabs. "
@@ -325,6 +329,104 @@ def test_debug_on_then_status_and_off(settings_file: Path, capsys: pytest.Captur
     assert captured.out == "Debug tools off.\n"
     assert captured.err == ""
     assert _read_settings(settings_file)["debug"] is False
+
+
+# --- protection -----------------------------------------------------------------
+
+
+def test_protection_lists_default_strict(settings_file: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    assert main(["protection"]) == 0
+    captured = capsys.readouterr()
+    assert captured.out == "Protection: strict.\n"
+    assert captured.err == ""
+    assert not settings_file.exists(), "listing must not create or write the file"
+
+
+def test_protection_set_standard(settings_file: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    assert main(["protection", "standard"]) == 0
+    captured = capsys.readouterr()
+    assert captured.out == "Protection: standard.\n"
+    assert captured.err == ""
+    assert _read_settings(settings_file)["protection"] == "standard"
+
+    assert main(["protection", "strict"]) == 0
+    captured = capsys.readouterr()
+    assert captured.out == "Protection: strict.\n"
+    assert captured.err == ""
+    assert _read_settings(settings_file)["protection"] == "strict"
+
+
+def test_protection_usage_error(settings_file: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    for argv in (["protection", "locked"], ["protection", "strict", "extra"]):
+        assert main(argv) == 1
+        captured = capsys.readouterr()
+        assert captured.err == _PROTECTION_USAGE
+        assert captured.out == ""
+
+
+# --- audit / datamark -------------------------------------------------------------
+
+
+def test_audit_on_off(settings_file: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    assert main(["audit"]) == 0
+    captured = capsys.readouterr()
+    assert captured.out == "Audit log off.\n"
+    assert captured.err == ""
+
+    assert main(["audit", "on"]) == 0
+    captured = capsys.readouterr()
+    assert captured.out == "Audit log on.\n"
+    assert captured.err == ""
+    assert _read_settings(settings_file)["audit"] is True
+
+    assert main(["audit"]) == 0
+    assert capsys.readouterr().out == "Audit log on.\n"
+
+    assert main(["audit", "off"]) == 0
+    captured = capsys.readouterr()
+    assert captured.out == "Audit log off.\n"
+    assert captured.err == ""
+    assert _read_settings(settings_file)["audit"] is False
+
+
+def test_datamark_on_off(settings_file: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    assert main(["datamark"]) == 0
+    captured = capsys.readouterr()
+    assert captured.out == "Datamark off.\n"
+    assert captured.err == ""
+
+    assert main(["datamark", "on"]) == 0
+    captured = capsys.readouterr()
+    assert captured.out == "Datamark on.\n"
+    assert captured.err == ""
+    assert _read_settings(settings_file)["datamark"] is True
+
+    assert main(["datamark"]) == 0
+    assert capsys.readouterr().out == "Datamark on.\n"
+
+    assert main(["datamark", "off"]) == 0
+    captured = capsys.readouterr()
+    assert captured.out == "Datamark off.\n"
+    assert captured.err == ""
+    assert _read_settings(settings_file)["datamark"] is False
+
+
+@pytest.mark.parametrize(
+    ("argv", "usage"),
+    [
+        (["audit", "maybe"], _AUDIT_USAGE),
+        (["audit", "on", "extra"], _AUDIT_USAGE),
+        (["datamark", "maybe"], _DATAMARK_USAGE),
+        (["datamark", "off", "x"], _DATAMARK_USAGE),
+    ],
+)
+def test_audit_and_datamark_usage_errors(
+    settings_file: Path, argv: list[str], usage: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert main(argv) == 1
+    captured = capsys.readouterr()
+    assert captured.err == usage
+    assert captured.out == ""
 
 
 # --- error handling -------------------------------------------------------------

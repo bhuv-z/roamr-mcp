@@ -15,12 +15,14 @@ import pytest
 
 from roamr_mcp.bridge import (
     BridgeError,
+    BridgeRefusedError,
     Session,
     ensure_runtime_dir,
     serve,
     socket_path,
     stop_daemon,
 )
+from roamr_mcp.browser import RefusedError
 
 
 class FakeBrowser:
@@ -191,6 +193,37 @@ async def test_error_reply_carries_first_line(runtime: Path) -> None:
             with pytest.raises(BridgeError) as excinfo:
                 await session.request("boom")
             assert str(excinfo.value) == "first line"
+        finally:
+            await session.close()
+    finally:
+        await _stop_daemon(task)
+
+
+async def test_daemon_marks_refused_error(runtime: Path) -> None:
+    browser = FakeBrowser(error=RefusedError("refused text"))
+    task = await _start_daemon(False, browser)
+    try:
+        session = await Session.connect(headless=False, api_version=1, spawn=False)
+        try:
+            with pytest.raises(BridgeRefusedError) as excinfo:
+                await session.request("eval")
+            assert str(excinfo.value) == "refused text"
+            assert isinstance(excinfo.value, BridgeError)
+        finally:
+            await session.close()
+    finally:
+        await _stop_daemon(task)
+
+
+async def test_generic_error_is_not_refused(runtime: Path) -> None:
+    browser = FakeBrowser(error=RuntimeError("boom"))
+    task = await _start_daemon(False, browser)
+    try:
+        session = await Session.connect(headless=False, api_version=1, spawn=False)
+        try:
+            with pytest.raises(BridgeError) as excinfo:
+                await session.request("eval")
+            assert not isinstance(excinfo.value, BridgeRefusedError)
         finally:
             await session.close()
     finally:

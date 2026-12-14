@@ -18,7 +18,7 @@ All 19 tools are named `brave_*`.
 - **Status and tabs:** `brave_status` (reports a short hash of the session key as `session`, the tab count as `tabs`, and the network guard as `networkGuard`, never the raw id), `brave_tabs`, `brave_open`, `brave_close`, `brave_navigate`, `brave_history`. `brave_open` and `brave_navigate` also accept a `file://` absolute path under the allowed roots; see [Local web pages](configuration.md#local-web-pages).
 - **Reading and capture:** `brave_read`, `brave_screenshot`, `brave_save_screenshot`, `brave_trace`
 - **Interaction:** `brave_click`, `brave_hover`, `brave_drag`, `brave_key`, `brave_fill`, `brave_upload`
-- **Debug (off by default; the user turns them on with `roamr-mcp debug on`):** `brave_console`, `brave_network`, `brave_eval`
+- **Debug (off by default; the user turns them on with `roamr-mcp debug on`):** `brave_console`, `brave_network`, `brave_eval`. In strict protection mode (the default), these and `brave_upload` are refused even with debug on; switch with `roamr-mcp protection standard`.
 
 ### Read-only and write behaviour
 
@@ -32,10 +32,11 @@ All 19 tools are named `brave_*`.
 
 `brave_status` reports `networkGuard` as `{"running": bool, "refusals": N}`. `running` is true once the browser has launched and its egress proxy is up. `refusals` is how many refused requests the proxy still remembers (at most 256), not a lifetime total.
 
-When the proxy refuses a navigation, the tool returns one of two errors. `<target>` is the host in brackets when it is IPv6, then `:` and the port.
+When the proxy refuses a navigation, the tool returns one of three errors. `<target>` is the host in brackets when it is IPv6, then `:` and the port.
 
 - `<target> is a private address. The user can allow it with `roamr-mcp allow <target>`.` — the address is in the deny table and no allowlist entry covers it.
 - `<target> was blocked by the network guard (reason).` — the address rule is not the whole story. The reason is `private-gate` (allowlisted, but the request did not prove it was meant for that destination), `proxy-self`, `unsupported-upgrade` or `body-too-large`.
+- `Port <port> is blocked in strict protection mode. The user can switch with `roamr-mcp protection standard`.` — the reason is `strict-port`: strict mode, and the destination is global on a port other than 80 or 443 without an exact `ip:port` allowlist entry.
 
 The user adds destinations with `roamr-mcp allow <host:port>` (see [configuration.md](configuration.md#commands-and-environment-variables)). A plain-http navigation to an allowlisted non-loopback private address is refused; use https (loopback works over http).
 
@@ -45,7 +46,7 @@ By default `brave_read` returns the visible text and controls of a tab or frame.
 
 From version 0.4.0, `brave_read` text no longer includes text a page hides from users. Treated as hidden: zero or 1px size, clipping to 1px or less, off-document positions (including transform and fixed), `opacity: 0`, a fully transparent colour, a text colour with contrast below 1.05 against a resolved solid background, font size under 2px, and `text-indent` that pushes text out of its box. Always kept as visible: `aria-hidden`, `inert`, `content-visibility: auto`, below-the-fold text, and low-contrast text with contrast of at least 1.05. The text is rebuilt from the page's composed tree: open shadow roots are included and closed ones are not, `::before`/`::after` generated content is dropped (which differs from `innerText`), and `<input>`/`<textarea>` values appear only in `controls`.
 
-In text mode the result adds `hiddenTextRemoved` (characters removed; a lower bound when `detectionCapped` is true) and `detectionCapped` (true when the extractor hit its 20,000-element or 300 ms cap). When detection fires it also adds `suspicious`, a list of category strings, with a fixed `warning`. The categories are `hidden-text`, `invisible-unicode`, `fake-role-markup`, `spoofed-envelope`, `instruction-phrases`, `credential-request` and `link-injection`. `suspicious` and `warning` are computed server-side after sanitizing, are never taken from the browser and never allow-listed, and matched text is never returned. Source mode is scanned with the same categories, but nothing is removed there and link-injection is not evaluated. Detection is flag-only and best effort: nothing is blocked because of a flag, a page can evade it, and it is not a security boundary.
+In text mode the result adds `hiddenTextRemoved` (characters removed; a lower bound when `detectionCapped` is true) and `detectionCapped` (true when the extractor hit its 20,000-element or 300 ms cap). When detection fires it also adds `suspicious`, a list of category strings, with a fixed `warning`. The categories are `hidden-text`, `invisible-unicode`, `fake-role-markup`, `spoofed-envelope`, `instruction-phrases`, `credential-request` and `link-injection`. `suspicious` and `warning` are computed server-side after sanitizing, are never taken from the browser and never allow-listed, and matched text is never returned. Source mode is scanned with the same categories, but nothing is removed there and link-injection is not evaluated. Detection is flag-only and best effort: nothing is blocked because of a flag, a page can evade it, and it is not a security boundary. With `roamr-mcp datamark on`, every run of spaces and tabs in the returned text is replaced with `ˆ` (newlines are kept), and a top-level `datamark` field set to `"ˆ"` signals it.
 
 ### Browser or plain fetch
 

@@ -8,6 +8,7 @@ import json
 import stat
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from typing import Literal, cast
 
 import pytest
 
@@ -130,6 +131,9 @@ def test_is_forbidden_covers_blocked_and_devtools() -> None:
         {"blocked": ["kein domain"]},
         {"debug": "yes"},
         {"debug": 1},
+        {"protection": "locked"},
+        {"audit": 1},
+        {"datamark": "yes"},
         [],
         None,
     ],
@@ -169,6 +173,45 @@ def test_debug_roundtrip(tmp_path: Path) -> None:
 
     saved = update_settings(turn_on, path)
     assert saved == Settings(blocked=[], debug=True)
+
+
+def test_protection_roundtrip(tmp_path: Path) -> None:
+    path = tmp_path / "settings.json"
+    _write(path, {"protection": "standard"})
+    assert load_settings(path).protection == "standard"
+
+    def back_to_strict(settings: Settings) -> None:
+        settings.protection = "strict"
+
+    saved = update_settings(back_to_strict, path)
+    assert saved.protection == "strict"
+    assert load_settings(path).protection == "strict"
+
+
+def test_audit_roundtrip(tmp_path: Path) -> None:
+    path = tmp_path / "settings.json"
+    _write(path, {"audit": True})
+    assert load_settings(path).audit is True
+
+    def turn_off(settings: Settings) -> None:
+        settings.audit = False
+
+    saved = update_settings(turn_off, path)
+    assert saved.audit is False
+    assert load_settings(path).audit is False
+
+
+def test_datamark_roundtrip(tmp_path: Path) -> None:
+    path = tmp_path / "settings.json"
+    _write(path, {"datamark": True})
+    assert load_settings(path).datamark is True
+
+    def turn_off(settings: Settings) -> None:
+        settings.datamark = False
+
+    saved = update_settings(turn_off, path)
+    assert saved.datamark is False
+    assert load_settings(path).datamark is False
 
 
 # --- Test 5: concurrent updates are not lost ---------------------------------
@@ -220,7 +263,8 @@ def test_written_file_format_is_indented_json_with_newline(tmp_path: Path) -> No
     update_settings(lambda settings: settings.blocked.append("bank.de"), path)
     assert (
         path.read_text(encoding="utf-8")
-        == '{\n  "blocked": [\n    "bank.de"\n  ],\n  "debug": false,\n  "allow": []\n}\n'
+        == '{\n  "blocked": [\n    "bank.de"\n  ],\n  "debug": false,\n  "allow": [],\n'
+        '  "protection": "strict",\n  "audit": false,\n  "datamark": false\n}\n'
     )
 
 
@@ -371,6 +415,19 @@ def test_update_rejects_invalid_allow_change_without_writing(tmp_path: Path) -> 
 
     def bad(settings: Settings) -> None:
         settings.allow.append("example.com:80")
+
+    with pytest.raises(SettingsError, match="Settings file"):
+        update_settings(bad, path)
+    assert not path.exists()
+    assert [entry.name for entry in tmp_path.iterdir() if entry.name.endswith(".tmp")] == []
+
+
+def test_update_rejects_invalid_protection_without_writing(tmp_path: Path) -> None:
+    path = tmp_path / "settings.json"
+
+    def bad(settings: Settings) -> None:
+        # cast bypasses the Literal type to simulate a corrupted in-memory value.
+        settings.protection = cast(Literal["strict", "standard"], "locked")
 
     with pytest.raises(SettingsError, match="Settings file"):
         update_settings(bad, path)

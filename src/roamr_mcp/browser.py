@@ -73,7 +73,7 @@ from roamr_mcp.local_view import (
     virtual_path,
     virtual_url,
 )
-from roamr_mcp.page_scripts import COLLECT, DESCRIBE, SOURCE, VISIBLE_TEXT
+from roamr_mcp.page_scripts import COLLECT, DESCRIBE, SENSITIVE_FOCUS, SOURCE, VISIBLE_TEXT
 from roamr_mcp.search_engines import SEARCH_NOTE, SearchState, bot_check_engine, engine_for, probable_challenge
 from roamr_mcp.settings import Settings, agent_visible, allow_entries, load_settings
 
@@ -84,6 +84,10 @@ API_VERSION = 3
 HIDDEN = "This page is not available to agents (blocked by the user or not an http(s) page)."
 CHANGED = "The page changed while it was being read; call brave_tabs and brave_read again."
 DEBUG_OFF = "Debug tools are switched off. Only the user can switch them on: roamr-mcp debug on"
+STRICT_DISABLED = "This tool is disabled in protection mode. Switch to standard: roamr-mcp protection standard"
+STRICT_SENSITIVE = (
+    "This field is sensitive and protection mode refuses it. Switch to standard: roamr-mcp protection standard"
+)
 
 _RING = 300
 _REF_TTL_MS = 600000
@@ -160,6 +164,10 @@ def _effective_scale(width: int | None, css_width: float, css_height: float, dpr
 
 class BrowserError(Exception):
     """User-facing error raised for every rejected browser operation."""
+
+
+class RefusedError(BrowserError):
+    """Raised when protection mode (strict) refuses a call."""
 
 
 class _SettlablePage(Protocol):
@@ -477,6 +485,11 @@ class Brave:
         if reason is None:
             return None
         target = f"{_bracketed(host)}:{port}"
+        if reason == "strict-port":
+            return RefusedError(
+                f"Port {port} is blocked in strict protection mode. The user can switch with "
+                "`roamr-mcp protection standard`."
+            )
         if reason in _GUARD_REASONS:
             return BrowserError(f"{target} was blocked by the network guard ({reason}).")
         return BrowserError(f"{target} is a private address. The user can allow it with `roamr-mcp allow {target}`.")
@@ -548,7 +561,9 @@ class Brave:
             sys.stderr.write(f"{_ZOOM_REMOVED}\n")
         self.playwright = await async_playwright().start()
         self._local_addrs = _local_addresses()
-        proxy = EgressProxy(allowlist=lambda: allow_entries(load_settings()), local_addrs=self._local_addrs)
+        proxy = EgressProxy(
+            allowlist=lambda: allow_entries(load_settings()), local_addrs=self._local_addrs, strict=self._strict
+        )
         await proxy.start()
         self._proxy = proxy
         try:
@@ -903,6 +918,58 @@ class Brave:
             with contextlib.suppress(Exception):
                 await cdp.detach()
             raise BrowserError(CHANGED) from None
+
+    async def _sensitive(self, page: Page, frame: Frame, element: ElementHandle | None) -> bool:
+        """Fresh best-effort check: is the given element (or the focused one) a sensitive field?"""
+        probe = uuid4().hex if element is not None else None
+        if element is not None:
+            try:
+                await element.evaluate("(e, t) => e.setAttribute('data-roamr-probe', t)", probe)
+            except Exception:
+                raise BrowserError(CHANGED) from None
+        try:
+            return await self._sensitive_eval(page, frame, SENSITIVE_FOCUS.replace("__LOCATOR__", json.dumps(probe)))
+        finally:
+            if element is not None:
+                with contextlib.suppress(Exception):
+                    await element.evaluate("e => e.removeAttribute('data-roamr-probe')")
+
+    async def _sensitive_eval(self, page: Page, frame: Frame, expression: str) -> bool:
+        cdp: CDPSession | None = None
+        context_id = None
+        if frame is page.main_frame:
+            try:
+                cdp = await page.context.new_cdp_session(page)
+                tree = await cdp.send("Page.getFrameTree")
+                frame_id = tree["frameTree"]["frame"]["id"]
+                world = await cdp.send(
+                    "Page.createIsolatedWorld", {"frameId": frame_id, "worldName": "roamr-sensitive"}
+                )
+                context_id = world["executionContextId"]
+            except Exception:
+                if cdp is not None:
+                    with contextlib.suppress(Exception):
+                        await cdp.detach()
+                cdp = None
+        if cdp is None:
+            try:
+                return bool(await frame.evaluate(expression))
+            except Exception:
+                raise BrowserError(CHANGED) from None
+        try:
+            res = await cdp.send(
+                "Runtime.evaluate",
+                {"expression": expression, "contextId": context_id, "returnByValue": True, "timeout": 5000},
+            )
+            value = res.get("result", {}).get("value")
+            if "exceptionDetails" in res or not isinstance(value, bool):
+                raise BrowserError(CHANGED)
+            return value
+        except Exception:
+            raise BrowserError(CHANGED) from None
+        finally:
+            with contextlib.suppress(Exception):
+                await cdp.detach()
 
     async def _text_stable(self, page: Page, frame: Frame, tread: _TextRead) -> bool:
         """True when the document identity (and navigation entry) is unchanged since extraction."""
@@ -1299,6 +1366,13 @@ class Brave:
             )
         return {"page": page, "x": px, "y": py}
 
+    def _strict(self) -> bool:
+        """True in strict protection mode; any settings error fails closed (strict)."""
+        try:
+            return load_settings().protection == "strict"
+        except Exception:
+            return True
+
     async def debug_on(self) -> None:
         if not load_settings().debug:
             raise BrowserError(DEBUG_OFF)
@@ -1372,6 +1446,8 @@ class Brave:
     ) -> Any:
         args = args or {}
         view_dirs = view_dirs or []
+        if method in ("upload", "eval", "console", "network") and self._strict():
+            raise RefusedError(STRICT_DISABLED)
         if method == "status":
             try:
                 settings = load_settings()
@@ -1534,8 +1610,15 @@ class Brave:
             before = set(sess.visited)
             tab_id = args["tabId"]
             page = await self.page(sess, tab_id)
+            key_element: ElementHandle | None = None
             if args.get("ref"):
-                await (await self.element(sess, tab_id, args["ref"])).focus()
+                key_element = await self.element(sess, tab_id, args["ref"])
+            if self._strict():
+                key_frame = cast("Frame", sess.refs[args["ref"]]["frame"]) if key_element else page.main_frame
+                if await self._sensitive(page, key_frame, key_element):
+                    raise RefusedError(STRICT_SENSITIVE)
+            if key_element is not None:
+                await key_element.focus()
             if text:
                 await page.keyboard.type(text)
             for key in keys:
@@ -1596,7 +1679,12 @@ class Brave:
                 "truncated": len(text) > 12000,
             }
         if method == "fill":
-            await (await self.element(sess, args["tabId"], args["ref"])).fill(args["text"], timeout=8000)
+            tab_id = args["tabId"]
+            page = await self.page(sess, tab_id)
+            element = await self.element(sess, tab_id, args["ref"])
+            if self._strict() and await self._sensitive(page, cast("Frame", sess.refs[args["ref"]]["frame"]), element):
+                raise RefusedError(STRICT_SENSITIVE)
+            await element.fill(args["text"], timeout=8000)
             return {"filled": True}
         if method == "upload":
             element = await self.element(sess, args["tabId"], args["ref"], True)

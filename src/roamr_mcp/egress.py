@@ -20,8 +20,9 @@ Deny-table rows and the reason ``classify`` reports for each:
 - ``compat``: ::/96 (``::`` and ``::1`` keep their own reasons)
 
 Other reasons: ``local-interface`` (one of ``local_addrs``), ``non-global`` (in no
-row, but not globally reachable) and ``embedded-<reason>`` (the IPv4 carried
-inside an IPv6 address is itself denied).
+row, but not globally reachable), ``embedded-<reason>`` (the IPv4 carried inside an
+IPv6 address is itself denied) and ``strict-port`` (strict mode: a global destination
+on a port other than 80 or 443, unless its ``(ip, port)`` is allowlisted).
 
 An exact allowlisted ``(ip, port)`` overrides a deny, but the request must also show that
 it was meant for that destination: a one-shot navigation token, an allowlisted ``Origin``
@@ -632,11 +633,13 @@ class EgressProxy:
         local_addrs: Iterable[_Address] = (),
         resolver: Resolver | None = None,
         connector: Connector | None = None,
+        strict: Callable[[], bool] = lambda: False,
     ) -> None:
         self._allowlist = allowlist
         self._local_addrs = tuple(local_addrs)
         self._resolver = resolver or _default_resolver
         self._connector = connector or _default_connector
+        self._strict = strict
         self._server: asyncio.Server | None = None
         self._tasks: set[asyncio.Task[None]] = set()
         self._navigations: dict[tuple[str, int], float] = {}
@@ -785,14 +788,24 @@ class EgressProxy:
             raise _Reject(502)
         return list(dict.fromkeys(ip for ip, _ in answers))[:MAX_ANSWERS]
 
+    def _strict_port(self) -> bool:
+        """True when strict mode blocks non-standard global ports; a broken strict() fails closed."""
+        try:
+            return self._strict()
+        except Exception:
+            return True
+
     async def _destinations(self, request: _Request) -> list[_Address]:
         """The checked addresses that may be tried, or raise the refusal."""
         addresses = await self._resolve(request.host, request.port)
         allowlist = self._allowlist()
+        strict = self._strict_port()
         private: list[_Address] = []
         for ip in addresses:
             allowed, reason = classify(ip, local_addrs=self._local_addrs)
             if allowed:
+                if strict and request.port not in (80, 443) and (str(ip), request.port) not in allowlist:
+                    raise self._refuse(request, "strict-port")
                 continue
             if request.port == self.port and reason.removeprefix("embedded-") in ("loopback", "unspecified"):
                 raise self._refuse(request, "proxy-self")
