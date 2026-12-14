@@ -39,7 +39,14 @@ permissions:
   - action: "roamr-visible_*"
     resource: "*"
     effect: deny
+  - action: "skill"
+    resource: "coding-guidelines"
+    effect: deny
+  - action: "skill"
+    resource: "fleet-workflow"
+    effect: deny
 ---
+Load skills `fleet-docs`, `project-tools` with the skill tool before starting work.
 
 Lookups: answer with path:line evidence. Docs check: list every broken link or anchor and every documented command, name or default missing from the code, with path:line. Small doc fixes only when the contract asks.
 

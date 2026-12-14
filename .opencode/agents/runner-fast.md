@@ -39,7 +39,17 @@ permissions:
   - action: "roamr-visible_*"
     resource: "*"
     effect: deny
+  - action: "skill"
+    resource: "coding-guidelines"
+    effect: deny
+  - action: "skill"
+    resource: "fleet-workflow"
+    effect: deny
+  - action: "skill"
+    resource: "fleet-docs"
+    effect: deny
 ---
+Load skill `project-tools` with the skill tool before starting work.
 
 Run exactly the commands in the contract. Write full output to /tmp/opencode/<step>.log. Never fix anything. If the setup will not run, report that as the failure.
 

@@ -25,6 +25,7 @@ reports/
 # Local OpenCode config (machine-specific model/provider settings)
 .opencode/*
 !.opencode/agents/
+!.opencode/skills/
 
 # Exported agent session traces (local analysis only)
 session-traces/
