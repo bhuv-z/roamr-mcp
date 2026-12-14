@@ -162,12 +162,22 @@ def _json_result(method: str, result: Any, *, datamark: bool = False) -> tuple[s
         text, visible_length, html = build_scan_input(method, trusted, untrusted)
         hidden_clean = clean_text(hidden)[0]
         cats = detect(text, hidden_clean, removed, visible_length, sr_only, html)
+        if method == "read":  # url, title, author, date, controls, frames: everything except the scanned body
+            found: list[str] = []
+            for key, value in untrusted.items():
+                if key not in ("text", "html"):
+                    _walk_strings(value, found)
+            extra = "\n".join(found)
+            if extra:
+                merged = {*cats, *detect(extra, "", 0, len(extra))}
+                cats = [c for c in CATEGORIES if c in merged]
     dialogs = untrusted.get("dialogs")
     if isinstance(dialogs, list):
         messages = [message for d in dialogs if isinstance(d, dict) and isinstance(message := d.get("message"), str)]
         dialog_text = "\n".join(messages)
         if dialog_text:
-            cats = [c for c in CATEGORIES if c in {*cats, *detect(dialog_text, "", 0, len(dialog_text))}]
+            merged = {*cats, *detect(dialog_text, "", 0, len(dialog_text))}
+            cats = [c for c in CATEGORIES if c in merged]
     if cats:  # flag-only: nothing is blocked because of a flag; the model decides
         body["suspicious"] = cats
         body["warning"] = WARNING
