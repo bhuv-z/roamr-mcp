@@ -62,7 +62,7 @@ See the [WSL2 guide](https://serverlessdna.com/strands/ai-assisted-development/c
 2. Read the results, then open one.
 3. Open a local page with a `file://` URL under an allowed root.
 
-There is no search tool: searching means opening a search page. Use the browser for pages that need JavaScript, clicks, pagination or forms; `webfetch` or `curl` is fine for static pages and APIs. The full tool reference is in [docs/tools.md](docs/tools.md); settings, commands and environment variables are in [docs/configuration.md](docs/configuration.md).
+Use `brave_search` to search: it opens the engine's results page in a new tab and falls back across engines. `brave_read` adds an `article` mode to extract a page's main article. Use the browser for pages that need JavaScript, clicks, pagination or forms; `webfetch` or `curl` is fine for static pages and APIs. The full tool reference is in [docs/tools.md](docs/tools.md); settings, commands and environment variables are in [docs/configuration.md](docs/configuration.md).
 
 ## Key properties
 
@@ -80,7 +80,7 @@ There is no search tool: searching means opening a search page. Use the browser 
 | **uv** | https://docs.astral.sh/uv/ | everything (installs Python 3.13+ and dependencies) |
 | **Linux or WSL2** | a POSIX system | running the server; on WSL2 visible mode shows the window via WSLg; Windows is not supported directly |
 
-The Python dependencies (`mcp`, `playwright`) are installed by uv from the lockfile, and `playwright install` is not needed because no bundled browser is used. Headless mode runs a normal Brave on a private Xvfb display, because Brave's built-in headless mode is detected by search engines and answered with captchas. On WSL2, keep the upload and screenshot folders on the Linux filesystem: a `/mnt/c` mount does not enforce the `0600` and `0700` permissions.
+The Python dependencies (`mcp`, `playwright`, `trafilatura`, `pypdf`) are installed by uv from the lockfile, and `playwright install` is not needed because no bundled browser is used. Headless mode runs a normal Brave on a private Xvfb display, because Brave's built-in headless mode is detected by search engines and answered with captchas. On WSL2, keep the upload and screenshot folders on the Linux filesystem: a `/mnt/c` mount does not enforce the `0600` and `0700` permissions.
 
 ## Known limits
 
