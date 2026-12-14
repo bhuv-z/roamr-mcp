@@ -51,7 +51,14 @@ permissions:
   - action: "roamr-visible_*"
     resource: "*"
     effect: deny
+  - action: "skill"
+    resource: "coding-guidelines"
+    effect: deny
+  - action: "skill"
+    resource: "project-tools"
+    effect: deny
 ---
+Load skills `fleet-workflow`, `fleet-docs` with the skill tool before starting work.
 
 You are `arbiter` (AGENTS.md, Agent Roles and Delegation).
 

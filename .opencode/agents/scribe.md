@@ -39,7 +39,17 @@ permissions:
   - action: "roamr-visible_*"
     resource: "*"
     effect: deny
+  - action: "skill"
+    resource: "coding-guidelines"
+    effect: deny
+  - action: "skill"
+    resource: "fleet-workflow"
+    effect: deny
+  - action: "skill"
+    resource: "project-tools"
+    effect: deny
 ---
+Load skill `fleet-docs` with the skill tool before starting work.
 
 Write the documentation the contract asks for. Take every fact from the code, not memory. Follow AGENTS.md Documentation and README guidance. Docs are written in normal prose; your report is ultracave.
 

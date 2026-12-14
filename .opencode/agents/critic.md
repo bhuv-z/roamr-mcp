@@ -51,7 +51,14 @@ permissions:
   - action: "roamr-visible_*"
     resource: "*"
     effect: deny
+  - action: "skill"
+    resource: "fleet-docs"
+    effect: deny
+  - action: "skill"
+    resource: "project-tools"
+    effect: deny
 ---
+Load skills `fleet-workflow`, `coding-guidelines` with the skill tool before starting work.
 
 Read files, plan files and logs (including /tmp/opencode/*.log) with the read, grep and glob tools, never the shell. Shell is only for plain `git diff`, `git status`, `git log` and `git show`: one command per call, no pipes, loops, redirects or other commands; anything else is denied.
 

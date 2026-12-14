@@ -75,7 +75,11 @@ permissions:
   - action: "roamr-visible_*"
     resource: "*"
     effect: deny
+  - action: "skill"
+    resource: "coding-guidelines"
+    effect: deny
 ---
+Load skills `fleet-workflow`, `fleet-docs`, `project-tools` with the skill tool before starting work.
 
 You are `coordinator` (AGENTS.md, Agent Roles and Delegation). Follow WORKFLOW step 2 and 3 and ROUTING.
 

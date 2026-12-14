@@ -45,7 +45,14 @@ permissions:
   - action: "roamr-visible_*"
     resource: "*"
     effect: deny
+  - action: "skill"
+    resource: "fleet-workflow"
+    effect: deny
+  - action: "skill"
+    resource: "fleet-docs"
+    effect: deny
 ---
+Load skills `coding-guidelines`, `project-tools` with the skill tool before starting work.
 
 Implement exactly what the contract says. Touch only the files in scope. No new dependencies. Tests must not change process-wide state (resource limits, environment, working directory, global settings); isolate it in a subprocess or restore it. Run the contract's acceptance checks before reporting.
 
