@@ -47,6 +47,8 @@ __all__ = [
     "BrowserLike",
     "Session",
     "ensure_runtime_dir",
+    "handoff_done",
+    "handoff_list",
     "mode_name",
     "runtime_dir",
     "serve",
@@ -621,6 +623,27 @@ class Session:
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
         self._writer.close()
+
+
+async def _cli_request(headless: bool, method: str, args: dict[str, Any]) -> Any:
+    """One request to a RUNNING daemon (never spawns one); the client counts as a session while it lasts."""
+    session = await Session.connect(headless=headless, api_version=0, spawn=False)
+    try:
+        return await session.request(method, args)
+    finally:
+        await session.close()
+
+
+async def handoff_list(*, headless: bool = False) -> list[dict[str, Any]]:
+    """Active hand-offs (id, origin, expiry); never codes."""
+    result = await _cli_request(headless, "handoff_list", {})
+    return [item for item in result if isinstance(item, dict)] if isinstance(result, list) else []
+
+
+async def handoff_done(*, headless: bool = False, handoff_id: str, code: str) -> dict[str, Any]:
+    """Complete a hand-off with the human's code; raises ``BridgeError`` on a wrong code or id."""
+    result = await _cli_request(headless, "handoff_done", {"handoffId": handoff_id, "code": code})
+    return result if isinstance(result, dict) else {}
 
 
 async def stop_daemon(*, headless: bool) -> dict[str, Any]:

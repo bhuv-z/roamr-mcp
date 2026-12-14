@@ -10,6 +10,7 @@ Reference material for `roamr-mcp`: the daemon and session model, settings, loca
 - **Modes.** Visible by default. Set `BRAVE_MCP_HEADLESS=1`, or start the server with `--headless`, for headless mode. Headless mode runs a headed Brave on a private Xvfb display (see [Requirements](../README.md#requirements)).
 - **One shared daemon per mode.** Each mode has one shared background daemon. It exits 30 seconds after the last session disconnects.
 - **One call at a time.** The daemon handles all browser calls through one queue, so only one browser call runs at a time, across all sessions.
+- **Human hand-off.** `brave_handoff` works only in visible mode. The user completes the step with `roamr-mcp done`; see [tool reference](tools.md#brave_handoff-visible-mode-only) for isolation, session limits and outcomes.
 - **API version.** The daemon and client speak API version 3. If the running daemon is outdated, the client reports `Shared Brave connection is outdated (API <n>, client expects <n>). Restart with: roamr-mcp --stop`.
 
 ## Settings

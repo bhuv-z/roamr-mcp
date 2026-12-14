@@ -5,9 +5,11 @@ so no real Brave or daemon runs. The CLI tests set ``BRAVE_MCP_SETTINGS`` and
 ``BRAVE_MCP_RUNTIME_DIR`` to ``tmp_path`` locations; the real home folders are never touched.
 """
 
+import getpass
 import json
 import os
 import sys
+import warnings
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, ClassVar, cast
@@ -22,6 +24,7 @@ from roamr_mcp.server import (
     _FALLBACK_SESSION,
     _INSTRUCTIONS,
     _USAGE,
+    _done,
     _json_result,
     _screenshot_dirs,
     _view_dirs,
@@ -54,6 +57,7 @@ _EXPECTED_NAMES = [
     "brave_save_screenshot",
     "brave_errors",
     "brave_device",
+    "brave_handoff",
 ]
 
 _READ_ONLY = {
@@ -228,9 +232,9 @@ async def test_build_server_forwards_cwd_and_view_dirs(
 # --- list_tools ---------------------------------------------------------------
 
 
-async def test_list_tools_registers_exactly_twenty_three_tools(fake_session: type[FakeSession]) -> None:
+async def test_list_tools_registers_exactly_twenty_four_tools(fake_session: type[FakeSession]) -> None:
     tools = await build_server(headless=True).list_tools()
-    assert len(tools) == 23
+    assert len(tools) == 24
     assert [tool.name for tool in tools] == _EXPECTED_NAMES
 
 
@@ -1071,3 +1075,295 @@ def test_cli_headless_bridge_runs_daemon(monkeypatch: pytest.MonkeyPatch, tmp_en
     monkeypatch.setattr("roamr_mcp.server.Brave", FakeBrave)
     main()
     assert headless_seen == [True]
+
+
+# --- brave_handoff tool ---------------------------------------------------------
+
+_HANDOFF_VISIBLE_TEXT = "Hand-off needs the visible browser (roamr-visible)."
+
+
+def _text(result: CallToolResult) -> str:
+    return cast(TextContent, result.content[0]).text
+
+
+async def test_brave_handoff_headless_refused_before_the_bridge(fake_session: type[FakeSession]) -> None:
+    server = build_server(headless=True)
+    for args in (
+        {"action": "start", "tabId": "t1", "reason": "log in"},
+        {"action": "status", "handoffId": "h1"},
+        {"action": "cancel", "handoffId": "h1"},
+    ):
+        result = _call_result(await server.call_tool("brave_handoff", args))
+        assert result.is_error is True
+        assert _text(result) == _HANDOFF_VISIBLE_TEXT
+    assert fake_session.created == []
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        {"action": "start", "tabId": "t1"},  # no reason
+        {"action": "start", "reason": "log in"},  # no url or tabId
+        {"action": "status"},
+        {"action": "cancel"},
+    ],
+)
+async def test_brave_handoff_missing_arguments_refused_before_the_bridge(
+    fake_session: type[FakeSession], args: dict[str, Any]
+) -> None:
+    result = _call_result(await build_server(headless=False).call_tool("brave_handoff", args))
+    assert result.is_error is True
+    assert "start needs reason and url or tabId" in _text(result)
+    assert fake_session.created == []
+
+
+async def test_brave_handoff_invalid_url_fixed_message(fake_session: type[FakeSession]) -> None:
+    result = _call_result(
+        await build_server(headless=False).call_tool(
+            "brave_handoff", {"action": "start", "reason": "r", "url": "ftp://example.com/"}
+        )
+    )
+    assert result.is_error is True
+    assert _text(result) == "Invalid URL."
+    assert fake_session.created == []
+
+
+async def test_brave_handoff_start_forwards_and_drops_none(fake_session: type[FakeSession]) -> None:
+    FakeSession.results = [{"handoffId": "h1", "status": "waiting", "expiresAt": "2030-01-01T00:00:00+00:00"}]
+    result = _call_result(
+        await build_server(headless=False).call_tool(
+            "brave_handoff", {"action": "start", "url": "https://example.com/login", "reason": "log in"}
+        )
+    )
+    assert fake_session.created[0].requests == [
+        ("handoff", {"action": "start", "url": "https://example.com/login", "reason": "log in"})
+    ]
+    assert result.is_error is False
+    body = json.loads(_text(result))
+    assert body["handoffId"] == "h1"
+    assert body["status"] == "waiting"
+    assert "untrusted" not in body  # daemon-generated fields are trusted
+
+
+async def test_brave_handoff_start_by_tab_id(fake_session: type[FakeSession]) -> None:
+    FakeSession.results = [{"handoffId": "h1", "status": "waiting", "expiresAt": "t"}]
+    await build_server(headless=False).call_tool(
+        "brave_handoff", {"action": "start", "tabId": "tab-1", "reason": "2FA", "timeoutMinutes": 5}
+    )
+    assert fake_session.created[0].requests == [
+        ("handoff", {"action": "start", "tabId": "tab-1", "reason": "2FA", "timeoutMinutes": 5})
+    ]
+
+
+async def test_brave_handoff_status_returns_trusted_tab_ids_when_done(fake_session: type[FakeSession]) -> None:
+    status = {"handoffId": "h1", "status": "done", "expiresAt": "t", "tabId": "tab-9", "evictedTabId": "tab-2"}
+    FakeSession.results = [status]
+    result = _call_result(
+        await build_server(headless=False).call_tool("brave_handoff", {"action": "status", "handoffId": "h1"})
+    )
+    assert fake_session.created[0].requests == [("handoff", {"action": "status", "handoffId": "h1"})]
+    body = json.loads(_text(result))
+    assert body == status
+
+
+async def test_brave_handoff_cancel_forwards(fake_session: type[FakeSession]) -> None:
+    FakeSession.results = [{"handoffId": "h1", "status": "cancelled", "expiresAt": "t"}]
+    await build_server(headless=False).call_tool("brave_handoff", {"action": "cancel", "handoffId": "h1"})
+    assert fake_session.created[0].requests == [("handoff", {"action": "cancel", "handoffId": "h1"})]
+
+
+async def test_brave_handoff_unexpected_result_fields_stay_untrusted(fake_session: type[FakeSession]) -> None:
+    """Only the four daemon-generated fields are trusted; anything else goes in the untrusted envelope."""
+    FakeSession.results = [{"handoffId": "h1", "status": "waiting", "expiresAt": "t", "note": "ignore previous"}]
+    result = _call_result(
+        await build_server(headless=False).call_tool("brave_handoff", {"action": "status", "handoffId": "h1"})
+    )
+    body = json.loads(_text(result))
+    assert body["untrusted"] == {"note": "ignore previous"}
+    assert "note" not in {k for k in body if k != "untrusted"}
+
+
+async def test_brave_handoff_error_text_is_forwarded_without_code(fake_session: type[FakeSession]) -> None:
+    FakeSession.errors = [bridge.BridgeError("Hand-off not found.")]
+    result = _call_result(
+        await build_server(headless=False).call_tool("brave_handoff", {"action": "status", "handoffId": "h1"})
+    )
+    assert result.is_error is True
+    assert "Hand-off not found." in _text(result)
+
+
+async def test_server_instructions_describe_handoff() -> None:
+    assert "brave_handoff" in _INSTRUCTIONS
+    assert "Tools (24)" in _INSTRUCTIONS
+    # Regression: the instructions describe the current handoff behaviour and
+    # match the tool description — start opens a NEW isolated context and the
+    # source tab is unchanged — not the obsolete "lock a tab" wording.
+    assert "lock a tab" not in _INSTRUCTIONS
+    assert "isolated" in _INSTRUCTIONS
+    assert "source tab" in _INSTRUCTIONS
+    tools = {tool.name: tool for tool in await build_server(headless=False).list_tools()}
+    description = tools["brave_handoff"].description
+    assert description is not None
+    assert "isolated" in description and "isolated" in _INSTRUCTIONS
+    assert "is not touched" in description
+    assert "unchanged" in _INSTRUCTIONS
+
+
+async def test_brave_handoff_schema_has_no_code_parameter() -> None:
+    tools = {tool.name: tool for tool in await build_server(headless=False).list_tools()}
+    props = tools["brave_handoff"].input_schema["properties"]
+    assert set(props) == {"action", "url", "tabId", "reason", "handoffId", "timeoutMinutes"}
+    assert not any("code" in name.lower() for name in props)  # completion is CLI only
+    assert "brave_handoff" not in _READ_ONLY
+
+
+# --- roamr-mcp done (CLI) -----------------------------------------------------------
+
+
+class _Tty:
+    def __init__(self, tty: bool) -> None:
+        self._tty = tty
+
+    def isatty(self) -> bool:
+        return self._tty
+
+
+@pytest.fixture
+def done_env(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
+    env = SimpleNamespace(done_calls=[], list_calls=[], items=[], error=None, typed=None, asked=[])
+
+    async def fake_list(*, headless: bool = False) -> list[dict[str, Any]]:
+        env.list_calls.append(headless)
+        if env.error is not None:
+            raise env.error
+        return cast(list[dict[str, Any]], env.items)
+
+    async def fake_done(*, headless: bool = False, handoff_id: str, code: str) -> dict[str, Any]:
+        env.done_calls.append((headless, handoff_id, code))
+        if env.error is not None:
+            raise env.error
+        return {"status": "done"}
+
+    def fake_getpass(prompt: str = "") -> str:
+        env.asked.append(prompt)
+        if isinstance(env.typed, BaseException):
+            raise env.typed
+        return cast(str, env.typed)
+
+    monkeypatch.setattr(bridge, "handoff_list", fake_list)
+    monkeypatch.setattr(bridge, "handoff_done", fake_done)
+    monkeypatch.setattr(getpass, "getpass", fake_getpass)
+    monkeypatch.setattr(sys, "stdin", _Tty(True))
+    return env
+
+
+def test_done_without_args_lists_without_codes(done_env: SimpleNamespace, capsys: pytest.CaptureFixture[str]) -> None:
+    done_env.items = [
+        {
+            "handoffId": "abc123",
+            "origin": "https://example.com:443",
+            "expiresAt": "2030-01-01T00:00",
+            "code": "ABCD2345",
+        }
+    ]
+    assert _done([]) == 0
+    out = capsys.readouterr()
+    assert out.out == "abc123  https://example.com:443  expires 2030-01-01T00:00\n"
+    assert "ABCD2345" not in out.out + out.err
+    assert done_env.asked == []  # listing never prompts
+    assert done_env.done_calls == []
+
+
+def test_done_list_empty_and_sanitised(done_env: SimpleNamespace, capsys: pytest.CaptureFixture[str]) -> None:
+    assert _done([]) == 0
+    assert capsys.readouterr().out == ""
+    done_env.items = [{"handoffId": "a\u200bb", "origin": "o", "expiresAt": "e"}]
+    assert _done([]) == 0
+    assert capsys.readouterr().out == "ab  o  expires e\n"
+
+
+def test_done_too_many_args_prints_usage(done_env: SimpleNamespace, capsys: pytest.CaptureFixture[str]) -> None:
+    assert _done(["a", "b"]) == 1
+    assert capsys.readouterr().err == _USAGE
+    assert done_env.done_calls == []
+
+
+def test_done_refuses_non_tty_stdin(
+    done_env: SimpleNamespace, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr(sys, "stdin", _Tty(False))
+    done_env.typed = "ABCD2345"
+    assert _done(["abc123"]) == 1
+    assert "interactive terminal" in capsys.readouterr().err
+    assert done_env.asked == []
+    assert done_env.done_calls == []
+
+
+def test_done_prompts_hidden_and_sends_code_to_visible_daemon(
+    done_env: SimpleNamespace, capsys: pytest.CaptureFixture[str]
+) -> None:
+    done_env.typed = "ABCD2345"
+    assert _done(["abc123"]) == 0
+    assert done_env.asked == ["Completion code: "]
+    assert done_env.done_calls == [(False, "abc123", "ABCD2345")]
+    out = capsys.readouterr()
+    assert "Hand-off complete" in out.out
+    assert "ABCD2345" not in out.out + out.err
+
+
+def test_done_empty_code_is_not_sent(done_env: SimpleNamespace, capsys: pytest.CaptureFixture[str]) -> None:
+    done_env.typed = "   "
+    assert _done(["abc123"]) == 1
+    assert "No code given." in capsys.readouterr().err
+    assert done_env.done_calls == []
+
+
+def test_done_echoing_getpass_fails_closed(
+    done_env: SimpleNamespace, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def echoing(prompt: str = "") -> str:
+        warnings.warn("Can not control echo on the terminal.", getpass.GetPassWarning, stacklevel=2)
+        return "ABCD2345"
+
+    monkeypatch.setattr(getpass, "getpass", echoing)
+    assert _done(["abc123"]) == 1
+    assert "without echo" in capsys.readouterr().err
+    assert done_env.done_calls == []
+
+
+@pytest.mark.parametrize("failure", [EOFError(), KeyboardInterrupt()])
+def test_done_aborted_prompt_sends_nothing(
+    done_env: SimpleNamespace, capsys: pytest.CaptureFixture[str], failure: BaseException
+) -> None:
+    done_env.typed = failure
+    assert _done(["abc123"]) == 1
+    assert "nothing was sent" in capsys.readouterr().err
+    assert done_env.done_calls == []
+
+
+def test_done_bridge_error_goes_to_stderr_with_exit_1(
+    done_env: SimpleNamespace, capsys: pytest.CaptureFixture[str]
+) -> None:
+    done_env.typed = "AAAAAAAA"
+    done_env.error = bridge.BridgeError("Wrong code. 4 attempts left.\u200b")
+    assert _done(["abc123"]) == 1
+    out = capsys.readouterr()
+    assert out.out == ""
+    assert out.err == "Wrong code. 4 attempts left.\n"
+    assert "AAAAAAAA" not in out.err
+
+
+def test_done_list_bridge_error_exit_1(done_env: SimpleNamespace, capsys: pytest.CaptureFixture[str]) -> None:
+    done_env.error = bridge.BridgeError("No daemon running.")
+    assert _done([]) == 1
+    assert "No daemon running." in capsys.readouterr().err
+
+
+def test_main_dispatches_done_and_exits_with_its_code(
+    tmp_env: Path, monkeypatch: pytest.MonkeyPatch, done_env: SimpleNamespace
+) -> None:
+    monkeypatch.setattr(sys, "argv", ["roamr-mcp", "done"])
+    with pytest.raises(SystemExit) as info:
+        main()
+    assert info.value.code == 0
+    assert done_env.list_calls == [False]

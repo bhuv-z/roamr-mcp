@@ -257,3 +257,24 @@ def test_clean_text_is_idempotent(text: str) -> None:
     """Cleaning an already-cleaned string changes nothing and removes nothing."""
     once = clean_text(text)[0]
     assert clean_text(once) == (once, 0)
+
+
+def test_handoff_trusted_fields_are_exactly_the_daemon_generated_ones() -> None:
+    assert _TRUSTED["handoff"] == frozenset({"handoffId", "status", "expiresAt", "tabId", "evictedTabId"})
+    assert not any("code" in key.lower() or "reason" in key.lower() for key in _TRUSTED["handoff"])
+
+
+def test_split_untrusted_handoff_result_all_trusted_and_extras_untrusted() -> None:
+    result = {
+        "handoffId": "h1",
+        "status": "done",
+        "expiresAt": "t",
+        "tabId": "tab-1",
+        "evictedTabId": "tab-2",
+        "code": "ABCD2345",
+        "x": "a\u200bb",
+    }
+    trusted, untrusted, removed = split_untrusted("handoff", result)
+    assert trusted == {"handoffId": "h1", "status": "done", "expiresAt": "t", "tabId": "tab-1", "evictedTabId": "tab-2"}
+    assert untrusted == {"code": "ABCD2345", "x": "ab"}  # never promoted to trusted
+    assert removed == 1

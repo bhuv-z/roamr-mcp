@@ -4,7 +4,7 @@ This guide covers setup, checks, branches, tests, dependencies and releases for 
 
 ## 1. Setup
 
-1. Install the system packages listed under [Requirements](README.md#requirements) in the README. You need Brave for Linux, and Xvfb only for headless work.
+1. Install the system packages listed under [Requirements](README.md#requirements) in the README. You need Brave for Linux and Xvfb for smoke tests. Smoke tests also require `xwininfo` (`x11-utils`); install it with `sudo apt install x11-utils`.
 2. Install the Python dependencies (uv installs Python 3.13 or newer if needed):
 
    ```bash
@@ -54,14 +54,14 @@ The pre-commit hooks (`.pre-commit-config.yaml`) run on each commit:
 - Unit tests (437 tests) use mocks. They **never start a real browser**.
 - Three tests (`test_sensitive_probe_*`) run the sensitive-field classifier in Node against a fake DOM and are skipped when `node` is not on `PATH`; Node is an optional test dependency.
 - The browser behaviour is verified by the E2E workflow (on push to `main`) and locally.
-- Real-browser checks are done locally, against an installed Brave. `scripts/smoke.py` drives a real Brave in headless mode (on Xvfb). It verifies all 19 tools, the daemon lifecycle, upload restrictions, debug gating and cleanup. Run it from the repository root:
+- Real-browser checks are done locally, against an installed Brave. `scripts/smoke.py` drives a real Brave in headless mode (on Xvfb). It verifies all 24 tools, the daemon lifecycle, upload restrictions, debug gating and cleanup. Run it from the repository root:
 
   ```bash
   uv run python scripts/smoke.py              # full run, needs search.brave.com
   uv run python scripts/smoke.py --offline    # network-free
   ```
 
-  It needs Brave for Linux on your `PATH` (or `BRAVE_BIN`), Xvfb and network access to `search.brave.com`. `--offline` skips the Brave Search open/read, throttle and controlFilter checks and uses a local page instead.
+  It needs Brave for Linux on your `PATH` (or `BRAVE_BIN`), Xvfb and network access to `search.brave.com`. `--offline` skips the Brave Search open/read, throttle and controlFilter checks and uses a local page instead. Both modes run visible hand-off checks in private Xvfb and require `xwininfo`; missing `xwininfo` fails the hand-off checks.
 
 `scripts/agent_check.py` proves the chain end to end: it writes a page with a random token into a temp dir, configures OpenCode to allow only the `roamr-headless` tools, and asks a free model (`deepseek-v4.1-flash-free`, `hy4-flash-free`, `nemotron-3.5-lightning-free`) to read the page and return the token. It exits 0 on a match, 1 on a real failure, and 78 when every free model is unavailable; the E2E workflow treats 78 as a failure (no model available).
 
@@ -90,6 +90,16 @@ The README must always match the code. Update it in the same change whenever you
 ## 8. Releases
 
 Every merge to `main` is a release; there is no manual tag step.
+
+Before release, run the supervised hand-off check locally from the repository root on a real visible display:
+
+```bash
+uv run python scripts/handoff_supervised.py
+```
+
+Keep the check running in one terminal. Read the completion code in the hand-off window, then run the exact printed command in a second terminal. The command prompts with `getpass`, which hides the code as you type. The check waits up to 590 seconds and prints a code-free `RESULT: PASS` or `RESULT: FAIL`; it does not capture screenshots or tool output. Release is blocked unless the result is `RESULT: PASS`.
+
+This check uses a local fixture, not a real account. Automated smoke checks do not read the completion code from the window. Exact code-leak coverage is synthetic: tests use a forced synthetic code and check that it is absent from tool results, audit logs, and files.
 
 1. Bump `version` in `pyproject.toml` in the pull request. Every PR must bump it: CI's `version-bumped` job fails if the version is not greater than the latest `v*` tag (PEP 440 ordering), and passes when there are no tags yet. Dependabot PRs are exempt.
 2. Merge with CI green. The release workflow (`.github/workflows/release.yml`) runs the CI checks, builds the wheel and sdist, creates the SBOM (`sbom.cdx.json`) and `SHA256SUMS`, then creates a draft release (which creates the tag `v<version>`) and publishes it. If that tag already exists, the run skips and does nothing.

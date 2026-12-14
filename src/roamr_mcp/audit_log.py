@@ -3,7 +3,8 @@
 This is NOT the screenshot ``_audit`` PNG folder; it records call metadata when
 ``Settings.audit`` is on: time, session, tool, origin (scheme://host:port only),
 outcome (``ok``/``error``/``refused``) and detection categories. Argument values,
-typed text, expressions and page content never reach the log.
+typed text, expressions and page content never reach the log. Human hand-offs log
+tool ``handoff`` with outcome ``start``/``done``/``cancel``/``expire`` and the origin only.
 """
 
 import json

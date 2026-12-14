@@ -2,15 +2,20 @@
 
 Drives the real server over stdio plus its shared headless daemon (a headed Brave
 on a private Xvfb display) and the admin CLI in subprocesses, verifying the public
-behaviour of the 23 ``brave_*`` tools against a live browser (Part A) and the
+behaviour of the 24 ``brave_*`` tools against a live browser (Part A) and the
 multi-client shared-daemon lifecycle (Parts B and C). Part A also covers the
-brave_wait, brave_search and brave_read article-mode checks.
+brave_wait, brave_search and brave_read article-mode checks. Part D
+(scripts/handoff_smoke.py) runs a real visible daemon on its own private Xvfb and
+verifies the human hand-off (brave_handoff) end to end: context isolation, the
+wrong-code and cancel paths through a smoke-owned PTY, and the code window on
+the private display.
 
 Requires ``uv`` and ``brave-browser`` on PATH and network access to
 ``search.brave.com``. Pass ``--offline`` to skip the internet checks (the Brave
 Search open/read, the throttle check, controlFilter and brave_search) and use a
 locally served page instead, so no network access is needed in offline mode.
-Standalone: imports only the standard library, ``mcp`` and ``pypdf``.
+Standalone: imports the standard library, ``mcp``, ``pypdf``, ``roamr_mcp`` and
+the sibling ``handoff_smoke`` module.
 """
 
 from __future__ import annotations
@@ -36,6 +41,7 @@ from pathlib import Path
 from typing import Any, cast
 from urllib.parse import quote
 
+import handoff_smoke
 import pypdf
 from mcp import ClientSession, StdioServerParameters, types
 from mcp.client.stdio import stdio_client
@@ -77,6 +83,7 @@ _EXPECTED_TOOLS = (
     "brave_wait",
     "brave_errors",
     "brave_device",
+    "brave_handoff",
 )
 
 _PAGE = (
@@ -749,13 +756,21 @@ async def _run_checks(
     async with stdio_client(params) as (read, write), ClientSession(read, write) as session:
         await session.initialize()
 
-        # (a) exactly 23 tools
+        # (a) exactly 24 tools
         tools = await session.list_tools()
         names = [tool.name for tool in tools.tools]
         checker.check(
-            "exactly 23 tools",
-            len(names) == 23 and set(names) == set(_EXPECTED_TOOLS),
+            "exactly 24 tools",
+            len(names) == 24 and set(names) == set(_EXPECTED_TOOLS),
             f"got {sorted(names)}",
+        )
+
+        # (a2) the hand-off tool is visible-only: headless refuses it before any bridge call
+        handoff_headless = await session.call_tool("brave_handoff", {"action": "status", "handoffId": "x"})
+        checker.check(
+            "brave_handoff refused in headless",
+            handoff_headless.is_error is True and "Hand-off needs the visible browser" in _text(handoff_headless),
+            _text(handoff_headless),
         )
 
         # (b) status launches == 0; record the daemon pid for cleanup
@@ -1953,6 +1968,8 @@ async def main() -> None:
 
         await _run_part_b(env, http_url, checker)
         await _run_part_c(env, http_url, checker)
+        # Part D: the visible-mode hand-off on its own daemon, Xvfb and fixtures.
+        await handoff_smoke.run_part_d(checker)
     finally:
         if server is not None:
             await _run_cli(env, "disallow", f"127.0.0.1:{server.server_port}")

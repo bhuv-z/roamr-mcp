@@ -1,6 +1,6 @@
 # Tools and screenshots
 
-Reference for the 23 `brave_*` tools, how screenshots are sized and saved, and the Sources line. Back to the [README](../README.md).
+Reference for the 24 `brave_*` tools, how screenshots are sized and saved, and the Sources line. Back to the [README](../README.md).
 
 ## Result shape and output protection
 
@@ -13,7 +13,19 @@ Every tool returns its result as a single JSON object per text item. Server-gene
 
 ## Tools
 
-All 23 tools are named `brave_*`.
+All 24 tools are named `brave_*`.
+
+### `brave_handoff` (visible mode only)
+
+Use `brave_handoff` when a human must complete a step such as login, CAPTCHA or 2FA. `start` requires `reason` (1–200 characters) and either `url` or `tabId`; when `url` is omitted, Roamr reads the current URL from `tabId` without changing that source tab. An optional `timeoutMinutes` ranges from 1 to 30 and defaults to 10. The target opens in a fresh browser context with fresh cookies and storage, with no other tabs or opener. Roamr applies the ordinary URL, blocklist, visibility and egress checks.
+
+The hand-off page and its popups remain hidden from browser tools while waiting. Roamr displays a one-time completion code in a separate visible window; an agent never receives that code. Run `roamr-mcp done` in a terminal to list waiting hand-offs, with their IDs, origins and expiry times. Run `roamr-mcp done <handoffId>` in an interactive TTY to enter the code without echo; it refuses to run without one. The code is not shown by the list command. On success, poll `status` with the same `handoffId`; only then does the result include a new usable `tabId`. The original tab remains untouched, and the adopted login stays in the new tab's context.
+
+The code window opens at the top-left of the screen, sized 520×300 screen pixels; `start` fails if the window cannot be positioned at those bounds.
+
+Adoption excludes its source tab from tab-cap eviction. A successful `done` status may include trusted `evictedTabId` when another tab was evicted to make room. Eviction is not rolled back if adoption subsequently fails; failed adoption returns an error and does not report `evictedTabId`.
+
+Hand-offs belong to the initiating MCP session. Only that session can poll or cancel its hand-off; a different session cannot use its ID through the tool. The CLI completion command is separate from that session authorization and requires the hand-off ID and code. At most three hand-offs can wait daemon-wide, and each session may retain at most four adopted hand-off contexts. Expiry, cancellation, five wrong codes, or closure of the hand-off target or visible window is a terminal failure: it closes the whole hand-off browser context, and a failed adoption does not publish a tab ID. Closing the daemon also cancels outstanding hand-offs.
 
 - **Status and tabs:** `brave_status` (reports a short hash of the session key as `session`, the tab count as `tabs`, and the network guard as `networkGuard`, never the raw id), `brave_tabs`, `brave_open`, `brave_close`, `brave_navigate`, `brave_history`, `brave_device` (emulates a desktop, mobile, tablet or custom viewport on a tab). `brave_open` and `brave_navigate` also accept a `file://` absolute path under the allowed roots; see [Local web pages](configuration.md#local-web-pages).
 - **Search and waiting:** `brave_search`, `brave_wait`

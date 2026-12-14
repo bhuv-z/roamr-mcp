@@ -32,10 +32,10 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Install Xvfb
+      - name: Install Xvfb and x11-utils
         run: |
           sudo apt-get update
-          sudo apt-get install -y xvfb
+          sudo apt-get install -y xvfb x11-utils
 
       - name: Install Brave Browser
         run: |
