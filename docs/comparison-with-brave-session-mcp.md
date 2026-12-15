@@ -10,7 +10,7 @@ Both are local MCP servers that give an AI agent a Brave browser. `roamr-mcp` is
 | Visible vs headless | Runs in your Brave window; no headless mode | Visible by default; optional headless on a private Xvfb display — still a real headed Brave, not Brave's own headless mode |
 | Sessions per agent | Agent mode gives agents one Brave profile (macOS tested, Linux untested) | Own isolated, ephemeral context per session; closed on shutdown, after 15 minutes idle, or when evicted |
 | Tools | Search means opening a search page; read, click, screenshots, debug tools | Same core set; `brave_read` `source` mode, model-sized screenshots, `file://` local pages, `brave_trace` for a Sources line |
-| Search fallback | Not documented in the earlier review | Brave → DuckDuckGo → Google → Bing → Yahoo, with a per-engine cool-down on a bot check |
+| Search fallback | Not documented in the earlier review | DuckDuckGo → Google → Bing → Yahoo → Brave (Brave returns a notice), with a per-engine cool-down on a bot check |
 | Extra local listener | HTTP control page on `127.0.0.1:47821` | No control page; one authenticated loopback egress proxy port, plus a local Unix socket |
 | Platform | macOS tested; Linux agent mode untested | Linux and WSL2; POSIX only |
 

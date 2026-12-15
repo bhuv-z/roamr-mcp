@@ -43,12 +43,14 @@ The pre-commit hooks (`.pre-commit-config.yaml`) run on each commit:
 
 ## 3. Branches and merging
 
-- Do the work on a feature branch. The current development branch is `feat/dev`.
+- Do the work on a feature branch.
 - Merge into `main` through a pull request only.
 - CI must be green before merging. CI runs on every push and pull request:
   - `ruff` (lint and format check), `mypy` and `pytest` on Python 3.13 and 3.14;
   - `semgrep` (Python and secrets rulesets), `bandit` (`src/`), `pip-audit`, a license allowlist and `gitleaks`, in a separate security job on Python 3.13.
-  - the detection probe (`ci.yml` `detection-probe` job) on a real headless Brave under Xvfb; this job runs only on pull requests, pushes to `main` and release checks, not on other branch pushes.
+  - the detection probe (`ci.yml` `detection-probe` job) on a real headless Brave under Xvfb; this job runs on pull requests, pushes to `main`, release checks and manual release runs (`workflow_dispatch`), not on other branch pushes.
+
+The `detection probe` check is a required status check for merges to `main`, enforced by a repository ruleset.
 
 ## 4. Tests
 
@@ -79,7 +81,7 @@ The E2E workflow reads the GitHub secret `OPENROUTER_API_KEY_E2E` into `OPENROUT
 Before you add a Python package, an MCP server, a plugin, or any external binary:
 
 1. **Check the source and maintenance.** Look at who maintains it, when it was last released, and whether issues are answered.
-2. **Check the license.** The CI license allowlist (`.github/workflows/ci.yml`) accepts MIT, MIT-0, BSD-2-Clause, BSD-3-Clause, Apache-2.0, ISC, MPL-2.0, PSF-2.0 and Unlicense. **GPL, LGPL and AGPL are not allowed.** A license outside this list fails CI.
+2. **Check the license.** The CI license allowlist (`.github/workflows/ci.yml`) accepts, for example, MIT, MIT-0, BSD-2-Clause, BSD-3-Clause, Apache-2.0, ISC, MPL-2.0, PSF-2.0 and Unlicense (the full allowlist is in `.github/workflows/ci.yml`). **GPL, LGPL and AGPL are not allowed.** A license outside this list fails CI.
 3. **Ask the repository owner first.** Do not add a dependency or server without approval.
 4. **Document it.** Every new system package or external binary must be added to the README [Requirements](README.md#requirements) section, with its install command and the feature that needs it. Otherwise the change is not done.
 5. **Update the lockfile** with `uv add` or `uv lock`, and commit `uv.lock` with the change. CI installs with `uv sync --locked`.
@@ -102,7 +104,7 @@ Keep the check running in one terminal. Read the completion code in the hand-off
 
 This check uses a local fixture, not a real account. Automated smoke checks do not read the completion code from the window. Exact code-leak coverage is synthetic: tests use a forced synthetic code and check that it is absent from tool results, audit logs, and files.
 
-Before release, re-run `BRAVE_MCP_HEADLESS=1 uv run python scripts/detection_probe.py` and `uv run python scripts/smoke.py` (which runs Parts A–D, including the visible hand-off smoke). The detection probe also runs automatically in CI (`ci.yml`). Record results in [docs/security-testing.md](docs/security-testing.md) and update its “as of vX.Y.Z” stamps.
+Before release, re-run `uv run python scripts/detection_probe.py` and `uv run python scripts/smoke.py` (which runs Parts A–D, including the visible hand-off smoke). The detection probe also runs automatically in CI (`ci.yml`). Record results in [docs/security-testing.md](docs/security-testing.md) and update its “as of vX.Y.Z” stamps.
 
 1. Bump `version` in `pyproject.toml` in the pull request. Every PR must bump it: CI's `version-bumped` job fails if the version is not greater than the latest `v*` tag (PEP 440 ordering), and passes when there are no tags yet. Dependabot PRs are exempt.
 2. Merge with CI green. The release workflow (`.github/workflows/release.yml`) runs the CI checks, builds the wheel and sdist, creates the SBOM (`sbom.cdx.json`) and `SHA256SUMS`, then creates a draft release (which creates the tag `v<version>`) and publishes it. If that tag already exists, the run skips and does nothing.

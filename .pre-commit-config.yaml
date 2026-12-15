@@ -1,4 +1,4 @@
-# Local enforcement in place of branch protection (GitHub Free, private repo).
+# Local hooks complement repository checks; ruleset requires `detection probe`.
 # Install once: uv tool install pre-commit && pre-commit install
 # Hook revisions are pinned to commit SHAs (pre-commit autoupdate --freeze).
 repos:

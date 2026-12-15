@@ -209,7 +209,7 @@ _INSTRUCTIONS = (
     "brave_drag, brave_key, brave_fill, brave_upload, and the debug tools brave_console, brave_network, brave_eval "
     "(off unless the user switches them on). "
     "To search the web, use brave_search with a query and optionally an engine; it opens the engine's results page "
-    "in a new tab. The engine list below is the fallback for brave_open. "
+    "in a new tab. The engine URL templates below are for brave_open. "
     'Use the browser for pages that need JavaScript, clicks, pagination/"load more", forms, logins, screenshots, '
     "pages that block plain fetching, or when the user wants to watch a browser; websearch, webfetch or curl are "
     "fine for static pages and APIs. Use brave_read source:true for data embedded in the HTML. "
@@ -219,7 +219,7 @@ _INSTRUCTIONS = (
     "Search engines in order: DuckDuckGo (https://duckduckgo.com/?q=<query>), Google "
     "(https://www.google.com/search?q=<query>), Bing (https://www.bing.com/search?q=<query>), Yahoo "
     "(https://search.yahoo.com/search?p=<query>), Brave (https://search.brave.com/search?q=<query>). "
-    "brave_search skips Brave and returns a notice instead of results, because Brave hides result addresses; "
+    "brave_search returns a notice, not results, when Brave is reached, because Brave hides result addresses; "
     "Brave pages still open with brave_open. "
     "The server spaces out search-page loads. If a result has botCheck, or an engine is refused "
     "because it is cooling down, switch to the engine the message names or open the official pages "
