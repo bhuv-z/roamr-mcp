@@ -22,6 +22,8 @@ The server does not try to stop a user who already controls the machine or the M
 
 ## 3. Protections
 
+For how selected protections are tested, with reproducible commands and results, see [docs/security-testing.md](docs/security-testing.md).
+
 ### Implemented now
 
 These are implemented in `src/roamr_mcp/` and have tests. The tools apply them.
