@@ -115,6 +115,79 @@ jobs:
           path: reports/
           if-no-files-found: ignore
 
+  detection-probe:
+    name: detection probe
+    # Pull requests, pushes to main and release checks (manual releases arrive via
+    # workflow_call with the caller's workflow_dispatch event); not feature-branch pushes.
+    if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Xvfb and x11-utils
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y xvfb x11-utils
+
+      - name: Install Brave Browser
+        run: |
+          set -euo pipefail
+          keyring="/usr/share/keyrings/brave-browser-archive-keyring.gpg"
+          # Pinned SHA-256 of the keyring published at https://brave.com/linux/
+          # (contains the Brave Linux Release signing keys; update if Brave rotates keys).
+          keyring_sha256="c85e85aa3d1783ffaa649ee8dbbc22af7f87192d304602d37e3018226b394788"
+          curl -fsSLo brave-keyring.gpg https://brave-browser-apt-release.s3.brave.com/brave-browser-archive-keyring.gpg
+          echo "${keyring_sha256}  brave-keyring.gpg" | sha256sum --check -
+          sudo install -m 0644 brave-keyring.gpg "${keyring}"
+          rm brave-keyring.gpg
+          echo "deb [signed-by=${keyring}] https://brave-browser-apt-release.s3.brave.com/ stable main" \
+            | sudo tee /etc/apt/sources.list.d/brave-browser-release.list >/dev/null
+          sudo apt-get update
+          sudo apt-get install -y brave-browser
+
+      - name: Set up uv and Python
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.11.2"
+          python-version: "3.13"
+          enable-cache: true
+
+      - name: Install locked dependencies
+        run: uv sync --locked
+
+      - name: Detection probe
+        id: probe
+        timeout-minutes: 5
+        run: |
+          set +e
+          uv run python scripts/detection_probe.py
+          code=$?
+          case "$code" in
+            0)
+              echo "PASS — detection probe" >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+              ;;
+            78)
+              echo "::error::Detection probe failed: Brave unavailable (infrastructure)"
+              echo "FAIL — detection probe: Brave unavailable (infrastructure)" >> "$GITHUB_STEP_SUMMARY"
+              exit 1
+              ;;
+            1)
+              echo "::error::Detection probe failed: detection regression"
+              echo "FAIL — detection probe: detection regression" >> "$GITHUB_STEP_SUMMARY"
+              exit 1
+              ;;
+            *)
+              echo "::error::Detection probe failed: probe error (exit $code)"
+              echo "FAIL — detection probe: probe error (exit $code)" >> "$GITHUB_STEP_SUMMARY"
+              exit 1
+              ;;
+          esac
+
   # Runs on pull_request only (release.yml also calls this workflow on push to
   # main, where event_name is "push", so CI may run twice per merge; accepted).
   # Dependabot PRs are skipped; their merges yield a no-op release because the
