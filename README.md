@@ -98,6 +98,7 @@ The Python dependencies (`mcp`, `playwright`, `trafilatura`, `pypdf`) are instal
 
 - [docs/tools.md](docs/tools.md) — tools and screenshots
 - [docs/configuration.md](docs/configuration.md) — settings, commands, environment variables
+- [docs/security-testing.md](docs/security-testing.md) — what is tested and the results
 - [docs/comparison-with-brave-session-mcp.md](docs/comparison-with-brave-session-mcp.md) — comparison with the original
 - [CONTRIBUTING.md](CONTRIBUTING.md) — development, tests, releases
 - [SECURITY.md](SECURITY.md) — security model

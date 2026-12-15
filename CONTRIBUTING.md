@@ -101,6 +101,8 @@ Keep the check running in one terminal. Read the completion code in the hand-off
 
 This check uses a local fixture, not a real account. Automated smoke checks do not read the completion code from the window. Exact code-leak coverage is synthetic: tests use a forced synthetic code and check that it is absent from tool results, audit logs, and files.
 
+Before release, re-run `BRAVE_MCP_HEADLESS=1 uv run python scripts/detection_probe.py` and `uv run python scripts/smoke.py` (which runs Parts A–D, including the visible hand-off smoke). Record results in [docs/security-testing.md](docs/security-testing.md) and update its “as of vX.Y.Z” stamps.
+
 1. Bump `version` in `pyproject.toml` in the pull request. Every PR must bump it: CI's `version-bumped` job fails if the version is not greater than the latest `v*` tag (PEP 440 ordering), and passes when there are no tags yet. Dependabot PRs are exempt.
 2. Merge with CI green. The release workflow (`.github/workflows/release.yml`) runs the CI checks, builds the wheel and sdist, creates the SBOM (`sbom.cdx.json`) and `SHA256SUMS`, then creates a draft release (which creates the tag `v<version>`) and publishes it. If that tag already exists, the run skips and does nothing.
 
