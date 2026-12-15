@@ -11,9 +11,10 @@ wrong-code and cancel paths through a smoke-owned PTY, and the code window on
 the private display.
 
 Requires ``uv`` and ``brave-browser`` on PATH and network access to
-``search.brave.com``. Pass ``--offline`` to skip the internet checks (the Brave
-Search open/read, the throttle check, controlFilter and brave_search) and use a
-locally served page instead, so no network access is needed in offline mode.
+``search.brave.com`` and ``duckduckgo.com`` (the default brave_search engine).
+Pass ``--offline`` to skip the internet checks (the Brave Search open/read,
+the throttle check, controlFilter and brave_search) and use a locally served
+page instead, so no network access is needed in offline mode.
 Standalone: imports the standard library, ``mcp``, ``pypdf``, ``roamr_mcp`` and
 the sibling ``handoff_smoke`` module.
 """
