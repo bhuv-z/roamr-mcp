@@ -51,17 +51,17 @@ The pre-commit hooks (`.pre-commit-config.yaml`) run on each commit:
 
 ## 4. Tests
 
-- Unit tests (437 tests) use mocks. They **never start a real browser**.
+- Unit tests use mocks. They **never start a real browser**.
 - Three tests (`test_sensitive_probe_*`) run the sensitive-field classifier in Node against a fake DOM and are skipped when `node` is not on `PATH`; Node is an optional test dependency.
 - The browser behaviour is verified by the E2E workflow (on push to `main`) and locally.
 - Real-browser checks are done locally, against an installed Brave. `scripts/smoke.py` drives a real Brave in headless mode (on Xvfb). It verifies all 24 tools, the daemon lifecycle, upload restrictions, debug gating and cleanup. Run it from the repository root:
 
   ```bash
-  uv run python scripts/smoke.py              # full run, needs search.brave.com
+  uv run python scripts/smoke.py              # full run, needs search.brave.com and duckduckgo.com
   uv run python scripts/smoke.py --offline    # network-free
   ```
 
-  It needs Brave for Linux on your `PATH` (or `BRAVE_BIN`), Xvfb and network access to `search.brave.com`. `--offline` skips the Brave Search open/read, throttle and controlFilter checks and uses a local page instead. Both modes run visible hand-off checks in private Xvfb and require `xwininfo`; missing `xwininfo` fails the hand-off checks.
+  It needs Brave for Linux on your `PATH` (or `BRAVE_BIN`), Xvfb and network access to `search.brave.com` and `duckduckgo.com`. `--offline` skips the Brave Search open/read, throttle and controlFilter checks and uses a local page instead. Both modes run visible hand-off checks in private Xvfb and require `xwininfo`; missing `xwininfo` fails the hand-off checks.
 
 `scripts/agent_check.py` proves the chain end to end: it writes a page with a random token into a temp dir, configures OpenCode to allow only the `roamr-headless` tools, and asks the OpenRouter free models `openrouter/meta/muse-ember-1.1:free` and `openrouter/nvidia/nemotron-3-ultra-550b-a55b:free` to read the page and return the token. It requires `OPENROUTER_API_KEY`. It exits 0 when the token matches, 1 on a real failure, and 78 when every free model is transiently unavailable (timeout, rate limit, overload).
 
