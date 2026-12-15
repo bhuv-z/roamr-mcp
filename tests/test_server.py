@@ -400,6 +400,11 @@ def test_server_instructions_mention_all_tools_and_phrases() -> None:
     assert "untrusted data" in _INSTRUCTIONS
 
 
+def test_server_instructions_brave_search_notice() -> None:
+    assert "returns a notice, not results, when Brave is reached" in _INSTRUCTIONS
+    assert "skips Brave" not in _INSTRUCTIONS
+
+
 async def test_brave_open_description_mentions_search(fake_session: type[FakeSession]) -> None:
     tools = await build_server(headless=True).list_tools()
     open_tool = next(tool for tool in tools if tool.name == "brave_open")

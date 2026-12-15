@@ -58,7 +58,7 @@ See the [WSL2 guide](https://serverlessdna.com/strands/ai-assisted-development/c
 
 ## Use it
 
-1. Open a search page, for example `https://search.brave.com/search?q=<query>`.
+1. Search with `brave_search`, for example with query text "…".
 2. Read the results, then open one.
 3. Open a local page with a `file://` URL under an allowed root.
 
@@ -88,7 +88,7 @@ The Python dependencies (`mcp`, `playwright`, `trafilatura`, `pypdf`) are instal
 
 - Only one browser call runs at a time, across all sessions.
 - A session holds at most 10 tabs, and its context closes after 15 minutes without use; `roamr-mcp --stop` stops the daemon for the current mode.
-- Local pages are reached with `brave_open` or `brave_navigate` and a `file://` URL. `brave_history` back/forward into a local page from an http(s) page, and opening a local page in a new tab, are refused.
+- Local pages are reached with `brave_open` (new tab) or `brave_navigate` (current tab) and a `file://` URL. `brave_history` back/forward from an http(s) page into a local page, page-initiated navigations that open a new tab (`target=_blank`, `window.open`), and navigations from non-local origins return a blank 404 instead of the page.
 - A local dev server must be allowlisted by the user, e.g. `roamr-mcp allow localhost:5173`; loopback works over http, other LAN addresses need https. See [SECURITY.md](SECURITY.md#containment).
 - Brave must be able to start its sandbox (the setuid helper installed with the `brave-browser` package, or unprivileged user namespaces); Roamr refuses to run Brave without it.
 - Headless and visible modes keep separate search-engine cool-down state.

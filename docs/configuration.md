@@ -62,7 +62,7 @@ Allowed roots, in order:
 
 Serving rules:
 
-- Only web-page files are served: `.html`, `.htm`, `.css`, `.js`, `.svg`, `.png`, `.jpg`, `.jpeg`, `.gif`, `.webp`, `.ico`, `.woff` and `.woff2`. `Content-Type` is set from the extension.
+- Only web-page files are served: `.html`, `.htm`, `.css`, `.js`, `.svg`, `.png`, `.jpg`, `.jpeg`, `.gif`, `.webp`, `.ico`, `.woff`, `.woff2` and `.pdf`. `Content-Type` is set from the extension.
 - No path segment may start with `.`.
 - Symlinks are never followed.
 - Files from the system temp directory must be owned by the current user.
