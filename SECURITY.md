@@ -140,7 +140,13 @@ A flag means "treat with extra caution"; the agent still decides. A flag on a pa
 - **Local checks:** the pre-commit hooks run `gitleaks` and `semgrep`, and also `ruff`, `mypy` and `pytest`. See [CONTRIBUTING.md](CONTRIBUTING.md).
 - **Pinned actions:** GitHub Actions are pinned to full commit SHAs. Dependabot proposes updates weekly.
 - **E2E model access:** the E2E workflow keeps a dedicated restricted OpenRouter API key in the `OPENROUTER_API_KEY_E2E` secret and exposes it only on the agent-check step through step-scoped environment, never job-level environment. The workflow uses no `id-token` or OIDC and uses free models only. Prompts (synthetic data only) go to OpenRouter and its model providers. Use a dedicated restricted key for E2E.
-- **Release artifacts:** each GitHub Release includes `SHA256SUMS` and a CycloneDX SBOM (`sbom.cdx.json`), so users can check downloads and see the dependency list.
+- **Release artifacts:** the wheel, sdist and CycloneDX SBOM (`sbom.cdx.json`) are intended to carry SLSA provenance signed by the reusable `.github/workflows/build.yml` `attest` job on a GitHub-hosted runner. SLSA v1.0 Build Level 3 is the intended level, contingent on successful live verification on the first merged release; it is not yet verified. For each subject, run:
+
+  ```bash
+  gh attestation verify dist/<file> --repo bhuv-z/roamr-mcp --signer-workflow bhuv-z/roamr-mcp/.github/workflows/build.yml --source-ref refs/heads/main --source-digest <commit-sha>
+  ```
+
+  Set `<file>` to the wheel filename, sdist filename, or `sbom.cdx.json`. This trusts GitHub-hosted runners and the repository workflow at the verified commit; build and verification use the same repository and commit. Provenance is not a code-safety guarantee, and this makes no SLSA Source-track claim. `SHA256SUMS` is not attested; its integrity is pinned by the `manifest-digest` job output checked by consumers. PyPI `.publish.attestation` files use separate PEP 740 attestations and are not GitHub provenance subjects.
 
 A clean scan does not prove the code is secure. Review changes to authentication, file access and data handling by hand.
 

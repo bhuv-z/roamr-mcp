@@ -107,14 +107,23 @@ This check uses a local fixture, not a real account. Automated smoke checks do n
 Before release, re-run `uv run python scripts/detection_probe.py` and `uv run python scripts/smoke.py` (which runs Parts A–D, including the visible hand-off smoke). The detection probe also runs automatically in CI (`ci.yml`). Record results in [docs/security-testing.md](docs/security-testing.md) and update its “as of vX.Y.Z” stamps.
 
 1. Bump `version` in `pyproject.toml` in the pull request. Every PR must bump it: CI's `version-bumped` job fails if the version is not greater than the latest `v*` tag (PEP 440 ordering), and passes when there are no tags yet. Dependabot PRs are exempt.
-2. Merge with CI green. The release workflow (`.github/workflows/release.yml`) runs the CI checks, builds the wheel and sdist, creates the SBOM (`sbom.cdx.json`) and `SHA256SUMS`, then creates a draft release (which creates the tag `v<version>`) and publishes it. If that tag already exists, the run skips and does nothing.
+2. Merge with CI green. The release workflow (`.github/workflows/release.yml`) runs on `main`: (1) runs CI checks; (2) calls reusable `build.yml` to build the wheel, sdist, SBOM (`sbom.cdx.json`) and `SHA256SUMS`, then attest the wheel, sdist and SBOM; (3) the `release` job verifies those three subjects with `gh attestation verify`, then drafts and publishes the GitHub release; (4) the main-only `pypi` job verifies the artifact, attaches PEP 740 attestations, validates them inline, and publishes to PyPI. If the version tag already exists, the run skips and does nothing.
+3. Permissions are split by job: the reusable build job has `contents: read` only; signing permissions (`id-token: write` and `attestations: write`) exist only in its separate `attest` job; the GitHub `release` job has `attestations: read` for verification, not signing. The `pypi` job runs in the `pypi` environment, uses Trusted Publishing via OIDC, and has `id-token: write` only. Create the `pypi` environment in GitHub Settings → Environments and limit its deployment branch rule to `main`.
 
-If a run dies, remove the draft release and the remote tag, then re-run the workflow:
+### Draft-only failure
+
+Use this recovery only if `gh release create --draft` succeeded but `gh release edit --draft=false` did not run or failed. The release is still a draft, and its tag has not been consumed by a public release. Remove the draft release and remote tag, then re-run the workflow:
 
 ```bash
 gh release delete v<version>
 git push origin :refs/tags/v<version>
 ```
+
+### PyPI publish recovery
+
+This scenario applies only after `gh release edit --draft=false` publishes the GitHub release. The release and tag are public and must remain. If PyPI publish fails, use GitHub Actions “Re-run failed jobs” to rerun only the failed `pypi` job. It reuses the original artifact, which has the default 90-day retention. Do not rerun the full workflow or start a new `workflow_dispatch`: either will skip because the tag already exists.
+
+Do not delete the published GitHub release or its tag to fix a PyPI failure. The release is already public, and its tag must remain; deleting it does not un-publish the PyPI package and destroys the source reference. If the artifact expired or its files mismatch, do not delete or re-upload artifacts and do not publish manually. Stop, reconcile the published hashes on PyPI, and use a fresh version if needed.
 
 The E2E workflow (`.github/workflows/e2e.yml`) runs on push to `main`, weekly (`0 3 * * 1`) and manually; it runs the network-free smoke (`scripts/smoke.py --offline`) and the agent check (`scripts/agent_check.py`). It never runs on `pull_request`. The detection probe runs separately in CI (`ci.yml`) on pull requests, pushes to `main` and release checks, not in the E2E workflow.
 

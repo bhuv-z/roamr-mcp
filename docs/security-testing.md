@@ -64,9 +64,19 @@ This page describes checks for selected security protections. Commands run from 
 
 ## Release pipeline
 
-**Claim.** CI runs tests, lint and type checks, and configured security scans.
+**Claim.** CI runs tests, lint and type checks, and configured security scans. Release provenance is intended to reach SLSA v1.0 Build Level 3, unverified until the first live release.
 
 CI runs tests, lint and type checks, and configured security scans; GitHub Actions are pinned to commit SHAs.
+
+For each GitHub provenance subject (wheel, sdist, and `sbom.cdx.json`), verify with:
+
+```bash
+gh attestation verify dist/<file> --repo bhuv-z/roamr-mcp --signer-workflow bhuv-z/roamr-mcp/.github/workflows/build.yml --source-ref refs/heads/main --source-digest <commit-sha>
+```
+
+Replace `<file>` with that subject's filename. This command and the intended provenance level remain targets until the first live release run is verified. `SHA256SUMS` has no GitHub provenance attestation; consumers check its digest against the build job's `manifest-digest` output.
+
+PyPI verification is separate: PyPI verifies each PEP 740 attestation during upload and displays it on the project page. The workflow also validates each attestation inline before upload and fails closed on invalid or missing attestations. To verify a published wheel, run `uvx pypi-attestations verify pypi "pypi:roamr_mcp-<version>-py3-none-any.whl" --repository https://github.com/bhuv-z/roamr-mcp`; the command also accepts a local file path. The expected identity is the Trusted Publisher repository `bhuv-z/roamr-mcp`, supplied by `--repository`. The command syntax is from `pypi_attestations/_cli.py` and was verified against `pypi_attestations-0.0.32-py3-none-any.whl` (result: `OK`). `roamr-mcp` is not yet published to PyPI, so its own release cannot be verified until its first publish; this verification remains a target until the first live release.
 
 | Check | Reproduce | Prerequisites | CI coverage | Determinism |
 |---|---|---|---|---|
