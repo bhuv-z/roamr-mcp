@@ -20,10 +20,15 @@ jobs:
   release:
     name: Publish release
     needs: checks
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
       contents: write
+    outputs:
+      published: ${{ steps.published.outputs.value }}
+      manifest-digest: ${{ steps.manifest.outputs.value }}
+      version: ${{ steps.version.outputs.value }}
     steps:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -39,11 +44,13 @@ jobs:
           enable-cache: true
 
       - name: Read version
+        id: version
         run: |
           set -euo pipefail
           version="$(uv version --short)"
           echo "Project version: ${version}"
           echo "VERSION=${version}" >> "$GITHUB_ENV"
+          echo "value=${version}" >> "$GITHUB_OUTPUT"
 
       # Tags are listed via the GitHub API with the job token (passed through
       # GH_TOKEN, never placed in a URL or written to .git/config), so this
@@ -84,6 +91,24 @@ jobs:
         if: steps.tag.outputs.exists != 'true'
         run: cd dist && sha256sum * > SHA256SUMS
 
+      # Binds the manifest to a job output the pypi job checks against.
+      - name: Compute manifest digest
+        id: manifest
+        if: steps.tag.outputs.exists != 'true'
+        run: |
+          set -euo pipefail
+          digest="$(sha256sum dist/SHA256SUMS | cut -d' ' -f1)"
+          echo "value=${digest}" >> "$GITHUB_OUTPUT"
+
+      # Before the draft release so an upload failure never strands a tag.
+      - name: Upload release artifact
+        if: steps.tag.outputs.exists != 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-dist
+          path: dist/
+          if-no-files-found: error
+
       # Draft first (creates the tag at this commit), publish last, so a
       # failed upload never leaves a public half-built release.
       - name: Create draft GitHub release
@@ -97,3 +122,222 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: gh release edit "v${VERSION}" --draft=false
+
+      - name: Record publish result
+        id: published
+        run: |
+          set -euo pipefail
+          if [ "${EXISTS}" = "true" ]; then
+            echo "value=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "value=true" >> "$GITHUB_OUTPUT"
+          fi
+        env:
+          EXISTS: ${{ steps.tag.outputs.exists }}
+
+  pypi:
+    name: Publish to PyPI
+    needs: release
+    if: github.ref == 'refs/heads/main' && needs.release.outputs.published == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: pypi
+    permissions:
+      id-token: write
+    steps:
+      - name: Set up uv and Python
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.11.2"
+          python-version: "3.13"
+          enable-cache: false
+          require-checksums: true
+
+      - name: Download release artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-dist
+          path: dist
+
+      # Verification is inline on purpose: no code from the downloaded
+      # artifact is ever executed in this privileged job. Order matters:
+      # digest, safe names + exact file set, then full checksum coverage.
+      - name: Verify release artifact
+        id: verify
+        env:
+          VERSION: ${{ needs.release.outputs.version }}
+          MANIFEST_DIGEST: ${{ needs.release.outputs.manifest-digest }}
+        run: |
+          set -euo pipefail
+          cd dist
+          if [ ! -f SHA256SUMS ] || [ -L SHA256SUMS ]; then
+            echo "FAIL: SHA256SUMS missing or a symlink" >&2
+            exit 1
+          fi
+          actual="$(sha256sum SHA256SUMS | cut -d' ' -f1)"
+          if [ "${actual}" != "${MANIFEST_DIGEST}" ]; then
+            echo "FAIL: manifest digest mismatch" >&2
+            exit 1
+          fi
+          listed=()
+          while IFS= read -r name; do
+            case "${name}" in
+              ''|.|..|-*|*/*)
+                echo "FAIL: unsafe manifest entry: ${name}" >&2
+                exit 1
+                ;;
+            esac
+            listed+=("${name}")
+          done < <(cut -d' ' -f3- SHA256SUMS)
+          shopt -s nullglob dotglob
+          present=(*)
+          if [ "${#present[@]}" -ne 4 ]; then
+            echo "FAIL: expected exactly 4 files in dist, found ${#present[@]}" >&2
+            exit 1
+          fi
+          wheels=(roamr_mcp-"${VERSION}"-*.whl)
+          sdists=("roamr_mcp-${VERSION}.tar.gz")
+          all_wheels=(*.whl)
+          all_sdists=(*.tar.gz)
+          if [ "${#wheels[@]}" -ne 1 ] || [ "${#all_wheels[@]}" -ne 1 ]; then
+            echo "FAIL: expected exactly one wheel for ${VERSION}" >&2
+            exit 1
+          fi
+          if [ "${#all_sdists[@]}" -ne 1 ] || [ "${all_sdists[0]}" != "${sdists[0]}" ]; then
+            echo "FAIL: expected exactly one sdist for ${VERSION}" >&2
+            exit 1
+          fi
+          w="${wheels[0]}"
+          s="${sdists[0]}"
+          if [ "${#listed[@]}" -ne 3 ]; then
+            echo "FAIL: SHA256SUMS must list exactly 3 entries, found ${#listed[@]}" >&2
+            exit 1
+          fi
+          for f in "${w}" "${s}" sbom.cdx.json; do
+            count=0
+            for n in "${listed[@]}"; do
+              if [ "${n}" = "${f}" ]; then count=$((count + 1)); fi
+            done
+            if [ "${count}" -ne 1 ]; then
+              echo "FAIL: ${f} must be listed exactly once in SHA256SUMS" >&2
+              exit 1
+            fi
+          done
+          # Four names, all present as regular files, nothing else in dist.
+          for f in "${w}" "${s}" sbom.cdx.json SHA256SUMS; do
+            if [ -L "${f}" ] || [ ! -f "${f}" ]; then
+              echo "FAIL: ${f} is not a regular file" >&2
+              exit 1
+            fi
+          done
+          for f in "${w}" "${s}"; do
+            if [ -L "${f}" ] || [ ! -f "${f}" ]; then
+              echo "FAIL: ${f} is not a regular file" >&2
+              exit 1
+            fi
+            found=0
+            for n in "${listed[@]}"; do
+              if [ "${n}" = "${f}" ]; then found=1; fi
+            done
+            if [ "${found}" -ne 1 ]; then
+              echo "FAIL: ${f} is not listed in SHA256SUMS" >&2
+              exit 1
+            fi
+          done
+          sha256sum --check --strict SHA256SUMS
+          echo "wheel=${w}" >> "$GITHUB_OUTPUT"
+          echo "sdist=${s}" >> "$GITHUB_OUTPUT"
+
+      # PEP 740 attestations for exactly the two verified files; written next
+      # to them as <file>.publish.attestation. Uses the job's id-token.
+      - name: Reject pre-existing attestations
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          existing=(dist/*.publish.attestation)
+          if [ "${#existing[@]}" -ne 0 ]; then
+            echo "FAIL: attestations exist before attesting: ${existing[*]}" >&2
+            exit 1
+          fi
+
+      - name: Attest distributions
+        uses: astral-sh/attest-action@39b6ce43875c196a579e31635b11aa2a2036384a # v0.0.7
+        with:
+          paths: |
+            dist/${{ steps.verify.outputs.wheel }}
+            dist/${{ steps.verify.outputs.sdist }}
+
+      # uv publish uploads <file>.publish.attestation automatically when it
+      # sits next to the distribution, and has no flag to require it; so fail
+      # closed here unless each attestation names the verified file and its
+      # SHA-256 digest. Inline stdlib Python: no artifact code is executed.
+      - name: Validate attestations
+        env:
+          WHEEL: ${{ steps.verify.outputs.wheel }}
+          SDIST: ${{ steps.verify.outputs.sdist }}
+        working-directory: dist
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import base64
+          import hashlib
+          import json
+          import os
+          import sys
+          from pathlib import Path
+
+          expected = [os.environ["WHEEL"], os.environ["SDIST"]]
+
+
+          def fail(msg):
+              print(f"FAIL: {msg}", file=sys.stderr)
+              sys.exit(1)
+
+
+          def subjects(name):
+              path = Path(f"{name}.publish.attestation")
+              if not path.is_file() or path.is_symlink() or path.stat().st_size == 0:
+                  fail(f"attestation missing or empty for {name}")
+              try:
+                  doc = json.loads(path.read_text(encoding="utf-8"))
+              except (ValueError, UnicodeDecodeError) as exc:
+                  fail(f"attestation for {name} is not valid JSON: {exc}")
+              try:
+                  raw = doc["envelope"]["statement"]
+                  if not isinstance(raw, str) or not raw:
+                      fail(f"empty statement in attestation for {name}")
+                  stmt = json.loads(base64.b64decode(raw, validate=True))
+                  found = stmt["subject"]
+                  if not isinstance(found, list) or not found:
+                      fail(f"no subject list in attestation for {name}")
+              except (KeyError, TypeError, ValueError) as exc:
+                  fail(f"malformed attestation for {name}: {exc!r}")
+              return found
+
+
+          for name in expected:
+              file = Path(name)
+              if not file.is_file() or file.is_symlink():
+                  fail(f"{name} is not a regular file")
+              digest = hashlib.sha256(file.read_bytes()).hexdigest()
+              subs = subjects(name)
+              for sub in subs:
+                  if not isinstance(sub, dict) or sub.get("name") not in expected:
+                      fail(f"unexpected subject in attestation for {name}: {sub!r}")
+              if not any(
+                  sub.get("name") == name
+                  and isinstance(sub.get("digest"), dict)
+                  and sub["digest"].get("sha256") == digest
+                  for sub in subs
+              ):
+                  fail(f"no subject with name {name} and sha256 {digest}")
+              print(f"OK: attestation for {name} matches {digest}")
+          PY
+
+      # Trusted Publishing via the OIDC id-token; no token is configured.
+      # Only the two verified files (plus their attestations) are uploaded.
+      - name: Publish to PyPI
+        env:
+          WHEEL: ${{ steps.verify.outputs.wheel }}
+          SDIST: ${{ steps.verify.outputs.sdist }}
+        run: uv publish --trusted-publishing always "dist/${WHEEL}" "dist/${SDIST}"

@@ -1,7 +1,15 @@
 [project]
 name = "roamr-mcp"
-version = "0.9.8"
+version = "0.9.9"
 description = "MCP server that gives local AI agents token-efficient access to a dedicated Brave browser."
+authors = [{ name = "blaz" }]
+keywords = ["mcp", "model-context-protocol", "brave", "browser", "ai-agents", "automation"]
+classifiers = [
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Operating System :: POSIX :: Linux",
+    "Topic :: Internet :: WWW/HTTP :: Browsers",
+]
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
@@ -12,6 +20,12 @@ dependencies = [
     "pypdf==7.2.0",
     "trafilatura==2.4.0",
 ]
+
+[project.urls]
+Homepage = "https://github.com/bhuv-z/roamr-mcp"
+Source = "https://github.com/bhuv-z/roamr-mcp"
+Issues = "https://github.com/bhuv-z/roamr-mcp/issues"
+Security = "https://github.com/bhuv-z/roamr-mcp/blob/main/SECURITY.md"
 
 [project.scripts]
 roamr-mcp = "roamr_mcp.server:main"
