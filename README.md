@@ -37,24 +37,7 @@ For OpenCode (`.opencode/opencode.jsonc`); replace `<user>`:
 }
 ```
 
-For Kiro on Windows with WSL2, the server runs inside WSL2, so Kiro starts it through `wsl.exe`. Replace `<distro>` and `<user>`:
-
-```json
-{
-  "mcpServers": {
-    "roamr-visible": {
-      "command": "wsl.exe",
-      "args": ["-d", "<distro>", "--exec", "/usr/bin/env", "BRAVE_MCP_HEADLESS=0", "/home/<user>/.local/bin/roamr-mcp"]
-    },
-    "roamr-headless": {
-      "command": "wsl.exe",
-      "args": ["-d", "<distro>", "--exec", "/usr/bin/env", "BRAVE_MCP_HEADLESS=1", "/home/<user>/.local/bin/roamr-mcp"]
-    }
-  }
-}
-```
-
-See the [WSL2 guide](https://serverlessdna.com/strands/ai-assisted-development/configure-kiro-with-wsl) for that setup, [docs/configuration.md](docs/configuration.md) for the full configuration, including per-agent permissions, and [docs/tools.md](docs/tools.md) for the tools.
+Windows MCP clients with WSL2 run the server inside WSL2 through `wsl.exe`; see [docs/configuration.md](docs/configuration.md) for the example and full configuration, including per-agent permissions, and [docs/tools.md](docs/tools.md) for the tools.
 
 ## Use it
 
@@ -86,13 +69,17 @@ The Python dependencies (`mcp`, `playwright`, `trafilatura`, `pypdf`) are instal
 
 ## Known limits
 
-- Only one browser call runs at a time, across all sessions.
-- A session holds at most 10 tabs, and its context closes after 15 minutes without use; `roamr-mcp --stop` stops the daemon for the current mode.
+- Only one browser call runs at a time per mode; visible and headless modes run independently.
+- Each session holds at most 10 tabs; opening another closes the least-recently-used tab. Context closes after 15 minutes without use.
+- `roamr-mcp --stop` stops the daemon for the current mode; add `--headless` to stop the headless daemon.
 - Local pages are reached with `brave_open` (new tab) or `brave_navigate` (current tab) and a `file://` URL. `brave_history` back/forward from an http(s) page into a local page, page-initiated navigations that open a new tab (`target=_blank`, `window.open`), and navigations from non-local origins return a blank 404 instead of the page.
 - A local dev server must be allowlisted by the user, e.g. `roamr-mcp allow localhost:5173`; loopback works over http, other LAN addresses need https. See [SECURITY.md](SECURITY.md#containment).
-- Brave must be able to start its sandbox (the setuid helper installed with the `brave-browser` package, or unprivileged user namespaces); Roamr refuses to run Brave without it.
+- Brave must be able to start its sandbox (the setuid helper installed with the `brave-browser` package, or unprivileged user namespaces); Roamr refuses to run without it and never starts Brave with `--no-sandbox`.
 - Headless and visible modes keep separate search-engine cool-down state.
-- CI runs lint, type, unit and security checks on every push and pull request; browser behaviour is covered by an E2E workflow on push to `main` (network-free smoke plus a real-model agent check) and locally (see [CONTRIBUTING.md](CONTRIBUTING.md)).
+- Brave only, on Linux or WSL2; see [Requirements](#requirements).
+- Detection is flag-only, English-only and best effort.
+- `brave_search` asked to use Brave returns a notice because Brave hides result addresses; use `brave_open` instead.
+- CI runs lint, type, unit and security checks on every push and pull request. Detection probe runs on pull requests, pushes to `main` and release checks; E2E runs on pushes to `main`, weekly, on demand and locally (network-free smoke plus a real-model agent check; see [CONTRIBUTING.md](CONTRIBUTING.md)).
 
 ## Links
 
