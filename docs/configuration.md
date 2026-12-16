@@ -1,6 +1,6 @@
 # Configuration reference
 
-Reference material for `roamr-mcp`: the daemon and session model, settings, local web pages, commands, environment variables, the Kiro-on-WSL2 setup and per-agent permissions. See [../README.md](../README.md) for the overview and install steps.
+Reference material for `roamr-mcp`: the daemon and session model, settings, local web pages, commands, environment variables, Windows MCP clients with WSL2 setup and per-agent permissions. See [../README.md](../README.md) for the overview and install steps.
 
 ## Daemon and session model
 
@@ -112,26 +112,28 @@ Environment variables:
 
 `BRAVE_MCP_ZOOM` is **removed and ignored**. If it is set, the daemon prints `BRAVE_MCP_ZOOM is ignored (removed); the page now follows the window.` and warns once at launch, then continues normally.
 
-## Kiro on Windows with WSL2
+## Windows MCP clients with WSL2
 
-For Kiro on Windows connected to WSL2, the MCP server must run inside the WSL2 Ubuntu environment. Configure Kiro to start it through `wsl.exe`. Replace `<distro>` and `<user>` with your own values. The JSON below is an example; adapt it to your client's MCP config format. It defines two servers, one visible and one headless:
+The MCP server runs inside WSL2. Configure your Windows MCP client to start it through `wsl.exe`. Replace `<distro>` and `<user>` with your values. Use the absolute executable path; no login shell or `PATH` lookup is needed. This example shows the separate `command` + `args` shape; OpenCode passes a single `command` array.
 
 ```json
 {
   "mcpServers": {
     "roamr-visible": {
       "command": "wsl.exe",
-      "args": ["-d", "<distro>", "--exec", "/usr/bin/env", "BRAVE_MCP_HEADLESS=0", "/home/<user>/.local/bin/roamr-mcp"]
+      "args": ["-d", "<distro>", "--exec", "/home/<user>/.local/bin/roamr-mcp"]
     },
     "roamr-headless": {
       "command": "wsl.exe",
-      "args": ["-d", "<distro>", "--exec", "/usr/bin/env", "BRAVE_MCP_HEADLESS=1", "/home/<user>/.local/bin/roamr-mcp"]
+      "args": ["-d", "<distro>", "--exec", "/home/<user>/.local/bin/roamr-mcp", "--headless"]
     }
   }
 }
 ```
 
-The first launch is slow, because WSL2 starts up and Brave launches for the first time. See [this guide](https://serverlessdna.com/strands/ai-assisted-development/configure-kiro-with-wsl) for the WSL2 setup.
+Visible mode runs only when `BRAVE_MCP_HEADLESS` is unset or not `1`; leave it unset for the visible server. Use `--headless` for the headless server.
+
+The first launch is slow, because WSL2 starts up and Brave launches for the first time.
 
 ## Per-agent permissions
 
