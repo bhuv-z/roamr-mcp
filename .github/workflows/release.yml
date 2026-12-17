@@ -239,6 +239,10 @@ jobs:
         with:
           # attest-action needs uv >= 0.13.0 for require-build-hashes.
           version: "0.13.13"
+          # setup-uv v10.4.2 bundles no checksum for 0.13.13. SHA-256 of
+          # uv-x86_64-unknown-linux-gnu.tar.gz from the uv 0.13.13 GitHub release
+          # (matches its published .sha256 file).
+          checksum: "f5721ccf97321af0b405ca7d615a830a332848e3dfb293bcd93e95c829ab37a9"
           python-version: "3.13"
           enable-cache: false
           require-checksums: true

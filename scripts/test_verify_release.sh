@@ -10,11 +10,13 @@
 # pre-existing attestations"); those cases run only there. Static
 # assertions trace the step -> job -> workflow -> caller output chain and
 # the decision-7 control-flow guarantees (existing tag, failed signing,
-# substituted verifier) with grep/awk. Also covers the round-1 review
-# fixes: main-gated build caller, fail-closed publish recording, canonical
-# manifest lines and exact distribution names, and the checkout-free
-# gh-release --repo scan (inline python3 stdlib). No YAML lib, no network,
-# no dependencies beyond bash. Temp files only under ${TMPDIR:-/tmp}.
+# substituted verifier) with grep/awk, plus the pypi setup-uv checksum pin
+# (require-checksums plus the known-good 64-hex digest). Also covers the
+# round-1 review fixes: main-gated build caller, fail-closed publish
+# recording, canonical manifest lines and exact distribution names, and the
+# checkout-free gh-release --repo scan (inline python3 stdlib). No YAML lib,
+# no network, no dependencies beyond bash. Temp files only under
+# ${TMPDIR:-/tmp}.
 set -euo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -528,6 +530,26 @@ step_gated "${release_wf}" "Verify GitHub attestation (SBOM)" "release.yml: 'Ver
 step_gated "${release_wf}" "Create draft GitHub release" "release.yml: 'Create draft GitHub release' gated on eligible"
 step_gated "${release_wf}" "Publish release" "release.yml: 'Publish release' gated on eligible"
 grep_link "release.yml: pypi job gated on needs.release.outputs.published == 'true'" "needs.release.outputs.published == 'true'" "${release_wf}"
+
+# Static: the pypi job's setup-uv step pins its uv download. Scoped to the
+# pypi job block so a setup-uv step in another job cannot satisfy the guard.
+job_block "${release_wf}" pypi > "${root}/pypi_job.yml"
+step_body "${root}/pypi_job.yml" "Set up uv and Python" > "${root}/setup_uv_step.yml"
+if grep -qE '^[[:space:]]*require-checksums:[[:space:]]*true[[:space:]]*$' "${root}/setup_uv_step.yml"; then
+  pass "pypi setup-uv: require-checksums enabled"
+else
+  fail "pypi setup-uv: require-checksums enabled"
+fi
+if grep -qE '^[[:space:]]*checksum:[[:space:]]*"[0-9a-f]{64}"[[:space:]]*$' "${root}/setup_uv_step.yml"; then
+  pass "pypi setup-uv: explicit 64-hex checksum present"
+else
+  fail "pypi setup-uv: explicit 64-hex checksum present"
+fi
+if grep -qE '^[[:space:]]*checksum:[[:space:]]*"f5721ccf97321af0b405ca7d615a830a332848e3dfb293bcd93e95c829ab37a9"[[:space:]]*$' "${root}/setup_uv_step.yml"; then
+  pass "pypi setup-uv: checksum matches known-good uv 0.13.13 pin"
+else
+  fail "pypi setup-uv: checksum matches known-good uv 0.13.13 pin"
+fi
 
 # Static: a job without actions/checkout has no repository context for gh,
 # so every gh release call in it must name the repo explicitly with
