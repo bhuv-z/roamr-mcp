@@ -47,10 +47,7 @@ def _mock_process(
 
 
 def test_free_models(agent_check: ModuleType) -> None:
-    assert agent_check.FREE_MODELS == (
-        "openrouter/meta/muse-ember-1.1:free",
-        "openrouter/nvidia/nemotron-3-ultra-550b-a55b:free",
-    )
+    assert agent_check.FREE_MODELS == ("openrouter/openrouter/free",)
 
 
 @pytest.mark.parametrize("key", [None, "", " \t"])
@@ -182,7 +179,7 @@ def test_subprocess_exceptions(
     assert agent_check.run_model("model", tmp_path, "prompt", 10) == outcome
 
 
-@pytest.mark.parametrize(("outcomes", "exit_code"), [(["unavailable", "unavailable"], 78), (["fail"], 1)])
+@pytest.mark.parametrize(("outcomes", "exit_code"), [(["unavailable"], 78), (["fail"], 1)])
 def test_main_stops_on_terminal_failure(
     agent_check: ModuleType, monkeypatch: pytest.MonkeyPatch, workdir: Path, outcomes: list[str], exit_code: int
 ) -> None:
@@ -199,6 +196,7 @@ def test_main_retries_timeout_and_passes(
     page_value = "fixedtoken123"
     monkeypatch.setattr(agent_check.secrets, "token_urlsafe", lambda size: page_value)
     models: list[str] = []
+    monkeypatch.setattr(agent_check, "FREE_MODELS", ["synthetic/model-a", "synthetic/model-b"])
 
     def run(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
         models.append(cmd[cmd.index("--model") + 1])
@@ -209,7 +207,42 @@ def test_main_retries_timeout_and_passes(
 
     monkeypatch.setattr(subprocess, "run", run)
     assert agent_check.main([]) == 0
-    assert models == list(agent_check.FREE_MODELS)
+    assert models == ["synthetic/model-a", "synthetic/model-b"]
+    assert not workdir.exists()
+
+
+def test_main_singleton_success(agent_check: ModuleType, monkeypatch: pytest.MonkeyPatch, workdir: Path) -> None:
+    page_value = "pagetoken123"
+    monkeypatch.setattr(agent_check.secrets, "token_urlsafe", lambda size: page_value)
+    models: list[str] = []
+
+    def run(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        models.append(cmd[cmd.index("--model") + 1])
+        stdout = json.dumps(_text(json.dumps({"status": "ok", "token": page_value})))
+        return subprocess.CompletedProcess([], 0, stdout=stdout, stderr="")
+
+    monkeypatch.setattr(subprocess, "run", run)
+    assert agent_check.main([]) == 0
+    assert models == ["openrouter/openrouter/free"]
+    assert not workdir.exists()
+
+
+def test_singleton_transient_no_retry_message(
+    agent_check: ModuleType, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr(agent_check, "run_model", lambda *args: ("unavailable", "detail"))
+    assert agent_check.main([]) == 78
+    captured = capsys.readouterr()
+    assert "trying next" not in captured.err
+
+
+def test_main_wrong_token_fails(agent_check: ModuleType, monkeypatch: pytest.MonkeyPatch, workdir: Path) -> None:
+    monkeypatch.setattr(agent_check.secrets, "token_urlsafe", lambda size: "pagetoken123")
+    stdout = json.dumps(_text(json.dumps({"status": "ok", "token": "wrong-token"})))
+    monkeypatch.setattr(
+        subprocess, "run", lambda *args, **kwargs: subprocess.CompletedProcess([], 0, stdout=stdout, stderr="")
+    )
+    assert agent_check.main([]) == 1
     assert not workdir.exists()
 
 

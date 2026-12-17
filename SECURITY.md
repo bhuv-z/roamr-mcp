@@ -139,7 +139,7 @@ A flag means "treat with extra caution"; the agent still decides. A flag on a pa
 - **CI checks** (`.github/workflows/ci.yml`): `semgrep`, `bandit`, `pip-audit` (with hashes required), a license allowlist, and `gitleaks`.
 - **Local checks:** the pre-commit hooks run `gitleaks` and `semgrep`, and also `ruff`, `mypy` and `pytest`. See [CONTRIBUTING.md](CONTRIBUTING.md).
 - **Pinned actions:** GitHub Actions are pinned to full commit SHAs. Dependabot proposes updates weekly.
-- **E2E model access:** the E2E workflow keeps a dedicated restricted OpenRouter API key in the `OPENROUTER_API_KEY_E2E` secret and exposes it only on the agent-check step through step-scoped environment, never job-level environment. The workflow uses no `id-token` or OIDC and uses free models only. Prompts (synthetic data only) go to OpenRouter and its model providers. Use a dedicated restricted key for E2E.
+- **E2E model access:** the E2E workflow keeps a dedicated restricted OpenRouter API key in the `OPENROUTER_API_KEY_E2E` secret and exposes it only on the agent-check step through step-scoped environment, never job-level environment. The workflow uses no `id-token` or OIDC and uses the single OpenRouter free router. Prompts (synthetic data only) go to OpenRouter and its model providers. Use a dedicated restricted key for E2E.
 - **Release artifacts:** the wheel, sdist and CycloneDX SBOM (`sbom.cdx.json`) are intended to carry SLSA provenance signed by the reusable `.github/workflows/build.yml` `attest` job on a GitHub-hosted runner. SLSA v1.0 Build Level 3 is the intended level, contingent on successful live verification on the first merged release; it is not yet verified. For each subject, run:
 
   ```bash
