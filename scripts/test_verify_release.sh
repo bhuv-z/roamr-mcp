@@ -10,15 +10,18 @@
 # pre-existing attestations"); those cases run only there. Static
 # assertions trace the step -> job -> workflow -> caller output chain and
 # the decision-7 control-flow guarantees (existing tag, failed signing,
-# substituted verifier) with grep/awk only. Also covers the round-1 review
+# substituted verifier) with grep/awk. Also covers the round-1 review
 # fixes: main-gated build caller, fail-closed publish recording, canonical
-# manifest lines and exact distribution names. No YAML lib, no network, no
-# dependencies beyond bash. Temp files only under ${TMPDIR:-/tmp}.
+# manifest lines and exact distribution names, and the checkout-free
+# gh-release --repo scan (inline python3 stdlib). No YAML lib, no network,
+# no dependencies beyond bash. Temp files only under ${TMPDIR:-/tmp}.
 set -euo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-build_wf="${here}/../.github/workflows/build.yml"
-release_wf="${here}/../.github/workflows/release.yml"
+# Workflow paths overridable so mutation tests can point the harness at
+# temp copies without touching the tracked files.
+build_wf="${BUILD_WF:-${here}/../.github/workflows/build.yml}"
+release_wf="${RELEASE_WF:-${here}/../.github/workflows/release.yml}"
 root="$(mktemp -d "${TMPDIR:-/tmp}/verify-release-test.XXXXXX")"
 trap 'rm -rf "${root}"' EXIT
 
@@ -525,6 +528,88 @@ step_gated "${release_wf}" "Verify GitHub attestation (SBOM)" "release.yml: 'Ver
 step_gated "${release_wf}" "Create draft GitHub release" "release.yml: 'Create draft GitHub release' gated on eligible"
 step_gated "${release_wf}" "Publish release" "release.yml: 'Publish release' gated on eligible"
 grep_link "release.yml: pypi job gated on needs.release.outputs.published == 'true'" "needs.release.outputs.published == 'true'" "${release_wf}"
+
+# Static: a job without actions/checkout has no repository context for gh,
+# so every gh release call in it must name the repo explicitly with
+# --repo "${GITHUB_REPOSITORY}". Jobs are split on 2-space-indented job
+# headings under "jobs:"; backslash continuations are joined before each
+# gh release invocation is checked. Inline python3 stdlib only (the yaml
+# package is not available and not needed).
+gh_release_repo_scan() { # label, file
+  local violations
+  if violations="$(python3 - "$2" "$1" <<'PY'
+import re
+import sys
+
+path, label = sys.argv[1], sys.argv[2]
+with open(path, encoding="utf-8") as fh:
+    lines = fh.read().splitlines()
+
+# Split into jobs: 2-space-indented "  <job>:" headings under "jobs:".
+jobs = {}
+order = []
+in_jobs = False
+cur = None
+for line in lines:
+    if line == "jobs:":
+        in_jobs = True
+        continue
+    if not in_jobs:
+        continue
+    if line and not line.startswith(" "):
+        in_jobs = False
+        cur = None
+    m = re.match(r"^  ([A-Za-z0-9_-]+):(\s*(#.*)?)?$", line)
+    if m:
+        cur = m.group(1)
+        jobs[cur] = []
+        order.append(cur)
+    elif cur is not None:
+        jobs[cur].append(line)
+
+checkout = re.compile(r"uses:\s*actions/checkout\b")
+call = re.compile(r"\bgh\s+release\b")
+repo_flag = '--repo "${GITHUB_REPOSITORY}"'
+
+problems = []
+for name in order:
+    block = [l for l in jobs[name] if not l.strip().startswith("#")]
+    if any(checkout.search(l) for l in block):
+        continue
+    # Join backslash continuations into logical commands, then check each
+    # gh release invocation for the explicit repo flag.
+    joined = []
+    buf = ""
+    for raw in block:
+        line = raw.strip()
+        if not line:
+            continue
+        buf = (buf + " " + line) if buf else line
+        if buf.endswith("\\"):
+            buf = buf[:-1]
+            continue
+        joined.append(buf)
+        buf = ""
+    if buf:
+        joined.append(buf)
+    for cmd in joined:
+        if call.search(cmd) and repo_flag not in cmd:
+            problems.append("%s job '%s': %s" % (label, name, cmd))
+
+if problems:
+    print("\n".join(problems))
+    sys.exit(1)
+PY
+)"
+  then
+    pass "$1: gh release calls in checkout-free jobs pass --repo"
+  else
+    fail "$1: gh release call in a checkout-free job lacks --repo \"\${GITHUB_REPOSITORY}\""
+    printf '%s\n' "${violations}"
+  fi
+}
+gh_release_repo_scan "release.yml" "${release_wf}"
+gh_release_repo_scan "build.yml" "${build_wf}"
 
 # The tag-existence step derives eligibility from the tag, and the publish
 # result records published=true only for an eligible build whose publish

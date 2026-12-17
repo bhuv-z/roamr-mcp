@@ -201,14 +201,15 @@ jobs:
         if: needs.build.outputs.eligible == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "v${VERSION}" dist/* --draft --title "v${VERSION}" --generate-notes --target "$GITHUB_SHA"
+        # No checkout in this job: --repo tells gh which repository to use.
+        run: gh release create "v${VERSION}" dist/* --repo "${GITHUB_REPOSITORY}" --draft --title "v${VERSION}" --generate-notes --target "$GITHUB_SHA"
 
       - name: Publish release
         id: publish
         if: needs.build.outputs.eligible == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release edit "v${VERSION}" --draft=false
+        run: gh release edit "v${VERSION}" --repo "${GITHUB_REPOSITORY}" --draft=false
 
       - name: Record publish result
         id: published
