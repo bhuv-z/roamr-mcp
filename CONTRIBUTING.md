@@ -66,7 +66,7 @@ The `detection probe` check is a required status check for merges to `main`, enf
 
   It needs Brave for Linux on your `PATH` (or `BRAVE_BIN`), Xvfb and network access to `search.brave.com` and `duckduckgo.com`. `--offline` skips the Brave Search open/read, throttle and controlFilter checks and uses a local page instead. Both modes run visible hand-off checks in private Xvfb and require `xwininfo`; missing `xwininfo` fails the hand-off checks.
 
-`scripts/agent_check.py` proves the chain end to end: it writes a page with a random token into a temp dir, configures OpenCode to allow only the `roamr-headless` tools, and asks the OpenRouter free models `openrouter/meta/muse-ember-1.1:free` and `openrouter/nvidia/nemotron-3-ultra-550b-a55b:free` to read the page and return the token. It requires `OPENROUTER_API_KEY`. It exits 0 when the token matches, 1 on a real failure, and 78 when every free model is transiently unavailable (timeout, rate limit, overload).
+`scripts/agent_check.py` proves the chain end to end: it writes a page with a random token into a temp dir, configures OpenCode to allow only the `roamr-headless` tools, and asks the OpenRouter free router (`openrouter/openrouter/free`) to read the page and return the token. The router picks a free model at random each run, so results vary run to run. A run can fail with exit 1 when a weak randomly routed model returns a wrong token, even though the router is available. It requires `OPENROUTER_API_KEY`. It exits 0 when the token matches, 1 on a real failure, and 78 when the free router is transiently unavailable (timeout, rate limit, overload).
 
 The E2E workflow reads the GitHub secret `OPENROUTER_API_KEY_E2E` into `OPENROUTER_API_KEY` on the agent-check step only. `scripts/agent_check.py` runs `opencode --standalone` so the key reaches the OpenCode server process, and masks `OPENROUTER_API_KEY` (and legacy `OPENCODE_API_KEY`) as `***` in anything it relays. Only synthetic data is sent to OpenRouter and its model providers.
 
@@ -121,7 +121,7 @@ git push origin :refs/tags/v<version>
 
 ### PyPI publish recovery
 
-This scenario applies only after `gh release edit --draft=false` publishes the GitHub release. The release and tag are public and must remain. If PyPI publish fails, use GitHub Actions “Re-run failed jobs” to rerun only the failed `pypi` job. It reuses the original artifact, which has the default 90-day retention. Do not rerun the full workflow or start a new `workflow_dispatch`: either will skip because the tag already exists.
+This scenario applies only after `gh release edit --draft=false` publishes the GitHub release. The release and tag are public and must remain. For retryable artifact failures, use GitHub Actions “Re-run failed jobs” to rerun only the failed `pypi` job. It reuses the original artifact, which has the default 90-day retention. Do not rerun the full workflow or start a new `workflow_dispatch`: either will skip because the tag already exists. Workflow-file failures are not fixed by rerunning; fix forward with a new version. The v0.9.9 release stays GitHub-only, with no PyPI publish.
 
 Do not delete the published GitHub release or its tag to fix a PyPI failure. The release is already public, and its tag must remain; deleting it does not un-publish the PyPI package and destroys the source reference. If the artifact expired or its files mismatch, do not delete or re-upload artifacts and do not publish manually. Stop, reconcile the published hashes on PyPI, and use a fresh version if needed.
 
@@ -135,4 +135,4 @@ Outcomes:
 - A missing or blank `OPENROUTER_API_KEY` exits 1 and fails the job.
 - Any other agent exit fails the job.
 
-The result is written to the job step summary. The weekly scheduled run can turn red when the free models are unavailable, so the E2E badge reflects model availability by design: the check fails unless inference actually succeeded.
+The result is written to the job step summary. The weekly scheduled run can turn red when the free router is unavailable or a randomly routed model returns a wrong token, so the E2E badge reflects inference success by design.

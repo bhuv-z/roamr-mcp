@@ -33,10 +33,7 @@ EXIT_PASS = 0
 EXIT_FAIL = 1
 EXIT_SKIPPED = 78
 
-FREE_MODELS = (
-    "openrouter/meta/muse-ember-1.1:free",
-    "openrouter/nvidia/nemotron-3-ultra-550b-a55b:free",
-)
+FREE_MODELS = ("openrouter/openrouter/free",)
 
 _TERMINAL_ERRORS = {
     "provider.auth",
@@ -200,11 +197,12 @@ def main(argv: list[str] | None = None) -> int:
         prompt = build_prompt("file://" + quote(str(page), safe="/"))
 
         unavailable = 0
-        for model in FREE_MODELS:
+        for i, model in enumerate(FREE_MODELS):
             outcome, detail = run_model(model, tmp, prompt, args.timeout)
             if outcome == "unavailable":
                 unavailable += 1
-                print(f"model unavailable, trying next: {detail}", file=sys.stderr)
+                if i + 1 < len(FREE_MODELS):
+                    print(f"model unavailable, trying next: {detail}", file=sys.stderr)
                 continue
             if outcome == "fail":
                 print(f"FAIL: {detail}", file=sys.stderr)
