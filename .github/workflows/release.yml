@@ -361,9 +361,10 @@ jobs:
             dist/${{ steps.verify.outputs.wheel }}
             dist/${{ steps.verify.outputs.sdist }}
 
-      # uv publish uploads <file>.publish.attestation automatically when it
-      # sits next to the distribution, and has no flag to require it; so fail
-      # closed here unless each attestation names the verified file and its
+      # uv publish with explicit paths uploads only the listed files, so the
+      # publish step lists each <file>.publish.attestation next to its
+      # distribution; uv has no flag to require attestations, so fail closed
+      # here unless each attestation names the verified file and its
       # SHA-256 digest. Inline stdlib Python: no artifact code is executed.
       - name: Validate attestations
         env:
@@ -434,4 +435,4 @@ jobs:
         env:
           WHEEL: ${{ steps.verify.outputs.wheel }}
           SDIST: ${{ steps.verify.outputs.sdist }}
-        run: uv publish --trusted-publishing always "dist/${WHEEL}" "dist/${SDIST}"
+        run: uv publish --trusted-publishing always "dist/${WHEEL}" "dist/${WHEEL}.publish.attestation" "dist/${SDIST}" "dist/${SDIST}.publish.attestation"
