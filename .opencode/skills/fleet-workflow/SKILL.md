@@ -1,6 +1,6 @@
 ---
-name: Fleet workflow
-description: Agent fleet routing, workflow steps (plan, contracts, verification, escalation, stuck problems, final review) and rules 1-16. Load before planning, dispatching, deciding or reviewing.
+name: fleet-workflow
+description: Agent fleet routing, workflow steps (plan, contracts, verification, escalation, stuck problems, final review) and rules 1-17. Load before planning, dispatching, deciding or reviewing.
 ---
 
 # Fleet workflow
@@ -39,7 +39,7 @@ WORKFLOW
    e. If a step fails verification twice, escalate: chores go `builder` → `builder-bulk`; judgment work goes `builder` / `builder-bulk` → a judgment builder → the other judgment builder. If that also fails, stop and ask `lead` (2h).
    f. If a step requires changing the plan, stop and ask `lead`. Waiving, weakening or replacing an acceptance check is a plan change; only `arbiter` approves it.
    g. After each batch, a runner runs the full test suite and semgrep on the combined tree before the next batch starts. If it fails, find the step that caused it and send it back through 2e.
-   h. Stuck: when the same problem has failed twice, research comes before the next attempt, including escalation under 2e. `scout` finds established solutions, with sources, and the next contract includes them. A denied tool is no reason to skip research. If research-backed attempts also fail, `lead` sends `arbiter` the facts, the attempts and the research; `arbiter` decides how to proceed. Never document a gap, skip a check or weaken one to get unstuck without `arbiter`.
+   h. Stuck: when the same problem has failed twice, research comes before the next attempt, including escalation under 2e. First write down the premise the failed fixes shared and test it (`principles`: attack-the-premise). `scout` finds established solutions, with sources, and the next contract includes them. A denied tool is no reason to skip research. If research-backed attempts also fail, `lead` sends `arbiter` the facts, the attempts and the research; `arbiter` decides how to proceed. Never document a gap, skip a check or weaken one to get unstuck without `arbiter`.
 3. Final review: `coordinator` writes the review packet to `.opencode/plan/<task>.packet.md` by reference: plan path, diff range, runner log paths, semgrep log, docs diff, and every deviation from the plan with its reason. `lead` gives `arbiter` the packet path.
    `arbiter` approves or returns specific findings. `coordinator` fixes them using step 2; `arbiter` re-reviews only what changed.
    `lead` does not edit files during review, even for small fixes; every fix goes back through step 2.
@@ -63,3 +63,4 @@ RULES
 14. One role per contract. Split mixed work: lookups go to `scout`, running to a runner, interpretation stays with `coordinator`.
 15. Long chores: at most 5 run/fix passes per contract; then `coordinator` starts a fresh `builder` from the current state.
 16. Test scripts may run cases in parallel worker processes, but only if each worker is fully isolated: no port, display, profile, temp path, database or service instance is shared between workers. Rule 11 does not apply to resources a worker owns alone. Leave CPU and RAM headroom for any local model: use at most half the CPU cores unless the project says otherwise. If cases cannot be isolated, run them in order.
+17. Outside skills (`principles` and the vendored skills such as `tdd` or `code-review`) add a procedure or checklist to a step. They never replace this workflow, ROUTING, agent choice, permissions or effort limits.

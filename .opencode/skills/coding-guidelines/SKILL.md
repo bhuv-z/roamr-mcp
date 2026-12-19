@@ -1,5 +1,5 @@
 ---
-name: Coding guidelines
+name: coding-guidelines
 description: How to write and change code: think before coding, simplicity first, surgical changes, goal-driven execution. Load before implementing, planning or critiquing code changes.
 ---
 
@@ -34,6 +34,8 @@ Ask yourself: "Would a senior engineer say this is overcomplicated?" If yes, sim
 ## 3. Surgical Changes
 
 **Touch only what you must. Clean up only your own mess.**
+
+Surgical changes apply to work the contract or plan does not name. Removals, migrations and redesigns happen when the plan calls for them (see `principles`).
 
 When editing existing code:
 - Don't "improve" adjacent code, comments, or formatting.
