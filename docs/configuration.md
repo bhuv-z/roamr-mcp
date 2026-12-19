@@ -135,6 +135,25 @@ Visible mode runs only when `BRAVE_MCP_HEADLESS` is unset or not `1`; leave it u
 
 The first launch is slow, because WSL2 starts up and Brave launches for the first time.
 
+For a pinned uvx launch, use a verified release (`0.9.13`):
+
+```json
+{
+  "mcpServers": {
+    "roamr-visible": {
+      "command": "wsl.exe",
+      "args": ["-d", "<distro>", "--exec", "/home/<user>/.local/bin/uvx", "roamr-mcp==0.9.13"]
+    },
+    "roamr-headless": {
+      "command": "wsl.exe",
+      "args": ["-d", "<distro>", "--exec", "/home/<user>/.local/bin/uvx", "roamr-mcp==0.9.13", "--headless"]
+    }
+  }
+}
+```
+
+The first uvx launch may take longer while it downloads the package. The installed-binary configuration above remains an alternative.
+
 ## Per-agent permissions
 
 If your client can allow or deny individual tools per agent, give less-trusted agents fewer tools. For example, deny `brave_eval`, `brave_console`, `brave_network` and `brave_save_screenshot` for an agent that should only search and read pages. The exact setting depends on your client, so adapt this to its format; it is an illustration, not a schema.
