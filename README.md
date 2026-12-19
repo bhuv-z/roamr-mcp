@@ -7,6 +7,8 @@ Roamr gives AI agents a dedicated Brave browser. Visible mode opens a window you
 [![CI](https://github.com/bhuv-z/roamr-mcp/actions/workflows/ci.yml/badge.svg)](https://github.com/bhuv-z/roamr-mcp/actions/workflows/ci.yml)
 [![E2E](https://github.com/bhuv-z/roamr-mcp/actions/workflows/e2e.yml/badge.svg)](https://github.com/bhuv-z/roamr-mcp/actions/workflows/e2e.yml)
 [![Release](https://img.shields.io/github/v/release/bhuv-z/roamr-mcp)](https://github.com/bhuv-z/roamr-mcp/releases)
+[![PyPI version](https://img.shields.io/pypi/v/roamr-mcp)](https://pypi.org/project/roamr-mcp/)
+[![SLSA Build Level 3](https://slsa.dev/images/gh-badge-level3.svg)](https://github.com/bhuv-z/roamr-mcp/blob/main/SECURITY.md#5-supply-chain)
 [![Python](https://img.shields.io/python/required-version-toml?tomlFilePath=https%3A%2F%2Fraw.githubusercontent.com%2Fbhuv-z%2Froamr-mcp%2Fmain%2Fpyproject.toml)](https://github.com/bhuv-z/roamr-mcp/blob/main/pyproject.toml)
 [![License: MIT](https://img.shields.io/github/license/bhuv-z/roamr-mcp)](https://github.com/bhuv-z/roamr-mcp/blob/main/LICENSE)
 ![platform: Linux | WSL2](https://img.shields.io/badge/platform-Linux%20%7C%20WSL2-blue)
@@ -18,10 +20,22 @@ Roamr gives AI agents a dedicated Brave browser. Visible mode opens a window you
 uv tool install roamr-mcp
 ```
 
-Pinned version:
+Pinned version (verified release):
 
 ```bash
 uv tool install roamr-mcp==0.9.13
+```
+
+Run without installing:
+
+```bash
+uvx roamr-mcp
+```
+
+The first run downloads the package and a fresh Python if needed. Without a pin, newer releases can change the version used; pin for repeatable use:
+
+```bash
+uvx roamr-mcp==0.9.13
 ```
 
 Git install alternative:
@@ -36,7 +50,9 @@ Needs `brave-browser` on your `PATH`, Xvfb only for headless mode, and [uv](http
 
 ## Configure
 
-For OpenCode (`.opencode/opencode.jsonc`); replace `<user>`:
+For OpenCode (`.opencode/opencode.jsonc`); replace `<user>`. Pick one launch option — not both.
+
+Option A — installed binary (after `uv tool install roamr-mcp`, the command is in `~/.local/bin`):
 
 ```json
 {
@@ -44,6 +60,19 @@ For OpenCode (`.opencode/opencode.jsonc`); replace `<user>`:
     "servers": {
       "roamr-visible": { "type": "local", "command": ["/home/<user>/.local/bin/roamr-mcp"] },
       "roamr-headless": { "type": "local", "command": ["/home/<user>/.local/bin/roamr-mcp", "--headless"] }
+    }
+  }
+}
+```
+
+Option B — run with uvx, no install (needs `uvx` on `PATH`; the first run downloads the package). Pin a verified release (`0.9.13`):
+
+```json
+{
+  "mcp": {
+    "servers": {
+      "roamr-visible": { "type": "local", "command": ["/home/<user>/.local/bin/uvx", "roamr-mcp==0.9.13"] },
+      "roamr-headless": { "type": "local", "command": ["/home/<user>/.local/bin/uvx", "roamr-mcp==0.9.13", "--headless"] }
     }
   }
 }

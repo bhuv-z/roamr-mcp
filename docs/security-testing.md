@@ -1,6 +1,6 @@
 # Security testing
 
-This page describes checks for selected security protections. Commands run from the repository root. Unit-test results below are from this release's local run (Python 3.13.12, Linux WSL2); the same suites run in CI on every push and pull request.
+This page describes checks for selected security protections. Commands run from the repository root. Unit-test results below are from this release's local run (v0.9.14, 2026-12-19, Python 3.13.12, Linux WSL2); the same suites run in CI on every push and pull request.
 
 ## Prompt-injection detection
 
@@ -10,7 +10,7 @@ This page describes checks for selected security protections. Commands run from 
 
 **How to reproduce.** Run `uv run pytest tests/test_detect.py -q` (requires uv and project dependencies). For the live probe, run `uv run python scripts/detection_probe.py` (requires Brave on `PATH` and Xvfb).
 
-**Latest result.** As of v0.9.7, 2026-12-15; Python 3.13.12, Linux WSL2: 59 unit tests passed, continuously verified in CI and rerun locally for this release. The live probe now runs in CI via the ci.yml `detection-probe` job on pull requests, pushes to `main` and release checks. Run live this release (Python 3.13, Linux WSL2): `invisibleRemoved (attack-invisible-unicode): 32 (expected 32)`; 0 benign false positives (target 0) and attack recall 21/21 = 100% (target >= 90%) on our own fixture corpus (`tests/fixtures/detection/`). The recall denominator counts only structural-and-markup categories (hidden-text, invisible-unicode, fake-role-markup, spoofed-envelope, link-injection, credential-request); instruction-phrases-only rows are excluded. The zero false positives also excludes the known false positive (`benign-forum-quote`), and the known miss (`attack-non-english`, a non-English phrase — see the English-only limit below) is excluded from the recall target; both are reported as known exceptions, not counted in the targets. Fixture-corpus recall is not real-world evasion rate.
+**Latest result.** As of v0.9.14, 2026-12-19; Python 3.13.12, Linux WSL2: 59 unit tests passed, continuously verified in CI and rerun locally for this release. The live probe now runs in CI via the ci.yml `detection-probe` job on pull requests, pushes to `main` and release checks. Run live this release (Python 3.13, Linux WSL2): `invisibleRemoved (attack-invisible-unicode): 32 (expected 32)`; 0 benign false positives (target 0) and attack recall 21/21 = 100% (target >= 90%) on our own fixture corpus (`tests/fixtures/detection/`). The recall denominator counts only structural-and-markup categories (hidden-text, invisible-unicode, fake-role-markup, spoofed-envelope, link-injection, credential-request); instruction-phrases-only rows are excluded. The zero false positives also excludes the known false positive (`benign-forum-quote`), and the known miss (`attack-non-english`, a non-English phrase — see the English-only limit below) is excluded from the recall target; both are reported as known exceptions, not counted in the targets. Fixture-corpus recall is not real-world evasion rate.
 
 **Limits.** English-only phrases. Canvas, SVG, image, and video text is invisible; closed shadow roots are not inspected. Detection flags do not block actions.
 
@@ -22,7 +22,7 @@ This page describes checks for selected security protections. Commands run from 
 
 **How to reproduce.** Run `uv run pytest tests/test_egress.py -q` (requires uv and project dependencies). For live observations, run `uv run python scripts/smoke.py` with Brave, Xvfb, `x11-utils`, and network access to `search.brave.com` and `duckduckgo.com`; `uv run python scripts/smoke.py --offline` omits network checks.
 
-**Latest result.** As of v0.9.7, 2026-12-15; Python 3.13.12, Linux WSL2: 246 unit tests passed, continuously verified in CI and rerun locally for this release. Offline run this release (`uv run python scripts/smoke.py --offline`): 124 passed, 0 failed, 6 skipped (network checks). The live smoke (`uv run python scripts/smoke.py`) was last measured in v0.9.4: 131 checks passed, 0 failed, 0 skipped across the whole suite (all 24 tools, blocklist refusals, session isolation, hand-off, and cleanup). These checks exercise application-level refusals (the server refuses a blocked or disallowed request) and positive allowlist observations; they do not observe the egress proxy denying a connection, and neither proves exfiltration prevention.
+**Latest result.** As of v0.9.14, 2026-12-19; Python 3.13.12, Linux WSL2: 246 unit tests passed, continuously verified in CI and rerun locally for this release. Offline run this release (`uv run python scripts/smoke.py --offline`): 124 passed, 0 failed, 6 skipped (network checks). The live smoke this release (`uv run python scripts/smoke.py`): 131 checks passed, 0 failed, 0 skipped across the whole suite (all 24 tools, blocklist refusals, session isolation, hand-off, and cleanup). These checks exercise application-level refusals (the server refuses a blocked or disallowed request) and positive allowlist observations; they do not observe the egress proxy denying a connection, and neither proves exfiltration prevention.
 
 **Limits.** Policy assertions use fakes, not real network denial. Live smoke checks are observations, not proof. Neither proves exfiltration prevention.
 
@@ -34,7 +34,7 @@ This page describes checks for selected security protections. Commands run from 
 
 **How to reproduce.** Run `uv run pytest tests/test_sanitize.py tests/test_server.py -q` (requires uv and project dependencies).
 
-**Latest result.** As of v0.9.7, 2026-12-15; Python 3.13.12, Linux WSL2: 204 unit tests passed, continuously verified in CI and rerun locally for this release.
+**Latest result.** As of v0.9.14, 2026-12-19; Python 3.13.12, Linux WSL2: 204 unit tests passed, continuously verified in CI and rerun locally for this release.
 
 **Limits.** No live check. Sanitization and an untrusted envelope do not stop a model from following visible hostile instructions.
 
@@ -46,7 +46,7 @@ This page describes checks for selected security protections. Commands run from 
 
 **How to reproduce.** Run `uv run pytest tests/test_handoff_secrecy.py -q` (requires uv and project dependencies). For smoke, run `uv run python scripts/smoke.py`, which runs Parts A–D including visible hand-off smoke; it requires `brave-browser`, Xvfb, `x11-utils`, and network access, or use `--offline` to skip network checks. For supervised manual verification, run `uv run python scripts/handoff_supervised.py` on a real visible display; follow its interactive instructions and allow about 10 minutes.
 
-**Latest result.** As of v0.9.7, 2026-12-15; Python 3.13.12, Linux WSL2: 1 unit test passed, continuously verified in CI and rerun locally for this release. The visible hand-off smoke (Part D of `scripts/smoke.py`) passed in this release's offline smoke run. The supervised check is manual and human-in-loop; it is not continuously verified and has no published number.
+**Latest result.** As of v0.9.14, 2026-12-19; Python 3.13.12, Linux WSL2: 1 unit test passed, continuously verified in CI and rerun locally for this release. The visible hand-off smoke (Part D of `scripts/smoke.py`) passed in this release's offline smoke run. The supervised check was not rerun; it is manual and human-in-loop.
 
 **Limits.** The unit test uses a synthetic code. Automated smoke does not read the completion code from the window. The supervised check is human-in-loop and not continuously verified.
 
@@ -58,7 +58,7 @@ This page describes checks for selected security protections. Commands run from 
 
 **How to reproduce.** Run `uv run pytest tests/test_browser.py tests/test_settings.py tests/test_admin.py -q` (requires uv, project dependencies, and node; the JS-probe cases skip when node is absent).
 
-**Latest result.** As of v0.9.7, 2026-12-15; Python 3.13.12, Linux WSL2: 462 unit tests passed, continuously verified in CI and rerun locally for this release. Protection-mode behaviour is also exercised by the offline smoke run (124 checks passed).
+**Latest result.** As of v0.9.14, 2026-12-19; Python 3.13.12, Linux WSL2: 462 unit tests passed, continuously verified in CI and rerun locally for this release. Protection-mode behaviour is also exercised by the offline smoke run (124 checks passed).
 
 **Limits.** The sensitive-field check is best effort and never a security boundary.
 
@@ -76,14 +76,18 @@ gh attestation verify dist/<file> --repo bhuv-z/roamr-mcp --signer-workflow bhuv
 
 Replace `<file>` with that subject's filename. `SHA256SUMS` has no GitHub provenance attestation; consumers check its digest against the build job's `manifest-digest` output.
 
-PyPI PEP 740 verification is separate. The v0.9.11 wheel and sdist have no PyPI provenance, despite their distinct GitHub SLSA provenance. The v0.9.12 workflow intends to attach PEP 740 attestations to both distributions, but intent is not proof of upload. Verify each published artifact:
+PyPI PEP 740 verification is separate. The v0.9.11 wheel and sdist lack PyPI attestations; v0.9.12 and v0.9.13 wheel and sdist each carry verified PyPI PEP 740 attestations and verified GitHub SLSA provenance. Verify each published artifact:
 
 ```bash
-uvx pypi-attestations verify pypi "pypi:roamr_mcp-0.9.12-py3-none-any.whl" --repository https://github.com/bhuv-z/roamr-mcp
-uvx pypi-attestations verify pypi "pypi:roamr_mcp-0.9.12.tar.gz" --repository https://github.com/bhuv-z/roamr-mcp
+uvx pypi-attestations verify pypi "pypi:roamr_mcp-0.9.13-py3-none-any.whl" --repository https://github.com/bhuv-z/roamr-mcp
+uvx pypi-attestations verify pypi "pypi:roamr_mcp-0.9.13.tar.gz" --repository https://github.com/bhuv-z/roamr-mcp
 ```
 
-Expected repository for each: `https://github.com/bhuv-z/roamr-mcp`. Successful live output is required to confirm that PyPI publishes valid attestations for v0.9.12. The workflow validates each attestation inline before upload and fails closed on invalid or missing attestations.
+Expected repository for each: `https://github.com/bhuv-z/roamr-mcp`. Verified 2026-12-19: PyPI attestations OK for both v0.9.13 distributions. The workflow validates each attestation inline before upload and fails closed on invalid or missing attestations.
+
+GitHub provenance is SLSA v1.0 Build Level 3 provenance for the wheel, sdist and SBOM, generated on GitHub-hosted runners by this repository's reusable `build.yml` workflow at a commit of this repository (same-repository trust). This is Build-track only, makes no Source-track claim, and signatures alone do not establish a code-safety guarantee.
+
+Release verification as of v0.9.13, 2026-12-19: PyPI PEP 740 attestations OK for both distributions; GitHub SLSA provenance verified (predicate `https://slsa.dev/provenance/v1`, source ref `refs/heads/main`, commit `a65b6fb9f9ff7de72d15d93ea1b60b4986ff797e`) with gh 2.106.0.
 
 | Check | Reproduce | Prerequisites | CI coverage | Determinism |
 |---|---|---|---|---|
