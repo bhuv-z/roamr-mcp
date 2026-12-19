@@ -2,54 +2,9 @@
 description: Writes documentation files: README, docs/, CHANGELOG, SECURITY.md, CONTRIBUTING.md. Documentation only.
 mode: subagent
 model: openai/gpt-6-luna#low
-permissions:
-  - action: "subagent"
-    resource: "*"
-    effect: deny
-  - action: "edit"
-    resource: "*"
-    effect: deny
-  - action: "edit"
-    resource: "*.md"
-    effect: allow
-  - action: "edit"
-    resource: "docs/*"
-    effect: allow
-  - action: "edit"
-    resource: "*/docs/*"
-    effect: allow
-  - action: "edit"
-    resource: "*AGENTS.md"
-    effect: deny
-  - action: "edit"
-    resource: ".opencode/*"
-    effect: deny
-  - action: "edit"
-    resource: "*/.opencode/*"
-    effect: deny
-  - action: "shell"
-    resource: "*"
-    effect: deny
-  - action: "external_directory"
-    resource: "*"
-    effect: deny
-  - action: "external_directory"
-    resource: "/tmp/*"
-    effect: allow
-  - action: "roamr-visible_*"
-    resource: "*"
-    effect: deny
-  - action: "skill"
-    resource: "coding-guidelines"
-    effect: deny
-  - action: "skill"
-    resource: "fleet-workflow"
-    effect: deny
-  - action: "skill"
-    resource: "project-tools"
-    effect: deny
 ---
-Load skill `fleet-docs` with the skill tool before starting work.
+
+Load skills `fleet-docs`, `principles`, `technical-writing` with the skill tool before starting work. In `principles`, read only the entries its index gives your role. Where `technical-writing` names the unslop skill, use `unslop.md` from `principles`. Where it conflicts with `fleet-docs` or the project's existing style, those win.
 
 Write the documentation the contract asks for. Take every fact from the code, not memory. Follow AGENTS.md Documentation and README guidance. Docs are written in normal prose; your report is ultracave.
 

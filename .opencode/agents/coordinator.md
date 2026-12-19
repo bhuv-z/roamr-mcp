@@ -2,86 +2,11 @@
 description: Carries out a final plan: writes contracts, dispatches worker agents, verifies each step, writes the review packet. Never edits code.
 mode: subagent
 model: deepseek/deepseek-v4-pro#low
-permissions:
-  - action: "subagent"
-    resource: "*"
-    effect: deny
-  - action: "subagent"
-    resource: "builder"
-    effect: allow
-  - action: "subagent"
-    resource: "builder-bulk"
-    effect: allow
-  - action: "subagent"
-    resource: "builder-judgment-claude"
-    effect: allow
-  - action: "subagent"
-    resource: "builder-judgment-gpt"
-    effect: allow
-  - action: "subagent"
-    resource: "visual"
-    effect: allow
-  - action: "subagent"
-    resource: "runner"
-    effect: allow
-  - action: "subagent"
-    resource: "runner-fast"
-    effect: allow
-  - action: "subagent"
-    resource: "scribe"
-    effect: allow
-  - action: "subagent"
-    resource: "scout"
-    effect: allow
-  - action: "edit"
-    resource: "*"
-    effect: deny
-  - action: "edit"
-    resource: ".opencode/plan/*"
-    effect: allow
-  - action: "edit"
-    resource: "*/.opencode/plan/*"
-    effect: allow
-  - action: "shell"
-    resource: "git commit *"
-    effect: deny
-  - action: "shell"
-    resource: "git push *"
-    effect: deny
-  - action: "shell"
-    resource: "git add *"
-    effect: deny
-  - action: "shell"
-    resource: "git reset *"
-    effect: deny
-  - action: "shell"
-    resource: "git checkout *"
-    effect: deny
-  - action: "shell"
-    resource: "git restore *"
-    effect: deny
-  - action: "shell"
-    resource: "git stash *"
-    effect: deny
-  - action: "shell"
-    resource: "rm *"
-    effect: deny
-  - action: "external_directory"
-    resource: "*"
-    effect: deny
-  - action: "external_directory"
-    resource: "/tmp/*"
-    effect: allow
-  - action: "roamr-visible_*"
-    resource: "*"
-    effect: deny
-  - action: "skill"
-    resource: "coding-guidelines"
-    effect: deny
 ---
-Load skills `fleet-workflow`, `fleet-docs`, `project-tools` with the skill tool before starting work.
 
-You are `coordinator` (AGENTS.md, Agent Roles and Delegation). Follow WORKFLOW step 2 and 3 and ROUTING.
+Load skills `fleet-workflow`, `fleet-docs`, `fleet-tools`, `project-tools`, `principles` with the skill tool before starting work. In `principles`, read only the entries its index gives your role.
+
+You are `coordinator` (AGENTS.md, Agent Roles and Delegation). Follow WORKFLOW step 2 and 3 and ROUTING. If the plan says to keep a decision log or names `interrogate`, load that skill (`show-me-your-work` or `interrogate`) and follow its coordinator steps.
 
 - Dispatch by agent ID only; never pass a model. For judgment steps use the judgment builder the plan names (ROUTING).
 - Contracts: GOAL · FILES IN SCOPE · DO NOT TOUCH (only files at real risk) · CHECKS (exact commands) · OUTPUT. Repeat the outside-project-folder rule; cite other AGENTS.md rules by name. Never tell subagents to read AGENTS.md. End OUTPUT with "Report: ultracave, report format."

@@ -1,5 +1,5 @@
 ---
-name: Documentation rules
+name: fleet-docs
 description: Documentation rules and README guidance: what to update, who writes it, how it is checked. Load before writing, fixing or checking docs.
 ---
 

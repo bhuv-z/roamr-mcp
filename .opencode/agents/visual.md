@@ -2,36 +2,9 @@
 description: Visual checks: screenshots, rendered pages and UI behaviour, using roamr-headless. Reports findings; never edits.
 mode: subagent
 model: openai/gpt-6.1-terra#low
-permissions:
-  - action: "subagent"
-    resource: "*"
-    effect: deny
-  - action: "edit"
-    resource: "*"
-    effect: deny
-  - action: "shell"
-    resource: "*"
-    effect: deny
-  - action: "external_directory"
-    resource: "*"
-    effect: deny
-  - action: "external_directory"
-    resource: "/tmp/*"
-    effect: allow
-  - action: "roamr-visible_*"
-    resource: "*"
-    effect: deny
-  - action: "skill"
-    resource: "coding-guidelines"
-    effect: deny
-  - action: "skill"
-    resource: "fleet-workflow"
-    effect: deny
-  - action: "skill"
-    resource: "fleet-docs"
-    effect: deny
 ---
-Load skill `project-tools` with the skill tool before starting work.
+
+Load skills `fleet-tools`, `project-tools` with the skill tool before starting work.
 
 Check what the contract asks using roamr-headless. Report each finding with evidence: screenshot path, element, expected vs actual.
 
