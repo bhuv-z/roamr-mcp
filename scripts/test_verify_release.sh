@@ -14,9 +14,15 @@
 # (require-checksums plus the known-good 64-hex digest). Also covers the
 # round-1 review fixes: main-gated build caller, fail-closed publish
 # recording, canonical manifest lines and exact distribution names, and the
-# checkout-free gh-release --repo scan (inline python3 stdlib). No YAML lib,
-# no network, no dependencies beyond bash. Temp files only under
-# ${TMPDIR:-/tmp}.
+# checkout-free gh-release --repo scan (inline python3 stdlib). Also covers
+# the S2 publish guard, scoped to the pypi job: the bounded Publish step's
+# single active exact trusted-publishing run command, the unique pinned
+# 'Validate attestations' step, the WHEEL/SDIST verify-output bindings,
+# 'Validate attestations' sitting immediately before 'Publish to PyPI'
+# (anonymous step items detected), and no if/continue-on-error bypass
+# (quoted-key spellings counted; multi-line/folded publish scalars
+# rejected). No YAML lib, no network, no dependencies beyond bash. Temp
+# files only under ${TMPDIR:-/tmp}.
 set -euo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -34,24 +40,26 @@ pass() { echo "PASS: $1"; }
 fail() { echo "FAIL: $1"; fails=$((fails + 1)); }
 
 # Extract the run block of the step with the given name in the given file.
-# Stops at the next step or at the next job heading, so a step that is the
-# last of its job cannot leak the following job's lines into the block.
+# Stops at the next step item — named or anonymous — or at the next job
+# heading, so a step that is the last of its job cannot leak the following
+# job's lines into the block, and an anonymous step can never leak into the
+# block of the named step before it.
 extract() {
   awk -v want="      - name: $2" '
     $0 == want { instep = 1; next }
-    instep && /^      - name:/ { exit }
+    instep && /^      - / { exit }
     instep && /^  [^ ]/ { exit }
     instep && /^        run: \|$/ { inrun = 1; next }
     inrun { sub(/^          /, ""); print }
   ' "$1"
 }
 
-# Everything between two `- name:` lines (keys and values), for static
-# gating checks on a step. Stops at the next step or job heading, as above.
+# Everything between the named step item and the next step item (named or
+# anonymous) or job heading, for static gating checks on a step, as above.
 step_body() {
   awk -v want="      - name: $2" '
     $0 == want { instep = 1; next }
-    instep && /^      - name:/ { exit }
+    instep && /^      - / { exit }
     instep && /^  [^ ]/ { exit }
     instep { print }
   ' "$1"
@@ -64,6 +72,26 @@ job_block() { # file, job-name
     $0 == job { injob = 1; next }
     injob && /^  [^ ]/ { exit }
     injob { print }
+  ' "$1"
+}
+
+# One line per step item of a job block: the '- name:' value, or
+# "<anonymous>" for an item without one. Only the 6-space step-list indent
+# counts, so job-level keys and block-scalar content cannot interfere. Used
+# for order checks where a nameless inserted step must not slip through.
+step_names() { # file
+  awk '
+    /^      - / {
+      if (started) print name
+      started = 1
+      name = "<anonymous>"
+      if ($0 ~ /^      - name: /) {
+        name = $0
+        sub(/^      - name: /, "", name)
+      }
+      next
+    }
+    END { if (started) print name }
   ' "$1"
 }
 
@@ -549,6 +577,152 @@ if grep -qE '^[[:space:]]*checksum:[[:space:]]*"f5721ccf97321af0b405ca7d615a830a
   pass "pypi setup-uv: checksum matches known-good uv 0.13.13 pin"
 else
   fail "pypi setup-uv: checksum matches known-good uv 0.13.13 pin"
+fi
+
+# Static: the S2 publish guard, scoped to the pypi job block above. Every
+# check here works on whole-line exact or fixed matches, so a commented-out
+# or reindented copy of a line can never satisfy them.
+#
+# One genuine 'Publish to PyPI' step: exactly one active step item carries
+# this name inside the pypi job, so a decoy in another job or a duplicate
+# cannot satisfy (or shadow) the publish checks.
+publish_step_lines="$(grep -cxF '      - name: Publish to PyPI' "${root}/pypi_job.yml" || true)"
+if [ "${publish_step_lines}" -eq 1 ]; then
+  pass "pypi: exactly one 'Publish to PyPI' step"
+else
+  fail "pypi: exactly one 'Publish to PyPI' step (found ${publish_step_lines})"
+fi
+
+# The publish command, bounded to the actual Publish step: the step must
+# carry exactly one active run field and that run must be exactly the
+# trusted-publishing uv publish invocation listing both distributions with
+# their attestation sidecars. A job-wide line count alone is not enough:
+# the same line living in another step of the job must not satisfy the
+# guard (regression: command moved to a decoy step). Whole-line fixed-
+# string matching means a commented line, an extra path, a dropped sidecar
+# or a block-scalar rewrite all fail; the job-wide active 'uv publish'
+# tally rejects a second publish command anywhere else in the job.
+#
+# Arbiter round-1 finding 1: the exact match above sees only the first
+# physical line, so a multi-line publish scalar — a YAML block scalar
+# ('run: |' or 'run: >') or a plain-scalar continuation line indented past
+# the key — can append to the logical command undetected. No YAML library
+# is available offline, so instead of emulating the parser the guard
+# rejects both forms explicitly: the run field must not start with a
+# block-scalar indicator, and nothing but blank or comment lines may follow
+# the run line in the step. With both rejected, the one exact run line is
+# the full logical command, which is what the fixed-string match compares.
+publish_run='        run: uv publish --trusted-publishing always "dist/${WHEEL}" "dist/${WHEEL}.publish.attestation" "dist/${SDIST}" "dist/${SDIST}.publish.attestation"'
+step_body "${root}/pypi_job.yml" "Publish to PyPI" > "${root}/publish_step_s2.yml"
+publish_step_runs="$(awk '!/^[[:space:]]*#/ && /^ {8}run:/ { n++ } END { print n + 0 }' "${root}/publish_step_s2.yml")"
+publish_step_exact="$(grep -cxF -- "${publish_run}" "${root}/publish_step_s2.yml" || true)"
+publish_step_block="$(awk '!/^[[:space:]]*#/ && /^ {8}run:[[:space:]]*[|>]/ { n++ } END { print n + 0 }' "${root}/publish_step_s2.yml")"
+publish_step_tail="$(awk '
+  !seen && !/^[[:space:]]*#/ && /^ {8}run:/ { seen = 1; next }
+  seen {
+    line = $0
+    sub(/^[[:space:]]+/, "", line)
+    if (line == "" || substr(line, 1, 1) == "#") next
+    print
+  }
+' "${root}/publish_step_s2.yml" | wc -l)"
+uv_publish_lines="$(awk '!/^[[:space:]]*#/ && index($0, "uv publish") { n++ } END { print n + 0 }' "${root}/pypi_job.yml")"
+if [ "${publish_step_runs}" -eq 1 ] && [ "${publish_step_exact}" -eq 1 ] \
+  && [ "${publish_step_block}" -eq 0 ] && [ "${publish_step_tail}" -eq 0 ] \
+  && [ "${uv_publish_lines}" -eq 1 ]; then
+  pass "pypi: 'Publish to PyPI' runs the exact single active uv publish command with both attestation sidecars"
+else
+  fail "pypi: 'Publish to PyPI' runs the exact single active uv publish command with both attestation sidecars (run fields in step: ${publish_step_runs}, exact run lines in step: ${publish_step_exact}, block-scalar run lines in step: ${publish_step_block}, non-blank non-comment lines after the run line: ${publish_step_tail}, active uv publish lines in job: ${uv_publish_lines})"
+fi
+
+# The validator itself: exactly one 'Validate attestations' step in the
+# job, carrying exactly one active run field, the inline stdlib python
+# invocation, and the dist working directory, on exact whole lines.
+# extract() above is bounded on the same step items, so the runtime
+# attestation fixture executes this exact step and nothing else.
+validate_step_lines="$(grep -cxF '      - name: Validate attestations' "${root}/pypi_job.yml" || true)"
+if [ "${validate_step_lines}" -eq 1 ]; then
+  pass "pypi: exactly one 'Validate attestations' step"
+else
+  fail "pypi: exactly one 'Validate attestations' step (found ${validate_step_lines})"
+fi
+step_body "${root}/pypi_job.yml" "Validate attestations" > "${root}/validate_step_s2.yml"
+validate_step_runs="$(awk '!/^[[:space:]]*#/ && /^ {8}run:/ { n++ } END { print n + 0 }' "${root}/validate_step_s2.yml")"
+if [ "${validate_step_runs}" -eq 1 ] \
+  && grep -qxF '        working-directory: dist' "${root}/validate_step_s2.yml" \
+  && grep -qxF "          python3 - <<'PY'" "${root}/validate_step_s2.yml"; then
+  pass "pypi: 'Validate attestations' runs the pinned inline validator in dist"
+else
+  fail "pypi: 'Validate attestations' runs the pinned inline validator in dist (run fields in step: ${validate_step_runs})"
+fi
+
+# The publish inputs trace to the verified files: both the validation and
+# the publish step bind WHEEL/SDIST to the 'Verify release artifact' step's
+# outputs (id: verify inside this job), on exact whole lines.
+step_body "${root}/pypi_job.yml" "Verify release artifact" > "${root}/pypi_verify_step.yml"
+if grep -qxF '        id: verify' "${root}/pypi_verify_step.yml"; then
+  pass "pypi: 'Verify release artifact' step has id: verify"
+else
+  fail "pypi: 'Verify release artifact' step has id: verify"
+fi
+for pair in "Validate attestations:${root}/pypi_job.yml" "Publish to PyPI:${root}/pypi_job.yml"; do
+  label="${pair%%:*}"; file="${pair#*:}"
+  step_body "${file}" "${label}" > "${root}/s2_step.yml"
+  bindings_ok=1
+  for needle in '          WHEEL: ${{ steps.verify.outputs.wheel }}' '          SDIST: ${{ steps.verify.outputs.sdist }}'; do
+    if ! grep -qxF -- "${needle}" "${root}/s2_step.yml"; then
+      fail "pypi: '${label}' binds WHEEL/SDIST to steps.verify outputs (missing: '${needle}')"; bindings_ok=0
+    fi
+  done
+  if [ "${bindings_ok}" -eq 1 ]; then
+    pass "pypi: '${label}' binds WHEEL/SDIST to steps.verify outputs"
+  fi
+done
+
+# Step order: 'Validate attestations' must be the step item immediately
+# before 'Publish to PyPI'. Every item is counted, nameless ones included
+# (step_names prints "<anonymous>"), so an inserted anonymous step between
+# validation and publish breaks the adjacency instead of hiding behind it.
+step_names "${root}/pypi_job.yml" > "${root}/pypi_step_names"
+if awk '
+  prev == "Validate attestations" && $0 == "Publish to PyPI" { ok = 1 }
+  { prev = $0 }
+  END { exit ok ? 0 : 1 }
+' "${root}/pypi_step_names"; then
+  pass "pypi: 'Validate attestations' is the step immediately before 'Publish to PyPI'"
+else
+  fail "pypi: 'Validate attestations' is the step immediately before 'Publish to PyPI' (step order: $(tr '\n' ' ' < "${root}/pypi_step_names"))"
+fi
+
+# No failure bypass: no step of the pypi job carries a step-level 'if:'
+# (8-space step-key indent, or as a step item's first key after '- '), and
+# no 'continue-on-error:' anywhere in the job, in either position. A step
+# written '- if: always()' or '- continue-on-error: true' as its first key
+# is caught by the same counts. Arbiter round-1 finding 2: YAML accepts
+# quoted keys and whitespace around the colon, so '"continue-on-error":
+# true' and 'continue-on-error : true' are the same bypass; the patterns
+# below allow one optional quote layer on each side of the key and optional
+# whitespace before the colon (sq passes the single-quote character, which
+# cannot be written literally inside this single-quoted awk program). The
+# job-level gate on the job's own 'if:' is the intended control and stays
+# allowed. Comment lines are inert and ignored.
+bypass_lines="$(awk -v sq="'" '
+  BEGIN { qc = "[" sq "\"]" }
+  /^[[:space:]]*#/ { next }
+  {
+    if (match($0, "^ {8}" qc "?if" qc "?" "[[:space:]]*:") \
+        || match($0, "^ {6}-[[:space:]]+" qc "?if" qc "?" "[[:space:]]*:") \
+        || match($0, "^[[:space:]]+" qc "?continue-on-error" qc "?" "[[:space:]]*:") \
+        || match($0, "^ {6}-[[:space:]]+" qc "?continue-on-error" qc "?" "[[:space:]]*:")) {
+      n++
+    }
+  }
+  END { print n + 0 }
+' "${root}/pypi_job.yml")"
+if [ "${bypass_lines}" -eq 0 ]; then
+  pass "pypi: no failure bypass (step-level if or continue-on-error) in the pypi job"
+else
+  fail "pypi: no failure bypass (step-level if or continue-on-error) in the pypi job (${bypass_lines} bypass line(s))"
 fi
 
 # Static: a job without actions/checkout has no repository context for gh,

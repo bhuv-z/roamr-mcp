@@ -140,13 +140,14 @@ A flag means "treat with extra caution"; the agent still decides. A flag on a pa
 - **Local checks:** the pre-commit hooks run `gitleaks` and `semgrep`, and also `ruff`, `mypy` and `pytest`. See [CONTRIBUTING.md](CONTRIBUTING.md).
 - **Pinned actions:** GitHub Actions are pinned to full commit SHAs. Dependabot proposes updates weekly.
 - **E2E model access:** the E2E workflow keeps a dedicated restricted OpenRouter API key in the `OPENROUTER_API_KEY_E2E` secret and exposes it only on the agent-check step through step-scoped environment, never job-level environment. The workflow uses no `id-token` or OIDC and uses the single OpenRouter free router. Prompts (synthetic data only) go to OpenRouter and its model providers. Use a dedicated restricted key for E2E.
-- **Release artifacts:** the wheel, sdist and CycloneDX SBOM (`sbom.cdx.json`) are intended to carry SLSA provenance signed by the reusable `.github/workflows/build.yml` `attest` job on a GitHub-hosted runner. SLSA v1.0 Build Level 3 is the intended level, contingent on successful live verification on the first merged release; it is not yet verified. For each subject, run:
+- **GitHub release artifacts:** the wheel, sdist and CycloneDX SBOM (`sbom.cdx.json`) carry GitHub SLSA provenance, independently verifiable from PyPI provenance. v0.9.11 wheel and sdist lack PyPI attestations; do not infer PyPI provenance from their GitHub attestations. The v0.9.12 workflow intends to attach PEP 740 attestations during upload, but this is not confirmed until live verification succeeds. Verify the published wheel and sdist separately:
 
   ```bash
-  gh attestation verify dist/<file> --repo bhuv-z/roamr-mcp --signer-workflow bhuv-z/roamr-mcp/.github/workflows/build.yml --source-ref refs/heads/main --source-digest <commit-sha>
+  uvx pypi-attestations verify pypi "pypi:roamr_mcp-0.9.12-py3-none-any.whl" --repository https://github.com/bhuv-z/roamr-mcp
+  uvx pypi-attestations verify pypi "pypi:roamr_mcp-0.9.12.tar.gz" --repository https://github.com/bhuv-z/roamr-mcp
   ```
 
-  Set `<file>` to the wheel filename, sdist filename, or `sbom.cdx.json`. This trusts GitHub-hosted runners and the repository workflow at the verified commit; build and verification use the same repository and commit. Provenance is not a code-safety guarantee, and this makes no SLSA Source-track claim. `SHA256SUMS` is not attested; its integrity is pinned by the `manifest-digest` job output checked by consumers. PyPI `.publish.attestation` files use separate PEP 740 attestations and are not GitHub provenance subjects.
+  Expected repository for both PyPI attestations: `https://github.com/bhuv-z/roamr-mcp`. These examples target v0.9.12 and succeed only if published attestations verify. For GitHub SLSA provenance, verify each locally downloaded wheel, sdist, and `sbom.cdx.json` separately with `gh attestation verify dist/<file> --repo bhuv-z/roamr-mcp --signer-workflow bhuv-z/roamr-mcp/.github/workflows/build.yml --source-ref refs/heads/main --source-digest <commit-sha>`, replacing `<file>` with that subject's filename. GitHub provenance trusts GitHub-hosted runners and the repository workflow at the verified commit; it is not a code-safety guarantee and makes no SLSA Source-track claim. `SHA256SUMS` is not attested; its integrity is pinned by the `manifest-digest` job output checked by consumers.
 
 A clean scan does not prove the code is secure. Review changes to authentication, file access and data handling by hand.
 
