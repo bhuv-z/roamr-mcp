@@ -191,7 +191,9 @@ _USAGE = (
     "Usage: roamr-mcp [(no args) MCP server | --headless | --stop | "
     "block [add <domain> | remove <domain>] | allow [<host:port> | --list] | "
     "disallow <host:port> | debug [on | off] | protection [strict | standard] "
-    "| audit [on | off] | datamark [on | off] | done [<handoffId>]]\n"
+    "| audit [on | off] | datamark [on | off] | done [<handoffId>] | "
+    "install [--client C ...] [--mode both|headless|visible] [--runner installed|uvx] "
+    "[--dry-run] [--yes] [--remove] [--upgrade] | install --print C]\n"
 )
 
 _INSTRUCTIONS = (
@@ -1146,6 +1148,10 @@ def _done(args: list[str]) -> int:
 
 
 def main() -> None:
+    if sys.argv[1:2] == ["install"]:
+        from roamr_mcp import install  # lazy: the server runtime never loads the installer
+
+        sys.exit(install.main(sys.argv[2:]))
     migrate_legacy_data()
     argv = sys.argv[1:]
     flag_headless = "--headless" in argv

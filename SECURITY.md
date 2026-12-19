@@ -28,6 +28,7 @@ For how selected protections are tested, with reproducible commands and results,
 
 These are implemented in `src/roamr_mcp/` and have tests. The tools apply them.
 
+- **Install command:** `roamr-mcp install` writes user MCP client config files with only the two Roamr entries, `roamr-visible` and `roamr-headless`. It never touches other servers' entries. Before rewriting a config file through a direct merge, it writes a `<file>.roamr-bak-<timestamp>-<pid>-<ns>` backup beside the file, preserves permissions, and uses atomic replacement; CLI-backed clients are changed by their own CLIs and are not backed up by the installer. The `--runner installed` option invokes `uv tool install` and may access the network; the installer runs client CLIs as subprocesses with no shell. On WSL2, Windows-side writes are print-only.
 - **Blocklist:** a blocked domain also blocks all its subdomains (`google.com` blocks `mail.google.com`). Entries are normalised, so `https://www.Bank.de/login` is stored as `bank.de`.
 - **Fail-closed settings file:** bad JSON, unknown keys, wrong types or invalid domains raise an error. The server never falls back to allowing everything. Settings are re-read on every access.
 - **Only http(s) pages are visible to agents:** `about:`, `blob:`, `data:`, `brave://` and extension pages stay hidden, because the blocklist cannot cover them. Frames inside a blocked frame are hidden too, and a page that embeds a blocked site is detected so that screenshots and coordinate clicks can be refused on it.
