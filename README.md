@@ -21,7 +21,7 @@ uv tool install roamr-mcp
 Pinned version:
 
 ```bash
-uv tool install roamr-mcp==0.9.12
+uv tool install roamr-mcp==0.9.13
 ```
 
 Git install alternative:
