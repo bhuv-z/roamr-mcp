@@ -73,6 +73,58 @@ Links and reloads between local pages in the same tab are allowed, so a multi-pa
 
 For the WSL2 `/mnt/c` caveats (ownership, permissions and reparse points on a Windows mount), see [SECURITY.md](../SECURITY.md).
 
+## Manual setup
+
+Install with uv:
+
+```bash
+uv tool install roamr-mcp
+```
+
+Pinned verified release:
+
+```bash
+uv tool install roamr-mcp==0.9.15
+```
+
+Git install:
+
+```bash
+uv tool install git+https://github.com/bhuv-z/roamr-mcp@<tag>
+```
+
+Replace `<tag>` with a release tag from the [Releases page](https://github.com/bhuv-z/roamr-mcp/releases).
+
+For OpenCode (`~/.config/opencode/opencode.jsonc`); replace `<user>`. Pick one launch option — not both.
+
+Option A — installed binary (after `uv tool install roamr-mcp`, the command is in `~/.local/bin`):
+
+```json
+{
+  "mcp": {
+    "servers": {
+      "roamr-visible": { "type": "local", "command": ["/home/<user>/.local/bin/roamr-mcp"] },
+      "roamr-headless": { "type": "local", "command": ["/home/<user>/.local/bin/roamr-mcp", "--headless"] }
+    }
+  }
+}
+```
+
+Option B — run with uvx, no install (needs `uvx` on `PATH`; the first run downloads the package). Pin a verified release (`0.9.15`):
+
+```json
+{
+  "mcp": {
+    "servers": {
+      "roamr-visible": { "type": "local", "command": ["/home/<user>/.local/bin/uvx", "roamr-mcp==0.9.15"] },
+      "roamr-headless": { "type": "local", "command": ["/home/<user>/.local/bin/uvx", "roamr-mcp==0.9.15", "--headless"] }
+    }
+  }
+}
+```
+
+Windows MCP clients with WSL2 run the server inside WSL2 through `wsl.exe`; see [Windows MCP clients with WSL2](#windows-mcp-clients-with-wsl2).
+
 ## Commands and environment variables
 
 ### Install and register with MCP clients
@@ -81,7 +133,7 @@ For the WSL2 `/mnt/c` caveats (ownership, permissions and reparse points on a Wi
 
 `--client` is required; there is no interactive client picker, and omitting it exits with a usage error. Pending writes require confirmation; use `--yes` to skip the prompt. Without `--yes`, a non-TTY stdin causes the command to fail before any write.
 
-The installer queries and updates Claude Code, Codex and Gemini through their CLIs. It merges strict-JSON config files for Cursor, VS Code, OpenCode and Claude Desktop. If a file contains JSONC/comments, a symlink, or ambiguous content, it prints a snippet and writes nothing.
+The installer queries and updates Claude Code, Codex and Gemini through their CLIs. It merges strict-JSON config files for Cursor, VS Code, OpenCode and Claude Desktop. If a file contains non-strict JSON (comments, trailing commas, duplicate keys or unusual values), a symlink, or ambiguous content, install prints a snippet and writes nothing to that file; `--remove` writes nothing, reports the issue, and prints no snippet.
 
 The installer does not create client config directories; when a config directory is absent, it prints a snippet instead of writing. `--print C` accepts no other options (`--client`, `--mode`, `--runner`, `--dry-run`, `--remove`, `--yes` or `--upgrade`), never runs a subprocess and never writes. Exit codes are 0 for success, 1 for an error (including a failed requested write), and 2 for a usage error.
 
@@ -149,18 +201,18 @@ Visible mode runs only when `BRAVE_MCP_HEADLESS` is unset or not `1`; leave it u
 
 The first launch is slow, because WSL2 starts up and Brave launches for the first time.
 
-For a pinned uvx launch, use a verified release (`0.9.13`):
+For a pinned uvx launch, use a verified release (`0.9.15`):
 
 ```json
 {
   "mcpServers": {
     "roamr-visible": {
       "command": "wsl.exe",
-      "args": ["-d", "<distro>", "--exec", "/home/<user>/.local/bin/uvx", "roamr-mcp==0.9.13"]
+      "args": ["-d", "<distro>", "--exec", "/home/<user>/.local/bin/uvx", "roamr-mcp==0.9.15"]
     },
     "roamr-headless": {
       "command": "wsl.exe",
-      "args": ["-d", "<distro>", "--exec", "/home/<user>/.local/bin/uvx", "roamr-mcp==0.9.13", "--headless"]
+      "args": ["-d", "<distro>", "--exec", "/home/<user>/.local/bin/uvx", "roamr-mcp==0.9.15", "--headless"]
     }
   }
 }
