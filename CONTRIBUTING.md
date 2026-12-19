@@ -125,14 +125,15 @@ This scenario applies only after `gh release edit --draft=false` publishes the G
 
 Do not delete the published GitHub release or its tag to fix a PyPI failure. The release is already public, and its tag must remain; deleting it does not un-publish the PyPI package and destroys the source reference. If the artifact expired or its files mismatch, do not delete or re-upload artifacts and do not publish manually. Stop, reconcile the published hashes on PyPI, and use a fresh version if needed.
 
-The E2E workflow (`.github/workflows/e2e.yml`) runs on push to `main`, weekly (`0 3 * * 1`) and manually; it runs the network-free smoke (`scripts/smoke.py --offline`) and the agent check (`scripts/agent_check.py`). It never runs on `pull_request`. The detection probe runs separately in CI (`ci.yml`) on pull requests, pushes to `main` and release checks, not in the E2E workflow.
+The E2E workflow (`.github/workflows/e2e.yml`) runs two parallel jobs (`smoke`, `agent`) followed by a `summary` job on push to `main`, weekly (`0 3 * * 1`) and manually; it never runs on `pull_request`. `smoke` checks out the repository, installs Xvfb and x11-utils, installs Brave (SHA-pinned keyring) and uv, runs `uv sync --locked`, then runs `uv run python scripts/smoke.py --offline`; it uses no secrets or OpenCode. `agent` uses the same setup plus a SHA-pinned OpenCode install, then runs `scripts/agent_check.py` with `continue-on-error: true` and `OPENROUTER_API_KEY` scoped only to that step. The step records its exit code as job output `exit_code` and always exits 0, so setup failures fail the job while the check's own nonzero result is summarized rather than failing the job. `summary` needs both jobs, runs with job-level `if: always()`, has no checkout or secrets, reads both job results and the agent exit-code output through step env, and fails closed. The detection probe runs separately in CI (`ci.yml`) on pull requests, pushes to `main` and release checks, not in the E2E workflow.
 
 Outcomes:
 
-- A smoke failure fails the job.
-- Agent exit 0 is PASS (green).
-- Agent exit 78 fails the job with `::error::E2E agent check failed: no model available (OpenRouter free models unavailable)`.
-- A missing or blank `OPENROUTER_API_KEY` exits 1 and fails the job.
-- Any other agent exit fails the job.
+- Smoke result other than `success` → `FAIL — network-free smoke (<result>)`.
+- Agent job result `cancelled` → `FAIL — agent check cancelled`; `skipped` → `FAIL — agent check skipped`; `failure` → `FAIL — agent check failed (setup or job failure)`; an unknown non-success result → `FAIL — agent check job result: <result>`. All fail.
+- Agent job succeeds but exit code is missing → `FAIL — agent check produced no output (exit code missing)`.
+- Agent exit `0` → `PASS — agent check` (the only green outcome).
+- Agent exit `78` → `FAIL — agent check: no model available (OpenRouter free models unavailable)`.
+- Any other agent exit → `FAIL — agent check (exit <code>)`.
 
-The result is written to the job step summary. The weekly scheduled run can turn red when the free router is unavailable or a randomly routed model returns a wrong token, so the E2E badge reflects inference success by design.
+The result is written to the job step summary. Smoke and agent jobs run in parallel, so an agent failure while smoke also failed points to shared infrastructure. The weekly scheduled run can turn red when the free router is unavailable or a randomly routed model returns a wrong token, so the E2E badge reflects inference success by design.

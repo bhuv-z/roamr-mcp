@@ -128,6 +128,9 @@ jobs:
       - name: Test release verification logic
         run: bash scripts/test_verify_release.sh
 
+      - name: Test E2E summary logic
+        run: bash scripts/test_e2e_summary.sh
+
   detection-probe:
     name: detection probe
     # Pull requests, pushes to main and release checks (manual releases arrive via
