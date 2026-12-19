@@ -16,79 +16,37 @@ Roamr gives AI agents a dedicated Brave browser. Visible mode opens a window you
 
 ## Install
 
-```bash
-uv tool install roamr-mcp
-```
+Needs `brave-browser` on `PATH`, Xvfb for headless mode, and [uv](https://docs.astral.sh/uv/) (installs Python 3.13+).
 
-Pinned version (verified release):
+This installs the launcher and registers Roamr with the listed clients:
 
 ```bash
-uv tool install roamr-mcp==0.9.13
+uvx roamr-mcp install --client claude-code cursor opencode
 ```
 
-Run without installing:
+`--client` accepts `claude-code`, `codex`, `gemini`, `cursor`, `vscode`, `opencode`, or `claude-desktop`; repeat or list several.
 
-```bash
-uvx roamr-mcp
-```
+`--mode both|headless|visible` defaults to `both`; headless needs Xvfb.
 
-The first run downloads the package and a fresh Python if needed. Without a pin, newer releases can change the version used; pin for repeatable use:
+`--runner installed|uvx` defaults to `installed`, which runs `uv tool install roamr-mcp==<own>`; `uvx` registers a pinned `uvx roamr-mcp==<own>` entry.
 
-```bash
-uvx roamr-mcp==0.9.13
-```
+`--dry-run` previews planned changes and writes nothing.
 
-Git install alternative:
+`--yes` skips the confirmation prompt; needed only when there are pending writes and no terminal to confirm.
 
-```bash
-uv tool install git+https://github.com/bhuv-z/roamr-mcp@<tag>
-```
+`--upgrade` allows a version change; never downgrades.
 
-Replace `<tag>` with a release tag from the [Releases page](https://github.com/bhuv-z/roamr-mcp/releases).
+`--remove` removes the Roamr entries.
 
-Needs `brave-browser` on your `PATH`, Xvfb only for headless mode, and [uv](https://docs.astral.sh/uv/), which installs Python 3.13 or newer. The command lands in `~/.local/bin`.
+`--print C` prints a configuration snippet for client `C`; accepts no other options and never writes.
 
-## Configure
+When a config is not strict JSON (comments, trailing commas, duplicate keys or unusual values), ambiguous, on a Windows-backed filesystem, or its directory is missing, install leaves that client's config unchanged and prints a snippet instead; `--remove` leaves it unchanged, reports the issue, and prints no snippet. No `--print` needed.
 
-Register Roamr with OpenCode:
+For `claude-code`, `codex` or `gemini`, install the matching CLI (optional; file-merge clients need no CLI): Claude Code `npm install -g @anthropic-ai/claude-code`; Codex CLI `npm install -g @openai/codex`; Gemini CLI `npm install -g @google/gemini-cli`.
 
-```bash
-uvx roamr-mcp install --client opencode
-```
+For manual install (uv tool install, git install, or hand-written config), see [Manual setup](https://github.com/bhuv-z/roamr-mcp/blob/main/docs/configuration.md#manual-setup).
 
-For other clients, use `--client` with their name; use `roamr-mcp install --print C` to print a configuration snippet instead. Headless mode needs Xvfb.
-
-### Manual (reference)
-
-For OpenCode (`.opencode/opencode.jsonc`); replace `<user>`. Pick one launch option — not both.
-
-Option A — installed binary (after `uv tool install roamr-mcp`, the command is in `~/.local/bin`):
-
-```json
-{
-  "mcp": {
-    "servers": {
-      "roamr-visible": { "type": "local", "command": ["/home/<user>/.local/bin/roamr-mcp"] },
-      "roamr-headless": { "type": "local", "command": ["/home/<user>/.local/bin/roamr-mcp", "--headless"] }
-    }
-  }
-}
-```
-
-Option B — run with uvx, no install (needs `uvx` on `PATH`; the first run downloads the package). Pin a verified release (`0.9.13`):
-
-```json
-{
-  "mcp": {
-    "servers": {
-      "roamr-visible": { "type": "local", "command": ["/home/<user>/.local/bin/uvx", "roamr-mcp==0.9.13"] },
-      "roamr-headless": { "type": "local", "command": ["/home/<user>/.local/bin/uvx", "roamr-mcp==0.9.13", "--headless"] }
-    }
-  }
-}
-```
-
-Windows MCP clients with WSL2 run the server inside WSL2 through `wsl.exe`; see [docs/configuration.md](https://github.com/bhuv-z/roamr-mcp/blob/main/docs/configuration.md) for the example and full configuration, including per-agent permissions, and [docs/tools.md](https://github.com/bhuv-z/roamr-mcp/blob/main/docs/tools.md) for the tools.
+Windows MCP clients with WSL2 run the server inside WSL2 through `wsl.exe`; see [Windows MCP clients with WSL2](https://github.com/bhuv-z/roamr-mcp/blob/main/docs/configuration.md#windows-mcp-clients-with-wsl2), and see [docs/tools.md](https://github.com/bhuv-z/roamr-mcp/blob/main/docs/tools.md) for the tools.
 
 ## Use it
 
