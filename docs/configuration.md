@@ -75,10 +75,24 @@ For the WSL2 `/mnt/c` caveats (ownership, permissions and reparse points on a Wi
 
 ## Commands and environment variables
 
+### Install and register with MCP clients
+
+`roamr-mcp install [--client C ...] [--mode both|headless|visible] [--runner installed|uvx] [--dry-run] [--yes] [--remove] [--upgrade]` registers `roamr-visible` and `roamr-headless`; headless runs `--headless` and needs Xvfb. `--mode` defaults to `both`. Repeat `--client` to select clients: `claude-code`, `codex`, `gemini`, `cursor`, `vscode`, `opencode`, or `claude-desktop`. Repeated values are deduplicated. `roamr-mcp install --print C` prints a snippet for client `C`.
+
+`--client` is required; there is no interactive client picker, and omitting it exits with a usage error. Pending writes require confirmation; use `--yes` to skip the prompt. Without `--yes`, a non-TTY stdin causes the command to fail before any write.
+
+The installer queries and updates Claude Code, Codex and Gemini through their CLIs. It merges strict-JSON config files for Cursor, VS Code, OpenCode and Claude Desktop. If a file contains JSONC/comments, a symlink, or ambiguous content, it prints a snippet and writes nothing.
+
+The installer does not create client config directories; when a config directory is absent, it prints a snippet instead of writing. `--print C` accepts no other options (`--client`, `--mode`, `--runner`, `--dry-run`, `--remove`, `--yes` or `--upgrade`), never runs a subprocess and never writes. Exit codes are 0 for success, 1 for an error (including a failed requested write), and 2 for a usage error.
+
+The default `--runner installed` runs `uv tool install roamr-mcp==<own version>`, skips installation when that version matches, and stops on a different version unless `--upgrade` is set. `--runner uvx` registers a pinned `uvx roamr-mcp==<own version>` entry. On WSL2, Windows-side clients and configs under `/mnt/` are print-only; see [Windows MCP clients with WSL2](#windows-mcp-clients-with-wsl2).
+
 Terminal commands:
 
 | Command | What it does |
 |---|---|
+| `roamr-mcp install [--client C ...] [--mode both\|headless\|visible] [--runner installed\|uvx] [--dry-run] [--yes] [--remove] [--upgrade]` | Registers the server with MCP clients. |
+| `roamr-mcp install --print C` | Prints a configuration snippet for client `C`. |
 | `roamr-mcp` | Runs the MCP server over stdio. MCP clients start this as a subprocess. |
 | `roamr-mcp --headless` | Runs the server in headless mode (Xvfb). The flag overrides `BRAVE_MCP_HEADLESS`. |
 | `roamr-mcp --bridge` | Runs the shared daemon for the current mode. |

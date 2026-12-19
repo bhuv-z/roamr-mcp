@@ -50,6 +50,16 @@ Needs `brave-browser` on your `PATH`, Xvfb only for headless mode, and [uv](http
 
 ## Configure
 
+Register Roamr with OpenCode:
+
+```bash
+uvx roamr-mcp install --client opencode
+```
+
+For other clients, use `--client` with their name; use `roamr-mcp install --print C` to print a configuration snippet instead. Headless mode needs Xvfb.
+
+### Manual (reference)
+
 For OpenCode (`.opencode/opencode.jsonc`); replace `<user>`. Pick one launch option — not both.
 
 Option A — installed binary (after `uv tool install roamr-mcp`, the command is in `~/.local/bin`):
@@ -105,6 +115,8 @@ Use `brave_search` to search: it opens the engine's results page in a new tab, d
 | **x11-utils** | `sudo apt install x11-utils` | contributor visible hand-off smoke only (provides `xwininfo`); not needed to run the server |
 | **uv** | https://docs.astral.sh/uv/ | everything (installs Python 3.13+ and dependencies) |
 | **Linux or WSL2** | a POSIX system | running the server; on WSL2 visible mode shows the window via WSLg; Windows is not supported directly |
+
+For `roamr-mcp install --client claude-code`, `codex` or `gemini`, install the matching CLI (optional; file-merge clients need no CLI): Claude Code: `npm install -g @anthropic-ai/claude-code`; Codex CLI: `npm install -g @openai/codex`; Gemini CLI: `npm install -g @google/gemini-cli`.
 
 The Python dependencies (`mcp`, `playwright`, `trafilatura`, `pypdf`) are installed by uv from the lockfile, and `playwright install` is not needed because no bundled browser is used. Headless mode runs a normal Brave on a private Xvfb display, because Brave's built-in headless mode is detected by search engines and answered with captchas. On WSL2, keep the upload and screenshot folders on the Linux filesystem: a `/mnt/c` mount does not enforce the `0600` and `0700` permissions.
 
