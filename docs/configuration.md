@@ -84,7 +84,7 @@ uv tool install roamr-mcp
 Pinned verified release:
 
 ```bash
-uv tool install roamr-mcp==0.9.13
+uv tool install roamr-mcp==0.9.15
 ```
 
 Git install:
@@ -110,14 +110,14 @@ Option A — installed binary (after `uv tool install roamr-mcp`, the command is
 }
 ```
 
-Option B — run with uvx, no install (needs `uvx` on `PATH`; the first run downloads the package). Pin a verified release (`0.9.13`):
+Option B — run with uvx, no install (needs `uvx` on `PATH`; the first run downloads the package). Pin a verified release (`0.9.15`):
 
 ```json
 {
   "mcp": {
     "servers": {
-      "roamr-visible": { "type": "local", "command": ["/home/<user>/.local/bin/uvx", "roamr-mcp==0.9.13"] },
-      "roamr-headless": { "type": "local", "command": ["/home/<user>/.local/bin/uvx", "roamr-mcp==0.9.13", "--headless"] }
+      "roamr-visible": { "type": "local", "command": ["/home/<user>/.local/bin/uvx", "roamr-mcp==0.9.15"] },
+      "roamr-headless": { "type": "local", "command": ["/home/<user>/.local/bin/uvx", "roamr-mcp==0.9.15", "--headless"] }
     }
   }
 }
@@ -201,18 +201,18 @@ Visible mode runs only when `BRAVE_MCP_HEADLESS` is unset or not `1`; leave it u
 
 The first launch is slow, because WSL2 starts up and Brave launches for the first time.
 
-For a pinned uvx launch, use a verified release (`0.9.13`):
+For a pinned uvx launch, use a verified release (`0.9.15`):
 
 ```json
 {
   "mcpServers": {
     "roamr-visible": {
       "command": "wsl.exe",
-      "args": ["-d", "<distro>", "--exec", "/home/<user>/.local/bin/uvx", "roamr-mcp==0.9.13"]
+      "args": ["-d", "<distro>", "--exec", "/home/<user>/.local/bin/uvx", "roamr-mcp==0.9.15"]
     },
     "roamr-headless": {
       "command": "wsl.exe",
-      "args": ["-d", "<distro>", "--exec", "/home/<user>/.local/bin/uvx", "roamr-mcp==0.9.13", "--headless"]
+      "args": ["-d", "<distro>", "--exec", "/home/<user>/.local/bin/uvx", "roamr-mcp==0.9.15", "--headless"]
     }
   }
 }
