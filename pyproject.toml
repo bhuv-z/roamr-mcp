@@ -1,6 +1,6 @@
 [project]
 name = "roamr-mcp"
-version = "0.9.17"
+version = "0.9.18"
 description = "MCP server that gives local AI agents token-efficient access to a dedicated Brave browser."
 authors = [{ name = "blaz" }]
 keywords = ["mcp", "model-context-protocol", "brave", "browser", "ai-agents", "automation"]
